@@ -30,7 +30,7 @@ Must:
     3. si les deux versions sont présentes, elles portent le **même** `name` ; l'identifiant est ce `name`, et `classify(name)` doit rendre
       `Catalog` sinon `HookError::new("toolset id must start with G_ (catalog)")` ;
     4. dérivés : `toolset_id = name`, `version` = version de la version `active` si présente, sinon du brouillon ;
-      `created_at = Set(now)` si `NotSet` (création).
+      `created_at` : instant courant à la création, celui de la ligne existante à la mise à jour (#128).
     5. (`before_update` seulement) `toolset_id` ne change pas, sinon `HookError::new("toolset id cannot change")`.
   `pub(crate) fn check_toolset(toolset: &lymaille::Toolset) -> lymaille::ToolsetsResult<()>` — les contrôles de l'étape 2 (contrat extractible, gabarits
     de skill compilables, plafond de rendu), **partagés** avec ../store/toolset.sdd : `put_draft` **appelle cette fonction** et propage sa
@@ -47,6 +47,8 @@ Must:
     `#[schema(value_type = String, format = DateTime)]` — et `ts_rs::TS` : colonne(s) `active` et `draft` typée(s) par `Toolset` de `lymaille` (dérive `TS` amont, `lymaille` 0.3.0, issue sebt3/lymaille#10), les autres colonnes JSON de forme propre à la crate (tableaux de chaînes, `script_grants` `{ toolsets: string[]; modules: string[] }`) typées par `#[ts(type = "…")]` ; `DateTimeUtc` exporté `string` (`#[ts(type = "string")]`, RFC 3339 comme sérialisé), les entiers `number`, aucune feature d'implémentation de type tiers
     de `ts-rs`. Les dérives n'ajoutent aucun attribut `serde` et ne changent **aucune** sérialisation. Le `Model` n'est exporté que par l'export TypeScript de ../interactive/event.sdd (aucun `#[ts(export)]`).
   Compiler sous `#[cfg(feature = "lymaille")]`.
+  **Amendement 2026-12-13 (issue #128, ./mod.sdd)** : facultatifs dans le corps : `id`, `created_at`, et `toolset_id`, `version`. `created_at` posé par le serveur à
+    la création, repris de la ligne existante à la mise à jour, quelle que soit la valeur reçue.
 
 Must not:
   Citer la source Rhai d'un toolset dans une erreur ; laisser un `toolset_id` incohérent avec le `name` des versions.
@@ -78,6 +80,7 @@ Tasks:
     refusé à l'écriture »), puis le contrôle dans `check_toolset` de ./toolset.rs. `put_draft` (../store/toolset.sdd) le reçoit par le partage existant :
     un test de ce chemin-là aussi. Après M0a.
     Validé le 2026-12-02 (validator, PASS : contrôle dans check_toolset, forme identique à failure() d'assemble et à with_skill de lymaille 0.5.1, RESERVED_SKILL_NAME confirmée pub(crate) d'où la constante locale ; Scenario couvert sur before_create et put_draft avec toolsets désérialisés (deploy + rhai-pad), zéro ligne écrite au refus, témoins deploy + rhai-pad2 acceptés ; tous les chemins d'écriture de production passent par check_toolset (hooks catalogue et privé, put_draft, activation, ensure_toolset) ; mutation « contrôle neutralisé » tuée par les deux refus, mutation « préfixe rhai » tuée par les deux témoins ; fmt, test --all-features 2151/0 (lib), clippy --all-features --all-targets et --features lymaille -D warnings verts).
+  [ ] Issue #128 : défauts serde et `created_at` du serveur ; test d'abord.
 
 Done when:
   Les `Scenario` sont verts sous `lymaille` ; la spec est relue et approuvée avant ./toolset.rs.
@@ -127,3 +130,8 @@ Scenario: un skill nommé rhai-pad est refusé à l'écriture
   When `before_create` est appelé, puis `put_draft` du store avec le même toolset
   Then les deux refusent : `HookError` « invalid toolset: … » et `ToolsetsError::InvalidToolset`, nommant la règle `a skill name is reserved` ;
     rien n'est écrit ; le même toolset sans le skill `rhai-pad` est accepté
+
+Scenario: le corps minimal suffit et les dates sont celles du serveur
+  Given un corps sans les champs facultatifs, puis le même avec un `created_at` du passé
+  When la ressource est créée, puis mise à jour
+  Then les deux écritures réussissent, `created_at` est l'instant de création et ne change plus, les colonnes dérivées sont remplies

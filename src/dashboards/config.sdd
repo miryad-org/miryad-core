@@ -27,6 +27,10 @@ Exposes:
 Must:
   Ne rien valider à la construction : le registre est déjà validé par `register`, les bornes sont des entiers de l'hôte (une borne à `0` est légale et refuse toute définition non vide).
   Rendre `current()` sans allocation ni verrou autre que celui de `OnceLock`.
+  **Amendement 2026-12-13 (issue #115, DSD `dashboards#DEC-6`)** : `#[async_trait] pub trait DashboardWriteCheck: Send + Sync + 'static` avec
+    `async fn check_create(&self, principal: &AuthPrincipal, screen: &str, kind: &str) -> Result<(), ()>`, et
+    `DashboardsConfig::with_write_check(self, Arc<dyn DashboardWriteCheck>) -> Self` (`#[must_use]`). Sans appel, aucun contrôle. Le trait est
+    ré-exporté par le module.
 
 Must not:
   Poser un défaut implicite (registre vide, bornes par défaut) quand `configure` n'a pas été appelée : une validation avant configuration est une erreur typée. Lire l'environnement du processus.
@@ -45,6 +49,7 @@ Tasks:
 
 Can modify:
   /tests/dashboards_config.rs
+  [ ] Issue #115 : le trait et `with_write_check` ; test d'abord.
 
 Done when:
   Les `Scenario` sont verts sur `dashboards` et `--all-features` ; la spec est relue et approuvée avant ./config.rs.

@@ -20,7 +20,7 @@ Must:
   **Amendement du 2026-12-03 (lot 6, case A7)** : quand l'assemblage échoue au début d'un tour (gabarit invalide, contexte incompatible, fournisseur introuvable…), le gestionnaire ne se contente plus de la trace : il publie sur le hub de la session un `TurnEnded` d'issue `Failed` dont la réponse est le texte fixe `session assembly failed` (rang : celui du tour tenté s'il est connu, sinon 0), puis libère le tour. Le détail de l'erreur reste dans la trace serveur seulement. Le client SSE et le pont Matrix voient ainsi l'échec.
   `pub struct SessionManager` — `Clone` (état partagé), créé par `SessionManager::new(deps: ManagerDeps)` où `ManagerDeps` regroupe : la connexion,
     @EventHub, `Arc<ResourceReaders>` / écrivains, `Arc<dyn SecretResolver>`, la fabrique d'inférence (`InferenceFactory` de ../workflow/subagent_step.sdd
-    réutilisée), `TurnGate`, l'horloge, les limites (`max_open_per_user` défaut 8, `idle_ttl` défaut 30 min avant déchargement mémoire).
+    réutilisée), `TurnGate`, l'horloge, les limites (`idle_ttl` défaut 30 min avant déchargement mémoire).
   `open(&self, subject: &str, context: &str, agent: Option<&str>) -> Result<SessionHandle, LymailleError>` (arbitrage `DEC-28` du 2026-11-05 —
     l'utilisateur choisit un **contexte**, pas un agent parmi N) : `Identity::resolve` ;
     contexte `H_…` (hôte) : `agent` **obligatoire** (`InvalidDefinition("host sessions need an explicit agent")`), nature `Work` uniquement
@@ -35,7 +35,7 @@ Must:
     `allowed_agents` du type, sinon `Forbidden("agent not allowed for this context type")` (erreur typée `MRD-LYMAILLE-002`, AC-19), et sa
     nature doit égaler le `session_kind` du type quand il en porte un ; ouvrir une session `Config` ne demande **aucun** statut admin — le droit est la visibilité du contexte
     (FR-9) ; les modules réservés de la session `Config` restent `AdminOnly` à l'usage (`assemble`) ;
-    plafond `max_open_per_user` (admin exempté) sinon `Forbidden("too many open sessions")` ; crée un identifiant opaque (UUID v4), sauvegarde
+    crée un identifiant opaque (UUID v4), sauvegarde
     l'état initial avec la colonne `context` de la ligne posée à `context` et la colonne `kind` à la nature résolue, rend
     `SessionHandle { id, kind, agent_id, context }`.
   La colonne `context` d'une session est **immuable après l'ouverture** : tout enregistrement ultérieur de la ligne (`save` du state par le tour,
@@ -77,6 +77,16 @@ Must:
     `send` et `send_auto` partagent un même chemin interne (`start_turn`) : seule l'origine du jeton et l'assemblage diffèrent.
   **Amendement 2026-12-12 (issue #123)** : `list` interroge l'index par `session_index().own_only()` : la liste de conversations d'un admin ne
     contient que les siennes et la limite s'applique à elles.
+  **Amendement 2026-12-13** :
+    (#126, DSD `DEC-37`) aucun plafond de sessions ouvertes : `SessionLimits` n'a plus `max_open_per_user`.
+    (#116) la reprise (contrôle des versions de toolsets) lit la même liste complétée que l'assemblage.
+    (#124) un échec d'assemblage d'un tour publie, par ./hub.sdd, un `TurnEnded { outcome: failed, response: "session assembly failed", code }`
+    où `code` désigne **l'étape** qui a échoué, jamais son détail : `agent_unavailable` (définition de l'agent), `profile_missing` (profil absent,
+    inconnu ou sans défaut), `provider_unavailable` (provider, secret, client d'inférence), `toolset_failed` (contexte, toolsets, droits, types
+    requis), `mcp_failed` (montage d'un serveur MCP), `internal` (le reste). L'étape est portée par le type d'erreur interne de l'assemblage,
+    jamais déduite d'un texte.
+    (#114) `pub(crate) async fn list_entries(&self, subject, filter, context: Option<&str>)` rend, pour chaque session, son résumé, son contexte et
+    sa date de dernière activité ; `list` (public) est inchangée.
 
 Must not:
   Attendre la fin d'un tour dans `send` ; lier un tour à la vie d'un client HTTP ou Matrix ; persister ou journaliser `token` ; révéler l'existence
@@ -142,6 +152,8 @@ Tasks:
     Validé 2026-12-10 (`cargo test --all-features` 2502 verts, 0 échec ; clippy `complet`, `defaut`, `workflow,lymaille` et `lymaille` propres ; `specdd lint`). Aucun trou : ./manager.rs de production inchangé par cette case ; non-vacuité prouvée par mutation de `../driver/delegation.rs`, restaurée.
   [x] Issue #123 : test d'abord, puis ./manager.rs ; après ../store/session_index.sdd.
     Validé 2026-12-13 (validator Sonnet PASS : batterie complète et banc PostgreSQL de la bibliothèque).
+  [ ] Issue #126 : retirer le plafond et son `Scenario` (tests d'abord : une neuvième ouverture réussit).
+  [ ] Issues #124, #116, #114 : tests d'abord, puis ./manager.rs.
 
 Done when:
   Les `Scenario` sont verts sous `lymaille` ; la spec est relue et approuvée avant ./manager.rs.
@@ -201,11 +213,6 @@ Scenario: le contexte de la session est immuable
   Given une session ouverte sur `c1`, puis un tour sauvegardé (`save` de la ligne par le tour)
   When on relit la ligne `sessions`
   Then la colonne `context` est toujours `c1` alors que `state`/`updated_at` ont changé, et `resume` rend `c1`
-
-Scenario: plafond de sessions ouvertes
-  Given `max_open_per_user = 2` et deux sessions ouvertes
-  When un non-admin ouvre une troisième
-  Then `Forbidden("too many open sessions")` ; un admin y parvient
 
 Scenario: fermer libère la session
   Given une session ouverte dont un tour est actif
@@ -336,3 +343,13 @@ Scenario: la liste d'un admin n'est pas vidée par les sessions des autres
   Given un admin ayant une session, puis plus de 50 sessions plus récentes d'un autre utilisateur
   When l'admin appelle `list` sans limite
   Then sa session est rendue
+
+Scenario: aucune limite au nombre de sessions ouvertes
+  Given vingt sessions ouvertes par un non-admin
+  When il en ouvre une autre
+  Then elle est ouverte
+
+Scenario: l'échec d'assemblage nomme son étape
+  Given un agent sans profil et un hôte sans profil par défaut, puis un contexte listant un toolset absent
+  When un tour est envoyé dans chaque cas
+  Then `turn_ended` porte `code: "profile_missing"` puis `code: "toolset_failed"`, et `response` reste `session assembly failed`

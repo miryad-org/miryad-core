@@ -6,7 +6,7 @@ Purpose:
     écrit à la main. Les types de `lymaille` (`Event`, `EventKind`, `ScriptRecord`, `McpRecord`) sont `#[non_exhaustive]` et ne peuvent pas porter `ts-rs` (règle des
     traits étrangers) : ce fichier est un **miroir** de la partie utile à un client, plus une variante d'extension `Host{kind, payload}` que l'application type de son
     côté et dont la crate n'interprète jamais le contenu. **Arbitré le 2026-11-03 :** les enregistrements `Script` et `McpCall` sont réduits à un **résumé** (ni texte de
-    script, ni arguments MCP) ; le détail reste lisible par la route d'historique (../http/routes.sdd) sous le droit du propriétaire. Fichier neuf, conception.
+    script — **levé le 2026-12-13, issue #125** : le source masqué et borné est porté —, ni arguments MCP) ; le détail reste lisible par la route d'historique (../http/routes.sdd) sous le droit du propriétaire. Fichier neuf, conception.
 
 Owns:
   ./event.rs
@@ -20,9 +20,9 @@ Must:
     **RFC 3339 UTC** (conversion du `Timestamp` de `lymaille` par `timestamp_rfc3339`, vérifiée par `un_evenement_de_tour_est_type`). `Clone`, `Debug`, `PartialEq`, `Serialize`, `Deserialize`, `ts_rs::TS`.
   `pub enum SessionEventKind` — `#[serde(tag = "type", rename_all = "snake_case")]`, mêmes dérives. Variantes **typées**, champs `u64` annotés `#[ts(type = "number")]` (`ts-rs`
     exporte `u64` en `bigint` alors que JSON porte un nombre : l'annotation évite un contrat TS faux) :
-    `TurnStarted { turn }`, `TextDelta { turn, text }`, `TurnEnded { turn, outcome: SessionOutcome, response }`, `RunEnded { run: String, outcome }`,
+    `TurnStarted { turn }`, `TextDelta { turn, text }`, `TurnEnded { turn, outcome: SessionOutcome, response, code: Option<String> }`, `RunEnded { run: String, outcome }`,
     `TokenUsage { prompt, completion }`, `TodoChanged`, `TitleChanged { title }`, `ReviewRequested { reason }`,
-    `Script { agent, duration_ms, result, truncated, error: Option<String> }` (**sans** texte de script), `McpCall { role, function, status, duration_ms }` (**sans** arguments),
+    `Script { agent, script, script_truncated, duration_ms, result, truncated, error: Option<String> }`, `McpCall { role, function, status, duration_ms }` (**sans** arguments),
     `McpReconnect { role, attempt, delay_ms }`, `InferenceRetry { attempt, delay_ms, error_class }`, `Overrun { elapsed_ms }`, `ResponseTruncated { has_text, has_tool_calls }`,
     `UserMessage { turn, text }` et `ToolCallSummary { turn, tool, call_id, has_result }` — **propres à l'historique** (arbitrage du 2026-11-05, `../http/routes.sdd`) :
       aucune conversion `From<&Event>` ne les produit, seule la route d'historique les émet ; `text` est déjà expurgé par l'appelant ; `ToolCallSummary` **sans arguments** ni résultat ;
@@ -49,9 +49,14 @@ Must:
     `AutoTurnStarted { watchers: Vec<String> }` — **propre à miryad** : aucune conversion `From<&Event>` ne la produit, seul le gestionnaire la publie (`EventHub::publish_delegation`, ./hub.sdd) juste avant un tour lancé par des watchers (`DEC-5` (c)) ; identifiants des watchers demandeurs, jamais leur texte ;
     `WatcherDisarmed { watcher: String }` — **propre à miryad** : le plafond horaire a désarmé ce watcher (`DEC-5` (d)), publié par le gestionnaire.
     `RunEnded` existe déjà (miroir) et ne change pas. `lymaille` 0.6.0 n'émet aucun événement de démarrage de run ni de déclenchement de watcher : l'hôte n'en invente pas (DSD `OI-5`, écart assumé avec la lettre de `FR-7`). Ni la tâche confiée à un sous-agent, ni son résultat, ni le texte d'un watcher, ni le contenu d'une notification n'entrent dans un événement (`CON-4`). L'export TypeScript (`SessionEventKind.ts`) porte les trois variantes ; aucun fichier de plus dans la liste d'`export_typescript`.
+  **Amendement 2026-12-13 (issues #124, #125)** : `TurnEnded::code` n'est présent que pour un échec d'assemblage (absent du JSON sinon, et à la
+    relecture d'un événement journalisé sans ce champ). `Script::script` est le source exécuté, **déjà masqué** par `lymaille`, borné ici à
+    16 384 caractères (`script_truncated` dit s'il a été coupé, à une frontière de caractère) ; un événement journalisé sans ces deux champs se
+    relit avec `""` et `false`. L'ancienne règle « ni texte de script » est levée pour le propriétaire de la session ; les arguments MCP restent
+    exclus.
 
 Must not:
-  Reprendre dans un événement le texte d'un script, les arguments d'un appel MCP, un secret, le corps d'une mémoire ou un contenu de session autre que le texte du tour ; interpréter,
+  Reprendre dans un événement les arguments d'un appel MCP, un secret, le corps d'une mémoire ou un contenu de session autre que le texte du tour ; interpréter,
     valider ou modifier le `payload` d'un événement `Host` ; faire échouer ou paniquer la conversion `From<&Event>`.
 
 Depends on:
@@ -93,6 +98,7 @@ Tasks:
     Validé 2026-12-07 (synthèse validator PASS, aucun écart bloquant ; fmt ; 20 tests `lymaille::interactive::event` sur `complet` et `lymaille`, clippy `-D warnings` rc 0 sur `complet`, `defaut`, `lymaille` ; `specdd lint` 0/0). `kind_of` produit `RunInterrupted` et jamais `AutoTurnStarted` ni `WatcherDisarmed` ; mutation (`session` ↔ `run`) rouge sur deux tests. La table des miroirs est scindée en `cas_miroites_tour` et `cas_miroites_delegation` pour `clippy::too_many_lines` (convention du dépôt, aucun `#[allow]`).
   [x] Export TypeScript des variantes de délégation (lot 9, run F-a) : test d'abord (`SessionEventKind.ts` contient les trois variantes, `watchers` typé `Array<string>`, aucun fichier nouveau ; la liste `EXPECTED_EXPORTS` est inchangée), puis ./event.rs si une annotation `#[ts(...)]` manque. Après la case précédente.
     Validé 2026-12-07 (même synthèse validator) : verte d'emblée après la case précédente — `ts-rs` exporte les trois variantes dès leur déclaration, aucune annotation `#[ts(...)]` n'a manqué ; le test sert de verrou (noms, `watchers: Array<string>`, liste de fichiers inchangée).
+  [ ] Issues #124, #125 : les champs et leur export TypeScript ; tests d'abord (le `Scenario` du résumé de script suit).
 
 Done when:
   Les `Scenario` sont verts sous `lymaille` ; la spec est relue et approuvée avant ./event.rs.
@@ -167,3 +173,13 @@ Scenario: l'export TypeScript couvre les variantes de délégation (2026-12-07)
   Given un répertoire temporaire
   When `export_typescript(dir)` est appelé
   Then `SessionEventKind.ts` contient `run_interrupted`, `auto_turn_started` et `watcher_disarmed`, `watchers` y est un tableau de chaînes, et la liste rendue ne compte aucun fichier de plus qu'avant l'amendement
+
+Scenario: le script exécuté est porté, borné et masqué
+  Given un `ScriptRecord` au script masqué de 20 000 caractères
+  When l'événement est converti
+  Then `script` en porte 16 384, `script_truncated` vaut `true`
+
+Scenario: un événement journalisé avant ces champs se relit
+  Given le JSON d'un `script` et d'un `turn_ended` sans les champs neufs
+  When il est désérialisé
+  Then il se relit avec les valeurs absentes

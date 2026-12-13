@@ -105,6 +105,9 @@ Must:
       sous-agent ne pouvait faire qu'un appel d'outil, la soumission ; `run_batch` de `lymaille` 0.5.2 termine le tour dès que le collecteur est
       conclu, sans requête de clôture : le `Scenario` « un rejeu reprend la session sauvegardée » (une seule requête) reste vrai. La documentation de
       la constante est réécrite en conséquence ; `/Cargo.toml` passe à `lymaille = "0.5.2"` (version minimale, `Cargo.lock` mis à jour).
+  **Amendement 2026-12-13 (issue #116, DSD `lymaille#DEC-36`)** : la liste d'un contexte stocké (contexte `SUBAGENT_CONTEXT_TYPE` du step, ou
+    contexte stocké d'un run délégué) est complétée par `LymailleHost::context_toolsets` pour le **sujet du run**, par la fonction de
+    ../lymaille/interactive/assemble.sdd et avec les mêmes règles (nom ajouté introuvable ignoré avec avis, droits inchangés).
 
 Must not:
   Utiliser un principal par défaut, ou le `subject` d'une autre source que `RunInfo::trigger` ; relire le `trigger` depuis `config` ou `inputs`.
@@ -225,6 +228,7 @@ Tasks:
     Validé le 2026-12-02 (validator PASS : fmt OK ; test --all-features 2147/0 ; clippy --all-features --all-targets, clippy lymaille seule et vanyline (test 2097/0 + clippy --all-targets) à zéro warning ; mutations `take(1)` sur `toolset_context_roles` (2 rouges) et `Vec::new()` sur `context_roles` (9 rouges) détectées ; comportement identique à l'ancienne lecture JSON (même tri, aucun filtrage possible)).
   [x] #118 (2026-12-12) : même règle de liste réservée que l'assemblage ; `Scenario` « un step subagent refuse … », test d'abord. Dépend de ../lymaille/identity.sdd.
     Validé 2026-12-12 (synthèse validator PASS après un FAIL corrigé — forme tableau d'un toolset non contrôlée à la sauvegarde — : mutations discriminantes, `cargo test` sur les quatre profils, clippy quatre profils, `cargo hack`, `cargo tree`, `specdd lint`, banc PostgreSQL `lymaille::` et `workflow::`).
+  [ ] Issue #116 : test d'abord, puis l'ajout ; après ../lymaille/interactive/assemble.sdd.
 
 Done when:
   Les `Scenario` unitaires sont verts sous `all(workflow, lymaille)` et `--all-features` ; les specs de ../lymaille/ sont approuvées avant
@@ -380,3 +384,8 @@ Scenario: un gabarit invalide échoue le step sans tour
   Given un agent sous-agent dont le prompt cite une variable absente
   When le step est exécuté
   Then `StepError { retryable: false }` au message exact `system prompt template invalid`, sans requête d'inférence ni ligne du gabarit
+
+Scenario: un step de workflow voit les toolsets ajoutés pour son propriétaire
+  Given un hôte qui ajoute `G_extra` au contexte des sous-agents pour `alice`
+  When un run d'`alice` puis un run de `bob` exécutent le même step
+  Then seul le sous-agent d'`alice` monte `G_extra`

@@ -28,6 +28,8 @@ Must:
     de `ts-rs`. Les dérives n'ajoutent aucun attribut `serde` et ne changent **aucune** sérialisation. Le `Model` n'est exporté que par l'export TypeScript de ../interactive/event.sdd (aucun `#[ts(export)]`).
   **Amendement du 2026-11-13 (issue #75)** : même règle que ./agent.sdd pour la colonne dérivée `profile` : le nom du profil, ou la chaîne vide pour une définition sans profil explicite (aucune migration).
   Compiler sous `#[cfg(feature = "lymaille")]`.
+  **Amendement 2026-12-13 (issue #128, ./mod.sdd)** : facultatifs dans le corps : `id`, `created_at`, et `owner_id`, `agent_id`, `kind`, `profile`. `created_at` posé par le serveur à
+    la création, repris de la ligne existante à la mise à jour, quelle que soit la valeur reçue.
 
 Must not:
   Contrôler un droit d'accord de modules (la définition n'en porte plus, DEC-32) ; relire l'état admin ; mettre en cache un `CallerPrincipal` ; écrire au catalogue ; coder un `MRD-*` ; citer le prompt.
@@ -77,6 +79,7 @@ Tasks:
     Ratifié (2026-11-23, développeur principal) : le libellé se lit « la dépendance à ../identity.rs **pour le contrôle des droits** disparaît de ce fichier » — @classify (étape 4, DSD `DEC-9`) vit dans ../identity.rs et reste appelé (private_agent.rs:82) ; rien à corriger dans le code.
   [x] Lot 6, case A6 (contrôle du gabarit à l'écriture, arbitré le 2026-12-03) : test d'abord (`Scenario` « un prompt au gabarit invalide est refusé à l'écriture »), puis le contrôle dans le hook ; les deux fichiers de définitions d'agents (catalogue et privé) dans la même case.
     Validé le 2026-12-03 (validator PASS : même batterie verte ; mutations contrôle neutralisé et cause recopiée dans le message rouges ; création et mise à jour refusées au texte fixe, gabarit valide et prompt sans `{{` acceptés).
+  [ ] Issue #128 : défauts serde et `created_at` du serveur ; test d'abord.
 
 Done when:
   Les `Scenario` sont verts sous `lymaille` ; la spec est relue et approuvée avant ./private_agent.rs.
@@ -135,3 +138,8 @@ Scenario: un prompt au gabarit invalide est refusé à l'écriture
   Given une définition d'agent dont le prompt contient `Bonjour {{#if cluster}} sans fin`
   When le hook de création puis celui de mise à jour sont appelés
   Then chacun refuse par la `HookError` « invalid agent: system prompt template invalid », sans ligne du gabarit, et rien n'est écrit ; un prompt sans `{{` ou au gabarit valide est accepté
+
+Scenario: le corps minimal suffit et les dates sont celles du serveur
+  Given un corps sans les champs facultatifs, puis le même avec un `created_at` du passé
+  When la ressource est créée, puis mise à jour
+  Then les deux écritures réussissent, `created_at` est l'instant de création et ne change plus, les colonnes dérivées sont remplies
