@@ -1864,6 +1864,70 @@ async fn list_resume_les_sessions_de_l_appelant() {
     );
 }
 
+/// Ligne de session posée brutalement (motif de `../store/session_index.rs`) : état minimal
+/// chargeable par `SessionState::from_json`, horodatage figé pour un tri déterministe.
+async fn inserer_session_brute(db: &DatabaseConnection, subject: &str, id: &str, at: &str) {
+    let state = json!({
+        "id": id,
+        "agent": { "name": "main", "fingerprint": "sha-1" },
+        "format": { "major": 1, "minor": 0 },
+        "history": [{ "role": "user", "content": "hello" }],
+    })
+    .to_string();
+    db.execute_unprepared(&format!(
+        "INSERT INTO miryad_lymaille_sessions (subject, session_id, kind, state, updated_at) \
+         VALUES ('{subject}', '{id}', 'work', '{state}', '{at}')"
+    ))
+    .await
+    .expect("ligne de session de test insérée");
+}
+
+/// `Scenario` « un admin liste ses propres sessions via le gestionnaire » (issue #123,
+/// `Amendement 2026-12-12`) : l'index restreint par `own_only()` filtre sur le `subject`
+/// **avant** la limite — 55 sessions plus récentes de bob ne chassent pas la seule session
+/// de l'admin au-delà de la limite par défaut (50). Sans `own_only()` (inspection `FR-9`,
+/// ./assemble.rs) le comportement demeure : un admin voit toutes les sessions.
+#[tokio::test(flavor = "multi_thread")]
+async fn admin_liste_uniquement_ses_sessions_via_le_gestionnaire() {
+    let db = test_db().await;
+    compte(&db, "admin", true).await;
+    compte(&db, "bob", false).await;
+
+    // La session de l'admin est la plus ancienne ; les 55 de bob sont toutes plus récentes :
+    // sans cloisonnement avant la limite, la session de l'admin serait chassée des 50 premières.
+    inserer_session_brute(&db, "admin", "s-admin", "2026-12-01T00:00:01Z").await;
+    for index in 0..55 {
+        inserer_session_brute(
+            &db,
+            "bob",
+            &format!("s-bob-{index}"),
+            &format!("2026-12-02T00:00:{index:02}Z"),
+        )
+        .await;
+    }
+
+    let manager = SessionManager::new(deps_with(
+        db.clone(),
+        Arc::new(ScriptFactory(Arc::new(ScriptedProvider::new(Vec::new())))),
+        None,
+        Limits::default(),
+    ));
+    let resumes = manager
+        .list("admin", &SessionFilter::new())
+        .await
+        .expect("la liste de l'admin réussit");
+    assert_eq!(
+        resumes.len(),
+        1,
+        "l'admin ne voit que sa propre session, au-delà de la limite : {resumes:?}"
+    );
+    assert_eq!(
+        resumes[0].id().as_str(),
+        "s-admin",
+        "la session listée est celle de l'admin"
+    );
+}
+
 // ── Issue #81 lot 1 — porte de tour partagée (DSD `DEC-31`) ──────────────
 
 /// Scenario « deux répliques, un seul tour » : deux `SessionManager` sur la même base

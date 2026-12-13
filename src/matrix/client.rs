@@ -36,7 +36,7 @@ use sea_orm::DatabaseConnection;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::task::JoinHandle;
 
-use crate::matrix::config::{MatrixConfig, validate_ca_cert_pem};
+use crate::matrix::config::{MatrixConfig, validate_ca_cert_pem, validate_room_id};
 use crate::matrix::device_code::{self, DeviceCodePrompt, DeviceCodeTokens};
 use crate::matrix::error::{MatrixError, from_sdk};
 use crate::matrix::session::{self, StoredSession};
@@ -490,8 +490,11 @@ async fn build_client(
     Ok((store, client))
 }
 
-/// Identifiant de salle `!x:y`. Un alias (`#x:y`) ou une forme invalide est `InvalidId`.
+/// Identifiant de salle `!x:y`. Un alias (`#x:y`) ou une forme invalide est `InvalidId`. La règle
+/// est partagée avec `config::validate_room_id` (issue #132, 2026-12-12) : `!` seul est refusé —
+/// le parseur `ruma` l'accepterait, le refus explicite vit dans la règle commune.
 fn parse_room_id(room_id: &str) -> Result<OwnedRoomId, MatrixError> {
+    validate_room_id(room_id)?;
     RoomId::parse(room_id).map_err(|_| MatrixError::InvalidId(room_id.to_owned()))
 }
 
@@ -750,7 +753,7 @@ mod tests {
     use super::{
         MatrixClient, MessageKind, MessageRelation, OAUTH_CLIENT_KEY, SessionImport, apply_thread,
         build_client, build_content, decode_client_id, device_code_ca_certificate, device_code_http_client,
-        encode_client_id, from_edit_error, from_fetch_error, load_client_id, oauth_session,
+        encode_client_id, from_edit_error, from_fetch_error, load_client_id, oauth_session, parse_room_id,
         sdk_ca_certificates, text_message,
     };
     use crate::matrix::config::{MatrixConfig, TEST_CA_PEM};
@@ -874,6 +877,30 @@ mod tests {
         assert!(
             matches!(result, Err(MatrixError::InvalidId(_))),
             "obtenu : {result:?}"
+        );
+    }
+
+    // Amendement 2026-12-12 (issue #132) : `parse_room_id` partage la règle de
+    // `config::validate_room_id` — `!` seul est refusé (le parseur ruma l'accepterait, d'où le
+    // refus explicite). Sondé directement : la fonction est pure, le test ne touche jamais au
+    // réseau (invariante de `imported_client`).
+    #[test]
+    fn parse_room_id_refuses_lone_bang() {
+        let result = parse_room_id("!");
+        assert!(
+            matches!(result, Err(MatrixError::InvalidId(_))),
+            "`!` seul → InvalidId, obtenu : {result:?}"
+        );
+        assert!(
+            parse_room_id("!abc:example.org").is_ok(),
+            "un identifiant de salle `!local:domaine` reste accepté"
+        );
+        assert!(
+            matches!(
+                parse_room_id("#salon:example.org"),
+                Err(MatrixError::InvalidId(_))
+            ),
+            "l'alias reste refusé"
         );
     }
 

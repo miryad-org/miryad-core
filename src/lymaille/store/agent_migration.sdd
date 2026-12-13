@@ -1,0 +1,86 @@
+Spec: agent_migration — relecture des définitions d'agents écrites par `lymaille` 0.3 (`m20261212_000001_lymaille_legacy_agent_definitions`)
+
+Platform: Rust/miryad-core/lib — sea-orm-migration ; feature `lymaille`
+
+Purpose:
+  Migration de données (issue #119). `lymaille` 0.3 sérialisait toujours `modules` et `toolsets`, `[]` compris ; depuis 0.7, `toolsets: []` signifie
+    « aucun toolset » et un agent `work` ou `config` qui porte la clé est refusé à la réécriture. La migration réécrit ces définitions à la forme actuelle.
+    La clé `modules`, que seule l'ancienne forme porte, est le **discriminant** : un `toolsets: []` écrit depuis 0.5 (restriction voulue) n'est jamais touché.
+    Fichier neuf, conception.
+
+Owns:
+  ./agent_migration.rs
+
+Can modify:
+  ./publish.rs — visibilité `pub(crate)` de la fonction d'empreinte, sans changement de calcul
+  ./draft_migration.rs — tests seulement : leurs `down` comptent les migrations ajoutées en fin de liste
+
+References:
+  ./draft_migration.sdd — précédent de forme (migration de données d'un module, hors de `migration.rs`)
+  ./publish.sdd — empreinte `managed_digest`
+
+Must:
+  `pub(crate) fn agent_migrations() -> Vec<Box<dyn MigrationTrait>>` rend exactement une entrée, nommée `m20261212_000001_lymaille_legacy_agent_definitions`.
+  `up` parcourt `miryad_lymaille_agents` et `miryad_lymaille_catalog_agents`. Pour chaque ligne dont `definition` est un objet JSON **portant la clé
+    `modules`** : retirer `modules` ; retirer `toolsets` si elle vaut `[]` ou si le `kind` de la définition n'est pas `sub` ; écrire la définition.
+    Une liste non vide d'un sous-agent est conservée. Une ligne sans `modules`, ou dont `definition` n'est pas un objet, reste intacte.
+  Chaque réécriture vise **la seule ligne lue**, par sa clé primaire `id` : sur la table privée, `agent_id` n'est unique que par propriétaire.
+  Sur `catalog_agents`, quand `managed_digest` est égal à l'empreinte du contenu **avant** réécriture, le recalculer sur le contenu réécrit (la ligne
+    reste « non modifiée » pour l'hôte qui la publie) ; sinon (ligne déjà divergente ou non gérée) ne pas y toucher.
+  Portable SQLite et PostgreSQL ; rejouable sans effet. `down` ne fait rien et réussit (les clés retirées ne portent plus de sens).
+
+Must not:
+  Modifier une autre colonne ou une autre table ; journaliser le contenu d'une définition ; échouer sur une ligne que ce fichier ne sait pas lire.
+
+Depends on:
+  ./publish.rs, @sea_orm_migration
+
+Exposes:
+  `agent_migrations`
+
+Tasks:
+  [x] Tests d'abord (un par `Scenario`, SQLite mémoire), puis ./agent_migration.rs.
+    Validé 2026-12-13 (validator Sonnet PASS : batterie complète et banc PostgreSQL de la bibliothèque).
+
+Done when:
+  Les `Scenario` sont verts sous `lymaille` ; la spec est relue et approuvée avant ./agent_migration.rs.
+
+Scenario: un sous-agent de la forme 0.3 retrouve la liste du contexte
+  Given un sous-agent stocké avec `"modules": []` et `"toolsets": []`
+  When la migration est appliquée
+  Then la définition relue ne porte plus ces deux clés
+
+Scenario: un agent de travail de la forme 0.3 se réenregistre
+  Given un agent `work` stocké avec `"modules": ["x"]` et `"toolsets": ["git"]`
+  When la migration est appliquée
+  Then `AgentDefinition::validate` accepte la définition relue
+
+Scenario: la restriction d'un sous-agent est conservée
+  Given un sous-agent de la forme 0.3 avec `"toolsets": ["git"]`
+  When la migration est appliquée
+  Then `toolsets` vaut toujours `["git"]`
+
+Scenario: un « aucun toolset » écrit depuis 0.5 n'est pas élargi
+  Given un sous-agent stocké avec `"toolsets": []` et sans clé `modules`
+  When la migration est appliquée
+  Then la définition est inchangée
+
+Scenario: une ligne gérée reste publiable
+  Given une ligne de catalogue gérée, non modifiée, à la forme 0.3
+  When la migration est appliquée puis l'hôte publie une version supérieure
+  Then la publication est acceptée (pas `Modified`)
+
+Scenario: une ligne modifiée à la main reste modifiée
+  Given une ligne de catalogue gérée dont le contenu diverge de `managed_digest`, à la forme 0.3
+  When la migration est appliquée
+  Then `managed_digest` est inchangé
+
+Scenario: deux propriétaires d'un même identifiant d'agent gardent chacun le leur
+  Given `alice` et `bob` ayant chacun un agent privé `helper` à la forme 0.3, de prompts différents
+  When la migration est appliquée
+  Then chaque ligne garde son prompt et son `kind`
+
+Scenario: les tests de la migration des brouillons défont toujours la leur
+  Given le `Migrator` complet, sous PostgreSQL
+  When les tests de ./draft_migration.rs défont leur migration
+  Then `draft` revient bien en `json` avant d'être reconverti, sous toute combinaison de features

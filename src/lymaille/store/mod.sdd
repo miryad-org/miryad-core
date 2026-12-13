@@ -98,6 +98,8 @@ Tasks:
     Une fois arbitré : spec `./publish.sdd` (Owns `./publish.rs`), amendement de ./mod.sdd (déclaration, ré-export), de ./../migration.sdd (colonnes) et des hooks des définitions concernées ; DSD `lymaille` à
     étendre (exigence, décision) par le développeur principal. `Scenario` d'acceptation : base fraîche et aucun sujet admin → publication réussie ; seconde publication → `Unchanged` partout ; ligne modifiée par un admin
     → intacte ; ligne gérée non modifiée et version supérieure → mise à jour ; version égale ou inférieure → intacte. Parité REST/MCP sans objet (fonction de bibliothèque).
+  [x] Issue #119 : déclarer `agent_migration` et ré-exporter `agent_migrations` comme `draft_migrations` ; après ./agent_migration.sdd.
+    Validé 2026-12-13 (validator Sonnet PASS : batterie complète et banc PostgreSQL de la bibliothèque).
 
 Done when:
   Les `Scenario` sont verts sous `lymaille` ; la spec est relue et approuvée avant ./mod.rs.

@@ -28,6 +28,8 @@ Must:
       texte **déjà masqué** stocké par l'audit.
   Erreurs : `DbErr` → `SessionError::Store(texte expurgé)`.
   Compiler sous `#[cfg(feature = "lymaille")]`.
+  **Amendement 2026-12-12 (issue #123)** : `pub(crate) fn own_only(self) -> Self` rend un index dont `list` filtre sur le `subject` **même pour un
+    admin**, avant la limite. Sans cet appel, rien ne change (inspection par la session de configuration, `FR-9`).
 
 Must not:
   Lister la session d'un autre utilisateur pour un non-admin ; renvoyer un état, un historique ou une variable ; mettre en cache le droit admin.
@@ -46,6 +48,8 @@ Tasks:
     `MIRYAD_TEST_PG_URL`), puis lecture au type de la colonne dans ./session_index.rs, conversion en `u64` inchangée. Le validator relit les
     autres lectures de colonnes entières de `src/lymaille/store/` (type lu contre type migré) et nomme tout autre écart.
     Validé le 2026-12-03 (validator PASS : lecture de `turn` en `Option<i32>` conforme au type migré ; un tour négatif ramené à 0 avec un `warn` sans contenu ; Scenario vert sous SQLite et sous le banc PostgreSQL ; mutation i64 rouge sous PostgreSQL (2 tests) ; audit des lectures entières de `src/lymaille/` sans autre écart ; fmt, test --all-features (2179 ok), clippy --all-features --all-targets et clippy --features lymaille verts ; 18 échecs PostgreSQL restants, tous couverts par P2 (7) et P3 (11)).
+  [x] Issue #123 : test d'abord, puis `own_only`.
+    Validé 2026-12-13 (validator Sonnet PASS : batterie complète et banc PostgreSQL de la bibliothèque).
 
 Done when:
   Les `Scenario` sont verts sous `lymaille` ; la spec est relue et approuvée avant ./session_index.rs.
@@ -79,3 +83,8 @@ Scenario: script_errors se relit sous PostgreSQL
   Given une base PostgreSQL de test (`MIRYAD_TEST_PG_URL`) et deux erreurs de script consignées aux tours 1 et 3 d'une session d'`alice`
   When `alice` appelle `script_errors` sur cette session
   Then les deux erreurs reviennent, aux tours 1 puis 3, sans erreur de décodage ; le même test passe sous SQLite
+
+Scenario: la limite porte sur ses propres sessions quand l'index est restreint
+  Given un admin ayant une session ancienne, et deux sessions plus récentes de `bob`
+  When il appelle `list` avec `with_limit(2)` sur `own_only()`
+  Then sa session est rendue, aucune de `bob`

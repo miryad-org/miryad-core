@@ -44,6 +44,9 @@ Must:
     HTTP de `matrix-sdk` (à relire en source à l'implémentation), jamais par recherche de sous-chaîne dans
     un message.
   Compiler sous `#[cfg(feature = "matrix")]`.
+  **Amendement 2026-12-12 (issue #129)** : `from_sdk` rend `Network { retryable: true }` pour `matrix_sdk::Error::ConcurrentRequestFailed`
+    (requête dédupliquée dont l'exécution partagée a échoué : un nouvel essai rend la cause réelle) et `matrix_sdk::Error::Timeout`, avec un
+    message fixe. Les autres variantes non-HTTP restent `Sdk`, non retryable.
 
 Must not:
   Embarquer un jeton d'accès, une passphrase ou un contenu de message dans un message d'erreur.
@@ -71,6 +74,8 @@ Tasks:
     Validé 2026-11-18 (implementer Qwen `qwen3.8-flash-next`, validator Sonnet GO, batterie 17+17, fmt, `cargo tree`, `specdd lint` verts ; banc live Matrix rejoué 7/7 sous `matrix-sdk` 0.19 contre Palpo/MAS ; PostgreSQL réel non joué).
   [x] Purge `#[non_exhaustive]` (amendement 2026-12-05, DSD `miryad-core` `DEC-5`, case P de /miryad-core.sdd) : retirer l'attribut de `MatrixError` dans ./error.rs ; retirer, dans la crate et dans `tests/`, les bras `_` que ce retrait rend inutiles (`unreachable_patterns`) ; aucun `Scenario` neuf, aucun code `MRD-*` neuf, comportement inchangé. Rupture listée au CHANGELOG 0.5.0.
     Validé 2026-12-05 (validator PASS : attribut retiré des dix-huit enums, grep ne rend que `MatrixMessage`/`HostCall`, trois bras `other @ …::Invalid(_)` et deux `_` de `tests/` retirés à comportement constant ; batterie complet/defaut/vanyline + clippy par feature verts, specdd lint 0/0).
+  [x] Issue #129 : test d'abord, puis ./error.rs.
+    Validé 2026-12-13 (validator Sonnet PASS : batterie complète et banc PostgreSQL de la bibliothèque).
 
 Done when:
   Les `Scenario` sont verts ; la spec est relue et approuvée avant ./error.rs.
@@ -89,3 +94,8 @@ Scenario: 429 et 5xx sont retryables, 403 et 404 ne le sont pas
   Given des erreurs `matrix-sdk` portant les statuts HTTP 429, 502, 403, 404
   When `from_sdk` est appelé sur chacune
   Then les résultats sont `Network{retryable:true}`, `Network{retryable:true}`, `RoomUnavailable`, `RoomUnavailable`
+
+Scenario: les erreurs transitoires du SDK sont retryables
+  Given `matrix_sdk::Error::ConcurrentRequestFailed` puis `matrix_sdk::Error::Timeout`
+  When `from_sdk` est appelé sur chacune
+  Then les résultats sont `Network{retryable:true}`

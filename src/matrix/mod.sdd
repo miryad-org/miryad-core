@@ -59,6 +59,10 @@ Must:
   **Amendement 2026-12-06 (pont vers le journal d'événements, DSD `matrix` `FR-14` à `FR-16`)** : sous `#[cfg(all(feature = "matrix", feature = "events"))]`, déclarer `pub mod events;` (./events.sdd) et
     ré-exporter à plat `events::{MatrixEventsBridge, MatrixAudienceRule, register_matrix_kind, MATRIX_MESSAGE_KIND, MATRIX_BODY_MAX_BYTES}`. Aucune feature neuve, aucun changement de `Cargo.toml` : sans l'une des deux features
     le module n'existe pas. Le rustdoc du module ajoute au paragraphe « pas de rattrapage » que les messages reçus pendant une coupure ne deviennent jamais des événements.
+  **Amendement 2026-12-12 (issues #132, #135)** : ré-exporter à plat `config::{validate_user_id, validate_room_id}`. Le `//!` dit `matrix-sdk`
+    **`0.19`** (plus de pin `0.18` ni de conflit annoncé entre `matrix-sdk` et SeaORM) et, pour `libsqlite3-sys`, le cas relevé par un hôte :
+    si la résolution choisit `0.40.0` pour une dépendance sqlite de l'hôte et que la construction échoue,
+    `cargo update -p libsqlite3-sys --precise 0.38.2`. La feature `matrix` elle-même n'impose aucun épinglage.
 
 Must not:
   Monter une route `axum` ou ouvrir un état global (`static`, `OnceLock`) : le client est une valeur
@@ -99,6 +103,9 @@ Tasks:
     base — moins coûteux qu'un `StateStore` persistant (trait d'une cinquantaine de méthodes).
   [x] Déclarer `mod tls;` (module privé, `pub(crate)` pour `install_crypto_provider`) dans ./mod.rs (arbitré le 2026-11-18, DSD `matrix` `DEC-4`) ; aucune nouvelle ré-exportation publique ; `Exposes` inchangé. Périmètre : ./mod.rs seul, après ./tls.sdd.
     Validé 2026-11-18 (implementer Qwen `qwen3.8-flash-next`, validator Sonnet GO, batterie 17+17, fmt, `cargo tree`, `specdd lint` verts ; banc live Matrix rejoué 7/7 sous `matrix-sdk` 0.19 contre Palpo/MAS ; PostgreSQL réel non joué).
+  [x] Issues #132, #135 : ré-exports, test de chemins plats, commentaire de tête ; vérifier par `cargo tree` qui tire `libsqlite3-sys` avant d'écrire la phrase, `[?]` si le cas n'est pas confirmé.
+    [?] Échec de construction chez l'hôte avec libsqlite3-sys 0.40.0 non reproduit depuis cette crate (rapporté par l'issue #135).
+    Validé 2026-12-13 (validator Sonnet PASS : batterie complète et banc PostgreSQL de la bibliothèque).
 
 Done when:
   Les `Scenario` sont verts ; `cargo build --no-default-features --features matrix` et `--all-features`
