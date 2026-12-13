@@ -2,10 +2,13 @@
 //! (historique et flux) et rejoindre une salle, sans logique de conversation — la couche chatbot
 //! consomme [`MatrixEventHandler`](crate::matrix::MatrixEventHandler).
 //!
-//! Construit sur `matrix-sdk`, **épinglé en `0.18`** : `matrix-sdk` ≥ 0.19 impose `libsqlite3-sys` 0.38
-//! et casse le graphe avec le `sqlx-sqlite` de SeaORM (`links = "sqlite3"`). Aucune feature `sqlite` de
-//! `matrix-sdk` n'est activée : l'état de chiffrement vit dans la base de l'application ([`store`](crate::matrix::store)).
-//! L'API publique n'expose aucun type de `matrix-sdk` ni de `ruma`.
+//! Construit sur `matrix-sdk` **`0.19`** : l'ancien pin `0.18` et le conflit annoncé entre
+//! `matrix-sdk` et SeaORM ont disparu. Pour `libsqlite3-sys`, cas relevé par un hôte : si la
+//! résolution choisit `0.40.0` pour une dépendance sqlite de l'hôte et que la construction échoue,
+//! `cargo update -p libsqlite3-sys --precise 0.38.2`. La feature `matrix` elle-même n'impose aucun
+//! épinglage. Aucune feature `sqlite` de `matrix-sdk` n'est activée : l'état de chiffrement vit
+//! dans la base de l'application ([`store`](crate::matrix::store)). L'API publique n'expose aucun
+//! type de `matrix-sdk` ni de `ruma`.
 //!
 //! # Déploiement requis
 //!
@@ -37,7 +40,7 @@ pub mod sync;
 mod tls;
 
 pub use client::{MatrixClient, MessageKind, MessageRelation, SessionImport};
-pub use config::MatrixConfig;
+pub use config::{MatrixConfig, validate_room_id, validate_user_id};
 pub use device_code::DeviceCodePrompt;
 pub use error::MatrixError;
 #[cfg(all(feature = "matrix", feature = "events"))]
@@ -82,5 +85,9 @@ mod tests {
         witness_events(None, None, None, None);
         #[cfg(all(feature = "matrix", feature = "events"))]
         witness_bridge(None, None);
+        // Amendement 2026-12-12 (issues #132, #135) : les deux analyseurs d'identifiants sont
+        // ré-exportés à plat — le test nomme leurs chemins plats.
+        let _: fn(&str) -> Result<(), crate::matrix::MatrixError> = crate::matrix::validate_user_id;
+        let _: fn(&str) -> Result<(), crate::matrix::MatrixError> = crate::matrix::validate_room_id;
     }
 }

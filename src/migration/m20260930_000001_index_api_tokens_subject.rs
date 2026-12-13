@@ -180,7 +180,9 @@ mod tests {
     /// l'amendement 2026-11-27 qui ajoute la migration des notifications en toute fin, puis
     /// l'amendement 2026-11-27 (case F3 du lot 2) qui ajoute la migration des flux en **toute**
     /// fin, et l'amendement 2026-11-29 (case V3 du lot 3) qui ajoute la vectorisation des entrées
-    /// de flux sous `feeds` **et** `embedding`, chacune en dernier).
+    /// de flux sous `feeds` **et** `embedding`, puis l'amendement 2026-12-12 (issues #119, #121)
+    /// qui ajoute la relecture des définitions d'agents 0.3 sous `lymaille` et la clé
+    /// propriétaire des tableaux sous `dashboards`, chacune en dernier).
     #[tokio::test]
     async fn get_migration_files_registers_the_index_migration_after_the_three_internals() {
         let files = Migrator::get_migration_files();
@@ -223,6 +225,10 @@ mod tests {
         expected.push("m20261204_000001_add_lymaille_memory_embedding");
         #[cfg(feature = "lymaille")]
         expected.push("m20261205_000001_lymaille_toolset_draft_jsonb");
+        #[cfg(feature = "lymaille")]
+        expected.push("m20261212_000001_lymaille_legacy_agent_definitions");
+        #[cfg(feature = "dashboards")]
+        expected.push("m20261212_000002_dashboards_owner_fk");
 
         assert_eq!(
             names, expected,
@@ -235,10 +241,13 @@ mod tests {
              d'ajout, et sous `notifications` c'est la migration du module notifications, ajoutée \
              après elles toutes, et sous `feeds` c'est la migration du module feeds, ajoutée en \
              toute fin de liste après elles toutes, et sous `feeds` **et** `embedding` c'est la \
-             vectorisation des entrées de flux, ajoutée en toute fin de liste après la sienne \
+             vectorisation des entrées de flux, ajoutée en toute fin de liste après la sienne, \
+             et amendement 2026-12-12 (issues #119, #121) : sous `lymaille` c'est la relecture \
+             des définitions d'agents 0.3, en toute fin après les brouillons, et sous \
+             `dashboards` c'est la clé propriétaire qui ferme la liste \
              (amendements 2026-10-06, 2026-11-02, \
              2026-11-03, du 2026-11-13, du 2026-11-14, du 2026-11-22, du 2026-11-24, du \
-             2026-11-26, du 2026-11-27 et du 2026-11-29)"
+             2026-11-26, du 2026-11-27, du 2026-11-29 et du 2026-12-12)"
         );
     }
 }

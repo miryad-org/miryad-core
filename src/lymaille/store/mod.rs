@@ -51,6 +51,10 @@ pub mod write_journal;
 /// Migration des brouillons de toolsets en `jsonb` sous PostgreSQL (`./draft_migration.sdd`).
 pub(crate) mod draft_migration;
 pub(crate) use draft_migration::draft_migrations;
+/// Relecture des définitions d'agents écrites par `lymaille` 0.3
+/// (`./agent_migration.sdd`, issue #119).
+pub(crate) mod agent_migration;
+pub(crate) use agent_migration::agent_migrations;
 /// Migration de vectorisation des Memory (`./vector_migration.sdd`), compilée seulement sous
 /// `embedding` en plus de `lymaille`.
 #[cfg(feature = "embedding")]

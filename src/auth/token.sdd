@@ -339,7 +339,8 @@ Tasks:
     changement de comportement observable ; les vecteurs scriptés de test peuvent changer de valeur, pas de propriétés.
     Validé 2026-12-10 (diff relu ; témoin vert avant et après la montée ; tests et clippy `complet` et `defaut` verts ;
     `rand` résolu en 0.10.5, `rngs/thread.rs` identique à la 0.10.4 citée).
-  [ ] Issue #134 : tests d'abord (l'insertion perdue est exercée directement sur une ligne préexistante), puis ./token.rs, doc `# Errors` comprise.
+  [x] Issue #134 : tests d'abord (l'insertion perdue est exercée directement sur une ligne préexistante), puis ./token.rs, doc `# Errors` comprise.
+    Validé 2026-12-13 (validator Sonnet PASS : batterie complète et banc PostgreSQL de la bibliothèque).
 
 Done when:
   Les `20` `Scenario` sont chacun vérifiés par un test nommé distinct de la liste `Tasks`, joués

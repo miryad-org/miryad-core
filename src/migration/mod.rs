@@ -114,6 +114,21 @@ impl sea_orm_migration::MigratorTrait for Migrator {
             .into_iter()
             .chain(crate::lymaille::store::draft_migrations())
             .collect();
+        // Amendement 2026-12-12 (issue #119) : toute fin de liste, après l'entrée des brouillons
+        // (`../lymaille/store/agent_migration.sdd`), jamais avant une entrée existante.
+        #[cfg(feature = "lymaille")]
+        let migrations: Vec<Box<dyn sea_orm_migration::MigrationTrait>> = migrations
+            .into_iter()
+            .chain(crate::lymaille::store::agent_migrations())
+            .collect();
+        // Amendement 2026-12-12 (issue #121) : toute fin de liste, après l'entrée lymaille
+        // (le cas échéant), jamais avant une entrée existante
+        // (`../dashboards/owner_migration.sdd`).
+        #[cfg(feature = "dashboards")]
+        let migrations: Vec<Box<dyn sea_orm_migration::MigrationTrait>> = migrations
+            .into_iter()
+            .chain(crate::dashboards::owner_migrations())
+            .collect();
         migrations
     }
 
@@ -226,6 +241,10 @@ mod tests {
         stems.push("m20261204_000001_add_lymaille_memory_embedding");
         #[cfg(feature = "lymaille")]
         stems.push("m20261205_000001_lymaille_toolset_draft_jsonb");
+        #[cfg(feature = "lymaille")]
+        stems.push("m20261212_000001_lymaille_legacy_agent_definitions");
+        #[cfg(feature = "dashboards")]
+        stems.push("m20261212_000002_dashboards_owner_fk");
         stems
     }
 
@@ -467,9 +486,14 @@ mod tests {
         // après `events`, `triggers` et, le cas échéant, `notifications` (amendement 2026-11-27,
         // case F3 du lot 2) ; sous `feeds` **et** `embedding`, c'est la migration de vectorisation
         // des entrées de flux, ajoutée après la sienne en toute fin de liste (amendement
-        // 2026-11-29, case V3 du lot 3). C'est elle que `down(Some(1))` défait.
-        let expected_last = if cfg!(feature = "lymaille") {
-            "m20261205_000001_lymaille_toolset_draft_jsonb"
+        // 2026-11-29, case V3 du lot 3). Amendement 2026-12-12 (issues #119, #121) : sous
+        // `dashboards`, c'est la migration de la clé propriétaire, en toute fin après l'entrée
+        // lymaille ; sous `lymaille` seule, c'est la relecture des définitions d'agents 0.3.
+        // C'est elle que `down(Some(1))` défait.
+        let expected_last = if cfg!(feature = "dashboards") {
+            "m20261212_000002_dashboards_owner_fk"
+        } else if cfg!(feature = "lymaille") {
+            "m20261212_000001_lymaille_legacy_agent_definitions"
         } else if cfg!(all(feature = "feeds", feature = "embedding")) {
             "m20261130_000001_add_feed_entry_embedding"
         } else if cfg!(feature = "feeds") {
@@ -480,8 +504,6 @@ mod tests {
             "m20261127_000001_create_trigger_firings"
         } else if cfg!(feature = "events") {
             "m20261124_000002_create_events"
-        } else if cfg!(feature = "dashboards") {
-            "m20261124_000001_create_dashboards"
         } else if cfg!(feature = "matrix") {
             "m20261006_000001_create_matrix_store"
         } else {
@@ -607,8 +629,14 @@ mod tests {
                 .expect("has_table probe succeeds"),
             "les tables miryad_matrix_* existent après up"
         );
-        let expected_last: &str = if cfg!(feature = "lymaille") {
-            "m20261205_000001_lymaille_toolset_draft_jsonb"
+        let expected_last: &str = if cfg!(feature = "dashboards") {
+            // Amendement 2026-12-12 (issue #121) : la migration de la clé propriétaire ferme la
+            // liste, en toute fin après l'entrée lymaille — avec ou sans `lymaille`.
+            "m20261212_000002_dashboards_owner_fk"
+        } else if cfg!(feature = "lymaille") {
+            // Amendement 2026-12-12 (issue #119) : la relecture des définitions d'agents 0.3
+            // ferme la liste sous `lymaille` seule, en toute fin après l'entrée des brouillons.
+            "m20261212_000001_lymaille_legacy_agent_definitions"
         } else if cfg!(all(feature = "feeds", feature = "embedding")) {
             // Sous `feeds` **et** `embedding`, la migration de vectorisation des entrées de flux
             // est ajoutée en toute fin de liste après celle des flux (amendement 2026-11-29, case
@@ -632,10 +660,6 @@ mod tests {
             // Celle du module events ferme la liste sous `events` sans `triggers` (amendement
             // 2026-11-24, après `dashboards`).
             "m20261124_000002_create_events"
-        } else if cfg!(feature = "dashboards") {
-            // La migration du module dashboards est ajoutée après toutes les autres en fin de
-            // liste (amendement 2026-11-24) : elle devient la dernière entrée du tracking.
-            "m20261124_000001_create_dashboards"
         } else {
             "m20261006_000001_create_matrix_store"
         };
@@ -720,27 +744,61 @@ mod tests {
                 "les tables d'`events` (impliquées par `notifications`) sont posées : {table}"
             );
         }
-        #[cfg(all(not(feature = "feeds"), not(feature = "lymaille")))]
+        #[cfg(all(
+            not(feature = "feeds"),
+            not(feature = "lymaille"),
+            not(feature = "dashboards")
+        ))]
         assert_eq!(
             dedicated_versions(&db).await.last().map(String::as_str),
             Some("m20261128_000001_create_notifications"),
             "la migration des notifications est la dernière entrée du tracking"
         );
-        // Sous `lymaille` sans `feeds`, la migration des brouillons (amendement 2026-12-04, lot 7 case
-        // Q1) ferme la liste après les notifications : c'est elle qui est la dernière entrée du
-        // tracking après `up`.
-        #[cfg(all(feature = "notifications", feature = "lymaille", not(feature = "feeds")))]
+        // Amendement 2026-12-12 (issues #119, #121) : sous `lymaille` sans `feeds`, la relecture
+        // des définitions d'agents 0.3 ferme la liste après les entrées des brouillons ; sous
+        // `dashboards` en plus, c'est la clé propriétaire qui ferme la liste.
+        #[cfg(all(
+            feature = "notifications",
+            feature = "lymaille",
+            not(feature = "feeds"),
+            feature = "dashboards"
+        ))]
         assert_eq!(
             dedicated_versions(&db).await.last().map(String::as_str),
-            Some("m20261205_000001_lymaille_toolset_draft_jsonb"),
-            "sous notifications et lymaille sans feeds, la migration des brouillons ferme le tracking"
+            Some("m20261212_000002_dashboards_owner_fk"),
+            "sous notifications, lymaille et dashboards sans feeds, la clé propriétaire ferme le tracking"
         );
+        #[cfg(all(
+            feature = "notifications",
+            feature = "lymaille",
+            not(feature = "feeds"),
+            not(feature = "dashboards")
+        ))]
+        assert_eq!(
+            dedicated_versions(&db).await.last().map(String::as_str),
+            Some("m20261212_000001_lymaille_legacy_agent_definitions"),
+            "sous notifications et lymaille sans feeds ni dashboards, la relecture des agents ferme le tracking"
+        );
+        // Amendement 2026-12-12 (issue #121) : sous `dashboards`, la migration de la clé
+        // propriétaire ferme la liste (avec ou sans `lymaille`) : elle se défait en tête, no-op
+        // hors PostgreSQL.
+        #[cfg(feature = "dashboards")]
+        Migrator::down(&db, Some(1)).await.expect(
+            "down Some(1) défait d'abord la migration de la clé propriétaire (amendement 2026-12-12)",
+        );
+        // Amendement 2026-12-12 (issue #119) : sous `lymaille`, la relecture des définitions
+        // d'agents 0.3 se défait en tête — après la clé propriétaire sous `dashboards`, avant les
+        // brouillons sinon ; no-op hors PostgreSQL.
+        #[cfg(feature = "lymaille")]
+        Migrator::down(&db, Some(1))
+            .await
+            .expect("down Some(1) défait la relecture des définitions d'agents (amendement 2026-12-12)");
         // Sous `lymaille`, la migration des brouillons jsonb ferme la liste (amendement 2026-12-04,
         // lot 7 case Q1) : elle se défait en tête, no-op hors PostgreSQL.
         #[cfg(feature = "lymaille")]
         Migrator::down(&db, Some(1))
             .await
-            .expect("down Some(1) défait d'abord la migration des brouillons jsonb, en tête sous lymaille");
+            .expect("down Some(1) défait la migration des brouillons jsonb, sous lymaille");
         // Sous `lymaille` et `embedding`, la vectorisation des Memory ferme la liste : elle se
         // défait en tête (amendement 2026-12-03, lot 7 case S2).
         #[cfg(all(feature = "lymaille", feature = "embedding"))]
@@ -777,6 +835,30 @@ mod tests {
                 "les tables d'`events` restent en place après le pas : {table}"
             );
         }
+    }
+
+    /// Amendement 2026-12-12 (issue #121) : sous `notifications` + `dashboards` sans `lymaille`
+    /// ni `feeds`, la migration de la clé propriétaire ferme la liste après les notifications —
+    /// la relecture des définitions d'agents 0.3 n'existe que sous `lymaille`. Verrou « dernière
+    /// entrée » du test N3 ci-dessus, isolé à côté de lui pour le laisser sous la limite
+    /// `too_many_lines` du harnais.
+    #[cfg(all(
+        feature = "notifications",
+        feature = "dashboards",
+        not(feature = "lymaille"),
+        not(feature = "feeds")
+    ))]
+    #[tokio::test]
+    async fn notifications_owner_fk_closes_the_list_without_lymaille_or_feeds() {
+        let db = fresh_db().await;
+        Migrator::up(&db, None)
+            .await
+            .expect("up applies the historical migrations and the modules");
+        assert_eq!(
+            dedicated_versions(&db).await.last().map(String::as_str),
+            Some("m20261212_000002_dashboards_owner_fk"),
+            "sous notifications et dashboards sans lymaille ni feeds, la clé propriétaire ferme le tracking"
+        );
     }
 
     /// Scenario (amendement 2026-11-27, case F3 du lot 2) : « la migration des flux ferme la
@@ -816,29 +898,47 @@ mod tests {
         #[cfg(not(feature = "embedding"))]
         assert_eq!(
             files.last().map(sea_orm_migration::Migration::name),
-            Some(if cfg!(feature = "lymaille") {
-                "m20261205_000001_lymaille_toolset_draft_jsonb"
+            Some(if cfg!(feature = "dashboards") {
+                "m20261212_000002_dashboards_owner_fk"
+            } else if cfg!(feature = "lymaille") {
+                "m20261212_000001_lymaille_legacy_agent_definitions"
             } else {
                 "m20261129_000001_create_feeds"
             }),
-            "le dernier nom de @migrations est celui des flux, ou celui des brouillons sous lymaille"
+            "le dernier nom de @migrations est celui des flux, ou celui de la clé propriétaire / de la relecture des agents"
         );
         #[cfg(not(feature = "embedding"))]
         assert_eq!(
             dedicated_versions(&db).await.last().map(String::as_str),
-            Some(if cfg!(feature = "lymaille") {
-                "m20261205_000001_lymaille_toolset_draft_jsonb"
+            Some(if cfg!(feature = "dashboards") {
+                "m20261212_000002_dashboards_owner_fk"
+            } else if cfg!(feature = "lymaille") {
+                "m20261212_000001_lymaille_legacy_agent_definitions"
             } else {
                 "m20261129_000001_create_feeds"
             }),
-            "la dernière entrée du tracking est la migration des flux, ou celle des brouillons sous lymaille"
+            "la dernière entrée du tracking est la migration des flux, ou celle de la clé propriétaire / de la relecture des agents"
         );
+        // Amendement 2026-12-12 (issue #121) : sous `dashboards`, la migration de la clé
+        // propriétaire ferme la liste (avec ou sans `lymaille`) : elle se défait en tête, no-op
+        // hors PostgreSQL.
+        #[cfg(feature = "dashboards")]
+        Migrator::down(&db, Some(1)).await.expect(
+            "down Some(1) défait d'abord la migration de la clé propriétaire (amendement 2026-12-12)",
+        );
+        // Amendement 2026-12-12 (issue #119) : sous `lymaille`, la relecture des définitions
+        // d'agents 0.3 se défait en tête — après la clé propriétaire sous `dashboards`, avant les
+        // brouillons sinon ; no-op hors PostgreSQL.
+        #[cfg(feature = "lymaille")]
+        Migrator::down(&db, Some(1))
+            .await
+            .expect("down Some(1) défait la relecture des définitions d'agents (amendement 2026-12-12)");
         // Sous `lymaille`, la migration des brouillons jsonb ferme la liste (amendement 2026-12-04,
         // lot 7 case Q1) : elle se défait en tête, no-op hors PostgreSQL.
         #[cfg(feature = "lymaille")]
         Migrator::down(&db, Some(1))
             .await
-            .expect("down Some(1) défait d'abord la migration des brouillons jsonb, en tête sous lymaille");
+            .expect("down Some(1) défait la migration des brouillons jsonb, sous lymaille");
         // Sous `lymaille` et `embedding`, la vectorisation des Memory ferme la liste : elle se
         // défait en tête (amendement 2026-12-03, lot 7 case S2).
         #[cfg(all(feature = "lymaille", feature = "embedding"))]
@@ -897,10 +997,14 @@ mod tests {
     fn feed_entry_embedding_closes_the_registration_under_both_features() {
         let files = Migrator::get_migration_files();
         let names: Vec<&str> = files.iter().map(sea_orm_migration::Migration::name).collect();
-        // Sous `lymaille` en plus (amendement 2026-12-03, lot 7 case S2), la vectorisation des
-        // Memory ferme la liste, en toute fin après celle des flux.
-        let attendu = if cfg!(feature = "lymaille") {
-            "m20261205_000001_lymaille_toolset_draft_jsonb"
+        // Amendement 2026-12-12 (issues #119, #121) : sous `dashboards`, la clé propriétaire
+        // ferme la liste ; sous `lymaille` seule, la relecture des définitions d'agents 0.3 la
+        // ferme, en toute fin après l'entrée des brouillons (amendement 2026-12-03, lot 7 case S2 :
+        // la vectorisation des Memory ferme la liste avant les deux).
+        let attendu = if cfg!(feature = "dashboards") {
+            "m20261212_000002_dashboards_owner_fk"
+        } else if cfg!(feature = "lymaille") {
+            "m20261212_000001_lymaille_legacy_agent_definitions"
         } else {
             "m20261130_000001_add_feed_entry_embedding"
         };
@@ -961,20 +1065,31 @@ mod tests {
                 .expect("has_column probe succeeds"),
             "up est un no-op sur SQLite : aucune colonne d'embedding n'est posée"
         );
-        let ferme = if cfg!(feature = "lymaille") {
-            "m20261205_000001_lymaille_toolset_draft_jsonb"
+        let ferme = if cfg!(feature = "dashboards") {
+            "m20261212_000002_dashboards_owner_fk"
+        } else if cfg!(feature = "lymaille") {
+            "m20261212_000001_lymaille_legacy_agent_definitions"
         } else {
             "m20261130_000001_add_feed_entry_embedding"
         };
         assert_eq!(
             dedicated_versions(&db).await.last().map(String::as_str),
             Some(ferme),
-            "l'entrée de vectorisation ferme le tracking"
+            "l'entrée qui ferme la liste est celle attendue (vectorisation, relecture des \
+             agents ou clé propriétaire)"
+        );
+        #[cfg(feature = "dashboards")]
+        Migrator::down(&db, Some(1)).await.expect(
+            "down Some(1) défait d'abord la migration de la clé propriétaire (amendement 2026-12-12)",
         );
         #[cfg(feature = "lymaille")]
         Migrator::down(&db, Some(1))
             .await
-            .expect("down Some(1) défait d'abord la migration des brouillons jsonb, en tête sous lymaille");
+            .expect("down Some(1) défait la relecture des définitions d'agents (amendement 2026-12-12)");
+        #[cfg(feature = "lymaille")]
+        Migrator::down(&db, Some(1))
+            .await
+            .expect("down Some(1) défait la migration des brouillons jsonb, sous lymaille");
         #[cfg(feature = "lymaille")]
         Migrator::down(&db, Some(1))
             .await
@@ -1003,7 +1118,9 @@ mod tests {
     /// puis `notifications` — amendement 2026-11-27 — puis `feeds` — amendement 2026-11-27, case
     /// F3 du lot 2, en toute fin de liste — puis la vectorisation des entrées de flux sous
     /// `feeds` **et** `embedding` — amendement 2026-11-29, case V3 du lot 3, en toute fin de
-    /// liste), une par une en ordre inverse, sans toucher
+    /// liste — puis la relecture des définitions d'agents 0.3 (issue #119) et la clé
+    /// propriétaire des tableaux (issue #121) — amendement 2026-12-12, en toute fin de liste),
+    /// une par une en ordre inverse, sans toucher
     /// au module lymaille. Func séparée pour la limite `too_many_lines` du harnais, même raison
     /// que les sondes compactes ci-dessous.
     #[cfg(all(
@@ -1020,8 +1137,14 @@ mod tests {
                 .await
                 .expect("has_column probe succeeds")
         }
-        let expected_last = if cfg!(feature = "lymaille") {
-            "m20261205_000001_lymaille_toolset_draft_jsonb"
+        let expected_last = if cfg!(feature = "dashboards") {
+            // Amendement 2026-12-12 (issue #121) : la migration de la clé propriétaire ferme le
+            // tracking, ajoutée en toute fin de liste après l'entrée lymaille.
+            "m20261212_000002_dashboards_owner_fk"
+        } else if cfg!(feature = "lymaille") {
+            // Amendement 2026-12-12 (issue #119) : la relecture des définitions d'agents 0.3
+            // ferme le tracking, ajoutée en toute fin de liste après l'entrée des brouillons.
+            "m20261212_000001_lymaille_legacy_agent_definitions"
         } else if cfg!(all(feature = "feeds", feature = "embedding")) {
             // Sous `feeds` **et** `embedding`, la migration de vectorisation des entrées de flux
             // ferme le tracking, ajoutée en toute fin de liste après celle des flux (amendement
@@ -1052,6 +1175,16 @@ mod tests {
              liste qui ferme le tracking"
         );
         let queueued: Vec<(&str, Option<&str>)> = vec![
+            // Amendement 2026-12-12 (issue #121) : sous `dashboards`, la migration de la clé
+            // propriétaire ferme la liste et se défait en tête. Sa sonde de table est `None` :
+            // no-op hors PostgreSQL.
+            #[cfg(feature = "dashboards")]
+            ("m20261212_000002_dashboards_owner_fk", None),
+            // Amendement 2026-12-12 (issue #119) : sous `lymaille`, la relecture des définitions
+            // d'agents 0.3 ferme la liste (après la clé propriétaire sous `dashboards`) et se
+            // défait en tête. Sa sonde de table est `None` : no-op.
+            #[cfg(feature = "lymaille")]
+            ("m20261212_000001_lymaille_legacy_agent_definitions", None),
             // Sous `lymaille`, la migration des brouillons jsonb ferme la liste (amendement 2026-12-04,
             // lot 7 case Q1) et se défait en tête. Sa sonde de table est `None` : no-op hors PostgreSQL.
             #[cfg(feature = "lymaille")]
@@ -1104,11 +1237,13 @@ mod tests {
                     "le pas retire la table {table} avant celles du module lymaille"
                 );
             } else {
-                // Cran de vectorisation : no-op hors PostgreSQL, il laisse en place la table
-                // qu'il vectorise (celle des Memory, ou celle des entrées de flux).
+                // Cran no-op hors PostgreSQL (vectorisation, relecture des agents 0.3, clé
+                // propriétaire) : il laisse en place la table qu'il touche.
                 let vectorisee = match stem {
                     "m20261204_000001_add_lymaille_memory_embedding" => "miryad_lymaille_memories",
                     "m20261205_000001_lymaille_toolset_draft_jsonb" => "miryad_lymaille_toolsets",
+                    "m20261212_000001_lymaille_legacy_agent_definitions" => "miryad_lymaille_agents",
+                    "m20261212_000002_dashboards_owner_fk" => "miryad_dashboards",
                     _ => "miryad_feeds_entries",
                 };
                 assert!(
@@ -1165,17 +1300,23 @@ mod tests {
         #[cfg(not(any(feature = "dashboards", feature = "events", feature = "triggers")))]
         assert_eq!(
             dedicated_versions(&db).await.last().map(String::as_str),
-            Some("m20261205_000001_lymaille_toolset_draft_jsonb"),
-            "la migration des brouillons jsonb (amendement 2026-12-04, lot 7 case Q1) est la dernière \
-             entrée du tracking, au-dessus de la provenance des toolsets"
+            Some("m20261212_000001_lymaille_legacy_agent_definitions"),
+            "la relecture des définitions d'agents 0.3 (amendement 2026-12-12, issue #119) est la \
+             dernière entrée du tracking, au-dessus de l'entrée des brouillons"
         );
-        // Sous `lymaille`, la migration des brouillons se défait en tête (no-op hors PostgreSQL) : la
-        // provenance des toolsets, migration lymaille 0.4.0 du 2026-11-22, redevient la dernière entrée.
-        // Sous `dashboards`, `events` ou `triggers`, `undo_module_tails` la défait en tête de sa file.
+        // Amendement 2026-12-12 (issue #119) : sous `lymaille` sans `dashboards`/`events`/
+        // `triggers`, la relecture des définitions d'agents 0.3 ferme la liste et se défait en
+        // tête (no-op) ; les brouillons suivent, puis la provenance des toolsets, migration
+        // lymaille 0.4.0 du 2026-11-22, redevient la dernière entrée lymaille. Sous `dashboards`,
+        // `events` ou `triggers`, `undo_module_tails` défait la file depuis sa tête.
         #[cfg(not(any(feature = "dashboards", feature = "events", feature = "triggers")))]
         Migrator::down(&db, Some(1))
             .await
-            .expect("down Some(1) défait d'abord la migration des brouillons jsonb");
+            .expect("down Some(1) défait d'abord la relecture des définitions d'agents 0.3");
+        #[cfg(not(any(feature = "dashboards", feature = "events", feature = "triggers")))]
+        Migrator::down(&db, Some(1))
+            .await
+            .expect("down Some(1) défait la migration des brouillons jsonb");
         #[cfg(all(
             feature = "lymaille",
             any(feature = "dashboards", feature = "events", feature = "triggers")
@@ -1259,18 +1400,31 @@ mod tests {
                 .expect("has_table probe succeeds"),
             "la table miryad_dashboards existe après up"
         );
-        #[cfg(all(not(feature = "events"), not(feature = "lymaille")))]
+        // Amendement 2026-12-12 (issue #121) : la migration de la clé propriétaire ferme la
+        // liste sous `dashboards` — en toute fin, après l'entrée lymaille le cas échéant ; la
+        // migration du module dashboards n'est plus la dernière entrée du tracking.
         assert_eq!(
             dedicated_versions(&db).await.last().map(String::as_str),
-            Some("m20261124_000001_create_dashboards"),
-            "la migration du module dashboards est la dernière entrée du tracking"
+            Some("m20261212_000002_dashboards_owner_fk"),
+            "la migration de la clé propriétaire est la dernière entrée du tracking"
         );
+        // Amendement 2026-12-12 (issue #121) : la migration de la clé propriétaire se défait en
+        // tête, no-op hors PostgreSQL.
+        Migrator::down(&db, Some(1)).await.expect(
+            "down Some(1) défait d'abord la migration de la clé propriétaire (amendement 2026-12-12)",
+        );
+        // Amendement 2026-12-12 (issue #119) : sous `lymaille`, la relecture des définitions
+        // d'agents 0.3 se défait en tête — après la clé propriétaire ; no-op.
+        #[cfg(feature = "lymaille")]
+        Migrator::down(&db, Some(1))
+            .await
+            .expect("down Some(1) défait la relecture des définitions d'agents (amendement 2026-12-12)");
         // Sous `lymaille`, la migration des brouillons jsonb ferme la liste (amendement 2026-12-04,
         // lot 7 case Q1) : elle se défait en tête, no-op hors PostgreSQL.
         #[cfg(feature = "lymaille")]
         Migrator::down(&db, Some(1))
             .await
-            .expect("down Some(1) défait d'abord la migration des brouillons jsonb, en tête sous lymaille");
+            .expect("down Some(1) défait la migration des brouillons jsonb, sous lymaille");
         // Sous `lymaille` et `embedding`, la vectorisation des Memory ferme la liste : elle se
         // défait en tête (amendement 2026-12-03, lot 7 case S2).
         #[cfg(all(feature = "lymaille", feature = "embedding"))]

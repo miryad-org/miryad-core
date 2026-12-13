@@ -13,6 +13,9 @@ pub mod export;
 pub(crate) mod migration;
 pub mod model;
 pub mod output;
+/// Les tableaux suivent la suppression de leur propriétaire
+/// (`./owner_migration.sdd`, issue #121).
+pub(crate) mod owner_migration;
 pub mod registry;
 pub mod resolve;
 #[cfg(feature = "lymaille")]
@@ -31,6 +34,7 @@ pub use model::{
     Widget, WidgetOutput,
 };
 pub use output::validate_output;
+pub(crate) use owner_migration::owner_migrations;
 pub use registry::{
     ContextCheck, GENERIC_TYPES, RegisteredType, TimeseriesLimits, TypeCheck, WidgetRegistry, WidgetTypeDef,
 };

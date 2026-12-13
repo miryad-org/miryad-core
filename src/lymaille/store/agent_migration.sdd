@@ -39,7 +39,8 @@ Exposes:
   `agent_migrations`
 
 Tasks:
-  [ ] Tests d'abord (un par `Scenario`, SQLite mémoire), puis ./agent_migration.rs.
+  [x] Tests d'abord (un par `Scenario`, SQLite mémoire), puis ./agent_migration.rs.
+    Validé 2026-12-13 (validator Sonnet PASS : batterie complète et banc PostgreSQL de la bibliothèque).
 
 Done when:
   Les `Scenario` sont verts sous `lymaille` ; la spec est relue et approuvée avant ./agent_migration.rs.

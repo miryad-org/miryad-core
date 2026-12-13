@@ -29,8 +29,9 @@ Exposes:
   `owner_migrations`
 
 Tasks:
-  [ ] Tests d'abord (PostgreSQL réel via `MIRYAD_TEST_PG_URL`, `#[ignore]` ; l'entrée unique et le no-op SQLite en tests ordinaires), puis
+  [x] Tests d'abord (PostgreSQL réel via `MIRYAD_TEST_PG_URL`, `#[ignore]` ; l'entrée unique et le no-op SQLite en tests ordinaires), puis
     ./owner_migration.rs. Rejouer sur le banc tous les tests PostgreSQL de `dashboards` : ceux qui inventent un `owner_id` doivent créer le compte.
+    Validé 2026-12-13 (validator Sonnet PASS : batterie complète et banc PostgreSQL de la bibliothèque).
 
 Done when:
   Les `Scenario` sont verts, banc PostgreSQL compris ; la spec est relue et approuvée avant ./owner_migration.rs.

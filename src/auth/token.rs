@@ -198,15 +198,22 @@ pub async fn revoke_token(db: &DatabaseConnection, id: i32) -> Result<(), AuthEr
 /// `users::ensure_service_account`, feature 2c). Idempotent sous le même `subject` : si un
 /// token avec ce hash existe déjà pour ce `subject`, ne fait rien (`created_at` inchangé).
 /// Depuis l'arbitrage 2026-09-27, une empreinte déjà détenue par un **autre** `subject` est
-/// un rejet explicite (`AuthError::TokenHashConflict`) — plus le no-op silencieux.
+/// un rejet explicite (`AuthError::TokenHashConflict`) — plus le no-op silencieux. La prélecture
+/// puis l'insertion ne sont pas atomicitaires : une insertion perdue sur l'index UNIQUE `token_hash`
+/// (course avec un titulaire concurrent) est rattrapée par relecture de la ligne gagnante
+/// (issue #134, `Handles`).
 ///
 /// # Errors
 ///
 /// `AuthError::TokenHashConflict` (`MRD-AUTH-017`) — l'empreinte de la valeur fournie existe déjà
-/// en base sous un `subject` différent de celui demandé (ressource déjà allouée).
+/// en base sous un `subject` différent de celui demandé (ressource déjà allouée) ; la collision
+/// vaut aussi pour une insertion perdue sur l'index UNIQUE face à un titulaire concurrent
+/// (issue #134, `Handles`).
 ///
 /// `AuthError::Database` (`MRD-AUTH-016`) — panne de base sur la prélecture sur `token_hash` ou
-/// sur l'`insert` (collision `UNIQUE` `token_hash` comprise).
+/// sur l'`insert`, hormis la collision UNIQUE `token_hash` rattrapée : l'insertion perdue relit la
+/// ligne par `token_hash` (même `subject` → `Ok`, autre `subject` → `TokenHashConflict`, ligne
+/// absente → l'erreur d'origine, issue #134, `Handles`).
 ///
 /// `AuthError::Internal` (`MRD-AUTH-018`) — refus du poivre par `hash_token`
 /// (`hmac::KeyInit::new_from_slice`) : chemin infaillible en pratique, `Err` rendu par contrat
@@ -234,14 +241,30 @@ pub async fn ensure_token(
     let active = ActiveModel {
         subject: Set(subject.to_string()),
         name: Set(name.to_string()),
-        token_hash: Set(hash),
+        token_hash: Set(hash.clone()),
         created_at: Set(Utc::now()),
         expires_at: Set(expires_at),
         last_used_at: Set(None),
         ..Default::default()
     };
-    active.insert(db).await?;
-    Ok(())
+    match active.insert(db).await {
+        Ok(_) => Ok(()),
+        // Course perdue (issue #134, `Handles`) : l'insertion a buté sur l'index UNIQUE
+        // `token_hash` — une ligne concurrente a gagné l'insertion. On relit la gagnante
+        // par `token_hash` et on tranche sur son `subject` ; l'unicité n'est jamais
+        // transgressée (src/auth/token.sdd `Handles`, 2026-12-12).
+        Err(err) if matches!(err.sql_err(), Some(sea_orm::SqlErr::UniqueConstraintViolation(_))) => {
+            let winner = Entity::find().filter(Column::TokenHash.eq(&hash)).one(db).await?;
+            match winner {
+                Some(winner) if winner.subject == subject => Ok(()),
+                Some(_) => Err(AuthError::TokenHashConflict),
+                // Course dégénérée : la relecture ne trouve rien — on remonte l'erreur
+                // d'origine nue, jamais un `Ok` ni un `TokenHashConflict`.
+                None => Err(err.into()),
+            }
+        }
+        Err(err) => Err(err.into()),
+    }
 }
 
 #[cfg(test)]
@@ -725,6 +748,121 @@ mod tests {
             .await
             .expect("same value, same pepper, authenticates");
         assert_eq!(principal.subject, "svc");
+    }
+
+    // ——— Course @ensure_token (issue #134, 2026-12-12) ———
+
+    /// Réel `DbErr` de violation d'unicité `token_hash` : un second `INSERT` brut sur
+    /// l'empreinte d'une ligne déjà posée bute sur l'index UNIQUE (migration 001). Le
+    /// `SqliteError` sous-jacent n'est pas constructible hors de sqlx (constructeurs
+    /// `pub(crate)`) — on le capture du réel pour le scripter dans `MockDatabase`.
+    async fn real_unique_violation() -> DbErr {
+        let db = test_db().await;
+        db.execute_unprepared(
+            "INSERT INTO miryad_api_tokens (subject, name, token_hash, created_at) \
+             VALUES ('svc-a', 'winner', 'race-hash', '2026-01-01T00:00:00Z')",
+        )
+        .await
+        .expect("premise row inserts");
+        db.execute_unprepared(
+            "INSERT INTO miryad_api_tokens (subject, name, token_hash, created_at) \
+             VALUES ('svc-b', 'loser', 'race-hash', '2026-01-01T00:00:00Z')",
+        )
+        .await
+        .expect_err("duplicate token_hash must violate the UNIQUE index")
+    }
+
+    /// `Scenario` : « `ensure_token` dont l'insertion est perdue réussit sous le même
+    /// titulaire » (issue #134). La prélecture ne trouve rien, l'insertion bute sur
+    /// l'unicité (le vrai `DbErr` capturé du réel), la relecture rend la ligne gagnante
+    /// du concurrent — même `subject` → `Ok`. « Une seule ligne existe » : le journal des
+    /// transactions porte exactement un `INSERT` (celui qui a échoué), aucune écriture
+    /// supplémentaire.
+    #[tokio::test]
+    async fn ensure_token_lost_insert_under_same_subject_succeeds() {
+        let violation = real_unique_violation().await;
+        let hash = hmac_hex("mrd_shared-X", PEPPER);
+        let winner = Model {
+            id: 42,
+            subject: "svc".to_string(),
+            name: "winner".to_string(),
+            token_hash: hash,
+            created_at: Utc::now(),
+            expires_at: None,
+            last_used_at: None,
+        };
+        let db = MockDatabase::new(DbBackend::Sqlite)
+            .append_query_results::<Model, _, _>([[]])
+            .append_query_errors([violation])
+            .append_query_results([[winner]])
+            .into_connection();
+
+        let result = ensure_token(&db, "svc", "label", "mrd_shared-X", None, PEPPER).await;
+        assert!(
+            result.is_ok(),
+            "même titulaire après course perdue → Ok : {result:?}"
+        );
+
+        let log = db.into_transaction_log();
+        let sqls: Vec<String> = log
+            .iter()
+            .flat_map(sea_orm::Transaction::statements)
+            .map(ToString::to_string)
+            .collect();
+        let inserts = sqls.iter().filter(|sql| sql.starts_with("INSERT INTO")).count();
+        assert_eq!(
+            inserts, 1,
+            "exactement un INSERT (celui perdu), aucune écriture supplémentaire : {sqls:?}"
+        );
+    }
+
+    /// `Scenario` : « `ensure_token` dont l'insertion est perdue face à un autre
+    /// titulaire est rejeté » (issue #134). Même situation, la ligne gagnante porte un
+    /// autre `subject` → `AuthError::TokenHashConflict`.
+    #[tokio::test]
+    async fn ensure_token_lost_insert_against_another_subject_is_rejected() {
+        let violation = real_unique_violation().await;
+        let hash = hmac_hex("mrd_shared-X", PEPPER);
+        let winner = Model {
+            id: 42,
+            subject: "svc-a".to_string(),
+            name: "winner".to_string(),
+            token_hash: hash,
+            created_at: Utc::now(),
+            expires_at: None,
+            last_used_at: None,
+        };
+        let db = MockDatabase::new(DbBackend::Sqlite)
+            .append_query_results::<Model, _, _>([[]])
+            .append_query_errors([violation])
+            .append_query_results([[winner]])
+            .into_connection();
+
+        let result = ensure_token(&db, "svc-b", "label", "mrd_shared-X", None, PEPPER).await;
+        assert!(
+            matches!(result, Err(AuthError::TokenHashConflict)),
+            "autre titulaire après course perdue → TokenHashConflict : {result:?}"
+        );
+    }
+
+    /// `Handles` (issue #134) : si la relecture après violation d'unicité ne trouve
+    /// aucune ligne (course dégénérée), l'erreur d'origine remonte — `AuthError::Database`,
+    /// jamais un `Ok` ni un `TokenHashConflict`. Garde de régression : ce chemin était déjà
+    /// satisfait par la propagation `?` d'avant l'issue #134.
+    #[tokio::test]
+    async fn ensure_token_lost_insert_with_absent_row_returns_original_error() {
+        let violation = real_unique_violation().await;
+        let db = MockDatabase::new(DbBackend::Sqlite)
+            .append_query_results::<Model, _, _>([[]])
+            .append_query_errors([violation])
+            .append_query_results::<Model, _, _>([[]])
+            .into_connection();
+
+        let result = ensure_token(&db, "svc", "label", "mrd_shared-X", None, PEPPER).await;
+        assert!(
+            matches!(result, Err(AuthError::Database(_))),
+            "ligne absente après course perdue → erreur d'origine (Database) : {result:?}"
+        );
     }
 
     // ——— Courses et best-effort (arbitrés 2026-09-27) ———

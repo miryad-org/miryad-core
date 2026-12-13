@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use matrix_sdk::ruma::{RoomId, UserId};
+
 use crate::matrix::error::MatrixError;
 
 /// Configuration que l'application fournit pour construire un client Matrix (`src/matrix/config.sdd`).
@@ -57,7 +59,15 @@ impl MatrixConfig {
         require_non_blank("holder_name", &self.holder_name)?;
         require_non_blank("account_key", &self.account_key)?;
         for entry in &self.auto_join_from {
-            validate_user_id(entry)?;
+            // Forme actuelle (parties non vides) puis analyseur ruma (issue #132) : le domaine
+            // doit être un nom de serveur, pas une URL. L'erreur reste Config nommant le champ.
+            auto_join_entry_shape(entry)?;
+            if UserId::parse(entry).is_err() {
+                return Err(config_error(
+                    "auto_join_from",
+                    "each entry must be a valid @local:domain server name",
+                ));
+            }
         }
         if !(SYNC_TIMEOUT_MIN_MS..=SYNC_TIMEOUT_MAX_MS).contains(&self.sync_timeout_ms) {
             return Err(config_error(
@@ -129,13 +139,49 @@ pub(crate) fn validate_ca_cert_pem(ca_pem: &str) -> Result<(), MatrixError> {
     }
 }
 
-fn validate_user_id(entry: &str) -> Result<(), MatrixError> {
+/// Forme `@local:domaine` d'une entrée `auto_join_from` (parties non vides) — contrôle actuel,
+/// complété par l'analyseur ruma de `validate_user_id` (issue #132, 2026-12-12).
+fn auto_join_entry_shape(entry: &str) -> Result<(), MatrixError> {
     let malformed = || config_error("auto_join_from", "each entry must have the form @local:domain");
     let rest = entry.strip_prefix('@').ok_or_else(malformed)?;
     match rest.split_once(':') {
         Some((local, domain)) if !local.is_empty() && !domain.is_empty() => Ok(()),
         _ => Err(malformed()),
     }
+}
+
+/// Valide au démarrage un identifiant d'utilisateur Matrix `@local:domaine` (issue #132,
+/// 2026-12-12) — l'analyseur `ruma` de la connexion. L'hôte l'appelle sur l'identifiant de son
+/// bot, qui n'est pas un champ de [`MatrixConfig`].
+///
+/// # Errors
+///
+/// [`MatrixError::InvalidId`] portant la valeur si l'identifiant n'est pas un `@local:domaine`
+/// valide (nom de serveur, port admis ; un domaine schématisé `https://…` est refusé).
+pub fn validate_user_id(user_id: &str) -> Result<(), MatrixError> {
+    if UserId::parse(user_id).is_ok() {
+        Ok(())
+    } else {
+        Err(MatrixError::InvalidId(user_id.to_owned()))
+    }
+}
+
+/// Valide au démarrage un identifiant de salle Matrix `!local:domaine` (issue #132, 2026-12-12) —
+/// l'analyseur `ruma` de l'envoi. `ruma` ne vérifie que le sigil `!` et l'absence de NUL : une
+/// forme sans domaine comme `!abc` est acceptée. Le `!` seul — préfixe nu que `ruma` accepte —
+/// est refusé explicitement en plus. L'hôte l'appelle sur son salon, qui n'est pas un champ de
+/// [`MatrixConfig`].
+///
+/// # Errors
+///
+/// [`MatrixError::InvalidId`] portant la valeur si le parseur `ruma` refuse l'identifiant (sigil
+/// `!` absent, NUL présent) ou si l'identifiant vaut exactement `!` (refus explicite, en plus du
+/// parseur).
+pub fn validate_room_id(room_id: &str) -> Result<(), MatrixError> {
+    if room_id == "!" || RoomId::parse(room_id).is_err() {
+        return Err(MatrixError::InvalidId(room_id.to_owned()));
+    }
+    Ok(())
 }
 
 /// Certificat autosigné de test (CA, EC P-256, CN `miryad-test-ca`), généré avec
@@ -276,6 +322,53 @@ mod tests {
         let mut c = valid();
         c.auto_join_from = vec!["@alice:m.example".into(), "@bob:other.example".into()];
         assert!(c.validate().is_ok());
+    }
+
+    // Scenario: validate_user_id refuse au démarrage ce que la connexion refuserait
+    // (amendement 2026-12-12, issue #132) — analyseur ruma de l'identifiant de connexion.
+    #[test]
+    fn validate_user_id_refuses_what_connection_would_refuse() {
+        for bad in ["bot-sans-arobase", "@bot", "@bot:", "@bot:https://matrix.example"] {
+            let result = validate_user_id(bad);
+            assert!(
+                matches!(result, Err(MatrixError::InvalidId(_))),
+                "entrée {bad:?} → InvalidId, obtenu : {result:?}"
+            );
+        }
+        assert!(
+            validate_user_id("@bot:matrix.example:8448").is_ok(),
+            "un domaine avec port est un nom de serveur valide"
+        );
+    }
+
+    // Scenario: validate_room_id refuse les formes invalides (amendement 2026-12-12, issue #132)
+    // — `!` seul est refusé explicitement (le parseur ruma l'accepterait).
+    #[test]
+    fn validate_room_id_refuses_invalid_forms() {
+        for bad in ["!", "#salon:example.org"] {
+            let result = validate_room_id(bad);
+            assert!(
+                matches!(result, Err(MatrixError::InvalidId(_))),
+                "entrée {bad:?} → InvalidId, obtenu : {result:?}"
+            );
+        }
+        assert!(
+            validate_room_id("!abc:example.org").is_ok(),
+            "un identifiant de salle `!local:domaine` est valide"
+        );
+        assert!(
+            validate_room_id("!abc").is_ok(),
+            "ruma ne vérifie que le sigil et les NUL : `!abc` sans domaine est accepté"
+        );
+    }
+
+    // Scenario: auto_join_from refuse un domaine qui n'est pas un nom de serveur (issue #132) —
+    // la forme `@local:domaine` passe, l'analyseur ruma non ; l'erreur reste Config nommant le champ.
+    #[test]
+    fn validate_refuses_auto_join_domain_that_is_not_a_server_name() {
+        let mut c = valid();
+        c.auto_join_from = vec!["@a:https://matrix.example".into()];
+        assert!(config_error(c.validate()).contains("auto_join_from"));
     }
 
     // Scenario: validate refuse les valeurs invalides (sync_timeout_ms, bornes incluses)

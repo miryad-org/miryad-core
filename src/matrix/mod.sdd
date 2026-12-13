@@ -103,7 +103,9 @@ Tasks:
     base — moins coûteux qu'un `StateStore` persistant (trait d'une cinquantaine de méthodes).
   [x] Déclarer `mod tls;` (module privé, `pub(crate)` pour `install_crypto_provider`) dans ./mod.rs (arbitré le 2026-11-18, DSD `matrix` `DEC-4`) ; aucune nouvelle ré-exportation publique ; `Exposes` inchangé. Périmètre : ./mod.rs seul, après ./tls.sdd.
     Validé 2026-11-18 (implementer Qwen `qwen3.8-flash-next`, validator Sonnet GO, batterie 17+17, fmt, `cargo tree`, `specdd lint` verts ; banc live Matrix rejoué 7/7 sous `matrix-sdk` 0.19 contre Palpo/MAS ; PostgreSQL réel non joué).
-  [ ] Issues #132, #135 : ré-exports, test de chemins plats, commentaire de tête ; vérifier par `cargo tree` qui tire `libsqlite3-sys` avant d'écrire la phrase, `[?]` si le cas n'est pas confirmé.
+  [x] Issues #132, #135 : ré-exports, test de chemins plats, commentaire de tête ; vérifier par `cargo tree` qui tire `libsqlite3-sys` avant d'écrire la phrase, `[?]` si le cas n'est pas confirmé.
+    [?] Échec de construction chez l'hôte avec libsqlite3-sys 0.40.0 non reproduit depuis cette crate (rapporté par l'issue #135).
+    Validé 2026-12-13 (validator Sonnet PASS : batterie complète et banc PostgreSQL de la bibliothèque).
 
 Done when:
   Les `Scenario` sont verts ; `cargo build --no-default-features --features matrix` et `--all-features`

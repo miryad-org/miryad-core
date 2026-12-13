@@ -59,7 +59,8 @@ Tasks:
   [x] Tests d'abord depuis les `Scenario`, puis ./config.rs.
     Validé 2026-10-17 (Claude) : dix-sept tests verts (trois Scenario, chaque règle de `validate`, bornes incluses),
     clippy `matrix` et `workflow,matrix` sans écart. Messages d'erreur sans la valeur fautive.
-  [ ] Issue #132 : tests d'abord, puis ./config.rs.
+  [x] Issue #132 : tests d'abord, puis ./config.rs.
+    Validé 2026-12-13 (validator Sonnet PASS : batterie complète et banc PostgreSQL de la bibliothèque).
 
 Done when:
   Les `Scenario` sont verts ; la spec est relue et approuvée avant ./config.rs.

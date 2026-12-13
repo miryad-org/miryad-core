@@ -140,7 +140,8 @@ Tasks:
     Validé 2026-12-10 (`cargo test --all-features` 2498 verts, 0 échec ; clippy `complet`, `defaut`, `workflow,lymaille` et `lymaille` propres ; `specdd lint`). Les `#[allow(dead_code)]` de `../driver/{guard,delegation,limits}.rs` restent : ils sont nécessaires sous `lymaille` seule ; seuls ceux de `../driver/sessions.rs` (`subject`) et `./hub.rs` (`publish_delegation`) devenaient inutiles.
   [x] Tour lancé par un watcher, de bout en bout (lot 9, run H-c, case H9) : test d'abord (`Scenario` « un watcher d'une session épinglée relance le tour de l'agent »), puis ./manager.rs seulement si le test révèle un trou. Après H3 et H4.
     Validé 2026-12-10 (`cargo test --all-features` 2502 verts, 0 échec ; clippy `complet`, `defaut`, `workflow,lymaille` et `lymaille` propres ; `specdd lint`). Aucun trou : ./manager.rs de production inchangé par cette case ; non-vacuité prouvée par mutation de `../driver/delegation.rs`, restaurée.
-  [ ] Issue #123 : test d'abord, puis ./manager.rs ; après ../store/session_index.sdd.
+  [x] Issue #123 : test d'abord, puis ./manager.rs ; après ../store/session_index.sdd.
+    Validé 2026-12-13 (validator Sonnet PASS : batterie complète et banc PostgreSQL de la bibliothèque).
 
 Done when:
   Les `Scenario` sont verts sous `lymaille` ; la spec est relue et approuvée avant ./manager.rs.

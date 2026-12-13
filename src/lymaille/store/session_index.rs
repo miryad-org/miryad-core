@@ -51,6 +51,9 @@ pub struct SeaSessionIndex {
     db: DatabaseConnection,
     identity: Identity,
     subject: String,
+    /// Restreint `list` au `subject` **même pour un admin** (issue #123) ; faux par défaut —
+    /// sans `own_only()`, un admin voit toutes les sessions (inspection, `FR-9`).
+    own_only: bool,
 }
 
 impl SeaSessionIndex {
@@ -60,6 +63,17 @@ impl SeaSessionIndex {
             db,
             identity,
             subject,
+            own_only: false,
+        }
+    }
+
+    /// Rend un index dont `list` filtre sur le `subject` **même pour un admin**, avant la limite
+    /// (issue #123, `Amendement 2026-12-12`). Sans cet appel, rien ne change : l'inspection par la
+    /// session de configuration (`FR-9`) continue de voir toutes les sessions pour un admin.
+    pub(crate) fn own_only(self) -> Self {
+        Self {
+            own_only: true,
+            ..self
         }
     }
 
@@ -107,8 +121,10 @@ impl SessionIndex for SeaSessionIndex {
         select
             .columns([Alias::new("session_id"), Alias::new("state")])
             .from(Alias::new(SESSIONS_TABLE));
-        // Cloisonnement : `WHERE subject = ?` sauf pour un admin (relu en base à cet appel).
-        if !caller.is_admin {
+        // Cloisonnement : `WHERE subject = ?` sauf pour un admin (relu en base à cet appel) —
+        // sauf si l'index est restreint par `own_only()` (issue #123) : un admin filtre alors sur
+        // son `subject` aussi, le filtre s'appliquant avant la limite.
+        if !caller.is_admin || self.own_only {
             select.and_where(Expr::col(Alias::new("subject")).eq(self.subject.as_str()));
         }
         // La nature est une colonne dérivée (./session.rs) ; l'agent et le drapeau de revue ne le
@@ -310,6 +326,33 @@ mod tests {
             listed,
             vec![session("s-b1"), session("s-a1")],
             "les identifiants d'alice et de bob"
+        );
+    }
+
+    /// `Scenario` « la limite porte sur ses propres sessions quand l'index est restreint »
+    /// (issue #123) : un admin a une session ancienne, `bob` deux sessions plus récentes ; sur
+    /// `own_only()` avec `with_limit(2)`, la liste ne rend que la session de l'admin — le filtre
+    /// `subject` s'applique même pour un admin, **avant** la limite.
+    #[tokio::test]
+    async fn limit_applies_to_own_sessions_when_index_is_restricted() {
+        let db = test_db().await;
+        user(&db, "root", true).await;
+        user(&db, "bob", false).await;
+        // Session ancienne de l'admin.
+        insert_session(&db, "root", "s-root", "work", "2026-11-01T00:00:01Z").await;
+        // Deux sessions plus récentes de bob.
+        insert_session(&db, "bob", "s-b1", "work", "2026-11-01T00:00:02Z").await;
+        insert_session(&db, "bob", "s-b2", "work", "2026-11-01T00:00:03Z").await;
+
+        let listed = index(&db, "root")
+            .own_only()
+            .list(&SessionFilter::new().with_limit(2))
+            .await
+            .expect("la liste restreinte réussit");
+        assert_eq!(
+            listed,
+            vec![session("s-root")],
+            "la session de l'admin, aucune de bob — le filtre subject précède la limite"
         );
     }
 

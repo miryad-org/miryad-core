@@ -62,6 +62,17 @@ impl MatrixError {
 pub(crate) fn from_sdk(e: &matrix_sdk::Error) -> MatrixError {
     match e {
         matrix_sdk::Error::Http(http) => from_http(http),
+        // Amendement 2026-12-12 (issue #129) : erreurs transitoires non-HTTP du SDK — requête
+        // dédupliquée dont l'exécution partagée a échoué, délai dépassé — retryables (un nouvel
+        // essai rend la cause réelle), message fixe sans contenu (src/matrix/error.sdd `Must`).
+        matrix_sdk::Error::ConcurrentRequestFailed => MatrixError::Network {
+            message: "a concurrent request failed".into(),
+            retryable: true,
+        },
+        matrix_sdk::Error::Timeout => MatrixError::Network {
+            message: "timed out".into(),
+            retryable: true,
+        },
         _ => MatrixError::Sdk(e.to_string()),
     }
 }
@@ -233,5 +244,23 @@ mod tests {
     fn from_sdk_404_is_room_unavailable() {
         let err = from_sdk(&sdk_http(404, r#"{"errcode":"M_NOT_FOUND","error":"Not found"}"#));
         assert!(matches!(err, MatrixError::RoomUnavailable(_)), "obtenu : {err:?}");
+    }
+
+    // Scenario: les erreurs transitoires du SDK sont retryables (amendement 2026-12-12,
+    // issue #129) — `ConcurrentRequestFailed` (requête dédupliquée dont l'exécution partagée a
+    // échoué) et `Timeout` rendent `Network { retryable: true }`, message fixe.
+    #[test]
+    fn from_sdk_transient_sdk_errors_are_retryable_network() {
+        let cases = [
+            matrix_sdk::Error::ConcurrentRequestFailed,
+            matrix_sdk::Error::Timeout,
+        ];
+        for err in cases {
+            let translated = from_sdk(&err);
+            assert!(
+                matches!(translated, MatrixError::Network { retryable: true, .. }),
+                "erreur transitoire du SDK → Network {{ retryable: true }}, obtenu : {translated:?}"
+            );
+        }
     }
 }

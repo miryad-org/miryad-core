@@ -149,8 +149,10 @@ fn canonique(valeur: &serde_json::Value) -> String {
 
 /// Empreinte : SHA-256 hexadécimal (minuscules) de la sérialisation canonique de l'objet des
 /// colonnes de contenu **telles que stockées** (`Must`, recalculée à chaque comparaison, jamais
-/// lue d'un cache). Une colonne absente (`None`) entre comme `null`.
-fn empreinte(colonnes: &[(&str, Option<serde_json::Value>)]) -> String {
+/// lue d'un cache). Une colonne absente (`None`) entre comme `null`. `pub(crate)` (issue #119,
+/// `./agent_migration.sdd`) : la migration des définitions 0.3 recalcule le digest d'une ligne
+/// gérée avec le **même** calcul, jamais une copie.
+pub(crate) fn empreinte(colonnes: &[(&str, Option<serde_json::Value>)]) -> String {
     let mut carte = serde_json::Map::new();
     for (nom, valeur) in colonnes {
         carte.insert(

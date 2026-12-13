@@ -272,6 +272,22 @@ mod tests {
             .expect("data_type est une chaîne")
         }
 
+        /// Nombre de crans à défaire pour que le `down` atteigne la migration des brouillons :
+        /// les entrées ajoutées après elle en toute fin de liste dépendent des features — sous
+        /// `--all-features`, la relecture des définitions d'agents 0.3 puis la clé propriétaire ;
+        /// sous `lymaille` sans `dashboards`, la relecture des agents seule
+        /// (`./agent_migration.sdd`, Scenario « les tests de la migration des brouillons défont
+        /// toujours la leur »). Le nombre est calculé depuis la position de la migration dans le
+        /// `Migrator` central : toute combinaison de features reste couverte.
+        fn crans_jusqu_aux_brouillons() -> u32 {
+            let migrations = Migrator::migrations();
+            let position = migrations
+                .iter()
+                .position(|entree| entree.name() == super::super::NAME)
+                .expect("la migration des brouillons est inscrite au migrateur central");
+            u32::try_from(migrations.len() - position).expect("le nombre de crans tient en u32")
+        }
+
         #[tokio::test(flavor = "multi_thread")]
         #[ignore = "exige PostgreSQL (MIRYAD_TEST_PG_URL)"]
         async fn la_colonne_draft_est_jsonb_et_son_egalite_se_resout() {
@@ -303,9 +319,22 @@ mod tests {
             exiger_postgresql(&db);
             // Les lignes existent avant la migration : `down` rend `draft` en `json`, les brouillons sont posés
             // au format d'avant, puis `up` les convertit. C'est ce passage qu'une relecture par le store vérifie.
-            Migrator::down(&db, Some(1))
+            // Le nombre de crans dépend des features (les migrations ajoutées après l'entrée des
+            // brouillons en fin de liste) : il est calculé depuis la position de la migration dans
+            // le `Migrator`.
+            Migrator::down(&db, Some(crans_jusqu_aux_brouillons()))
                 .await
                 .expect("down rend draft en json avant la pose des lignes");
+            assert_eq!(
+                type_de_draft(&db, "miryad_lymaille_toolsets").await,
+                "json",
+                "draft des toolsets privés est revenu en json avant la pose des lignes"
+            );
+            assert_eq!(
+                type_de_draft(&db, "miryad_lymaille_catalog_toolsets").await,
+                "json",
+                "draft du catalogue est revenu en json avant la pose des lignes"
+            );
             let alice = compte(&db, "alice", false).await;
             let root = compte(&db, "root", true).await;
             let brouillon_prive = toolset_json("mon_toolset", "2.0.0");
@@ -392,12 +421,14 @@ mod tests {
 
         /// Scenario « un brouillon s'active sous PostgreSQL » (volet descente) : `down` rend `draft` en `json`
         /// sur les deux tables, dans l'ordre inverse de `up`. Les noms de table sont écrits en dur.
+        /// Le nombre de crans à défaire dépend des features : il est calculé depuis la position de
+        /// la migration dans le `Migrator` central.
         #[tokio::test(flavor = "multi_thread")]
         #[ignore = "exige PostgreSQL (MIRYAD_TEST_PG_URL)"]
         async fn le_down_rend_draft_en_json_sous_postgresql() {
             let db = test_db().await;
             exiger_postgresql(&db);
-            Migrator::down(&db, Some(1))
+            Migrator::down(&db, Some(crans_jusqu_aux_brouillons()))
                 .await
                 .expect("down défait la migration des brouillons sous PostgreSQL");
             assert_eq!(

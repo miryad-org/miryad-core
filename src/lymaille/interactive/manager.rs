@@ -759,7 +759,9 @@ impl SessionManager {
         self.inner.deps.assemble.hub.request_close(id);
     }
 
-    /// Résumés expurgés (titre masqué) des sessions de `subject` selon le filtre.
+    /// Résumés expurgés (titre masqué) des sessions de `subject` selon le filtre — le
+    /// cloisonnement au `subject` porte **même pour un admin** (issue #123, `Amendement
+    /// 2026-12-12`), la limite s'appliquant à ces sessions.
     ///
     /// # Errors
     ///
@@ -771,7 +773,15 @@ impl SessionManager {
     ) -> Result<Vec<SessionSummary>, LymailleError> {
         self.principal(subject).await?;
         let stores = self.stores(subject);
-        let ids = stores.session_index().list(filter).await.map_err(from_session)?;
+        // Issue #123 (`Amendement 2026-12-12` de ./manager.sdd) : la liste de conversations est
+        // cloisonnée au `subject` **même pour un admin**, avant la limite — l'inspection
+        // `FR-9` (../store/session_index.sdd) reste le chemin non restreint.
+        let ids = stores
+            .session_index()
+            .own_only()
+            .list(filter)
+            .await
+            .map_err(from_session)?;
         let mut summaries = Vec::new();
         for id in ids {
             if let Some(state) = stores.sessions().load(&id).await.map_err(from_session)? {
