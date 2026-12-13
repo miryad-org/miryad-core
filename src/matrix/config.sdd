@@ -36,6 +36,12 @@ Must:
     un contenu sans bloc valide, par exemple un nom de fichier, échoue en `Config` nommant `ca_cert` ; échec → @MatrixError::Config avec le nom du champ.
   `impl Debug` **manuel** : `store_passphrase` imprimé `<redacted>`.
   Compiler sous `#[cfg(feature = "matrix")]`.
+  **Amendement 2026-12-12 (issue #132)** : `pub fn validate_user_id(user_id: &str) -> Result<(), MatrixError>` et
+    `pub fn validate_room_id(room_id: &str) -> Result<(), MatrixError>`, fonctions libres, avec les analyseurs `ruma` de la connexion et de
+    l'envoi ; `validate_room_id` refuse en plus `!` seul. Échec → `InvalidId(<valeur>)`. L'hôte les appelle au démarrage sur l'identifiant de
+    son bot et sur son salon, qui ne sont pas des champs de `MatrixConfig`.
+    `validate` contrôle chaque entrée de `auto_join_from` par ce même analyseur, **en plus** de la forme actuelle (partie locale et domaine non
+    vides) ; l'erreur reste `Config` nommant le champ.
 
 Must not:
   Lire l'environnement ou un fichier : l'application construit la config, ce fichier ne lit rien.
@@ -53,6 +59,7 @@ Tasks:
   [x] Tests d'abord depuis les `Scenario`, puis ./config.rs.
     Validé 2026-10-17 (Claude) : dix-sept tests verts (trois Scenario, chaque règle de `validate`, bornes incluses),
     clippy `matrix` et `workflow,matrix` sans écart. Messages d'erreur sans la valeur fautive.
+  [ ] Issue #132 : tests d'abord, puis ./config.rs.
 
 Done when:
   Les `Scenario` sont verts ; la spec est relue et approuvée avant ./config.rs.
@@ -76,3 +83,18 @@ Scenario: la passphrase n'apparaît jamais dans Debug
   Given `store_passphrase = "secret"`
   When `format!("{config:?}")` est évalué
   Then la chaîne ne contient pas `secret` mais contient `<redacted>`
+
+Scenario: validate_user_id refuse au démarrage ce que la connexion refuserait
+  Given `bot-sans-arobase`, `@bot`, `@bot:`, `@bot:https://matrix.example`, puis `@bot:matrix.example:8448`
+  When `validate_user_id` est appelé sur chacun
+  Then les quatre premiers sont @Err(MatrixError::InvalidId(_)), le dernier réussit
+
+Scenario: validate_room_id refuse les formes invalides
+  Given `!`, `#salon:example.org`, puis `!abc:example.org`
+  When `validate_room_id` est appelé sur chacun
+  Then les deux premiers sont @Err(MatrixError::InvalidId(_)), le dernier réussit
+
+Scenario: auto_join_from refuse un domaine qui n'est pas un nom de serveur
+  Given `auto_join_from = ["@a:https://matrix.example"]`
+  When `validate` est appelé
+  Then @Err(MatrixError::Config(m)) où `m` nomme `auto_join_from`

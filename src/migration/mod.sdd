@@ -136,6 +136,9 @@ Must:
   **Amendement 2026-11-29 (`embedding` et `feeds`)** : sous `#[cfg(all(feature = "feeds", feature = "embedding"))]`, @migrations ajoute `crate::feeds::vector_migrations()` (`../feeds/vector_migration.sdd` : `m20261130_000001_add_feed_entry_embedding`) en **toute fin de liste**. L'une des deux features seule n'ajoute rien de plus.
   **Amendement 2026-12-03 (`lymaille` et `embedding`, lot 7 case S2)** : sous `#[cfg(all(feature = "lymaille", feature = "embedding"))]`, @migrations ajoute `crate::lymaille::store::vector_migrations()` (`../lymaille/store/vector_migration.sdd`, `m20261204_000001_add_lymaille_memory_embedding`) en **toute fin** de liste, après celle des entrées de flux ; les tests d'ordre qui attendent la dernière entrée suivent.
   **Amendement 2026-12-04 (`lymaille`, lot 7 case Q1)** : sous `#[cfg(feature = "lymaille")]`, @migrations ajoute `crate::lymaille::store::draft_migrations()` (`../lymaille/store/draft_migration.sdd`, `m20261205_000001_lymaille_toolset_draft_jsonb`) en **toute fin** de liste, après celle de la vectorisation des Memory ; les tests d'ordre qui attendent la dernière entrée suivent, y compris leurs gardes `cfg` (un test « dernière entrée = X » porte `not(feature = "lymaille")` dès que X précède cette migration).
+  **Amendement 2026-12-12 (issues #119, #121)** : en **toute fin** de liste, après les entrées existantes et dans cet ordre : sous `lymaille`,
+    `crate::lymaille::store::agent_migrations()` (`m20261212_000001_lymaille_legacy_agent_definitions`) ; sous `dashboards`,
+    `crate::dashboards::owner_migrations()` (`m20261212_000002_dashboards_owner_fk`). Les tests d'ordre suivent.
 
 Must not:
   Réordonner, retirer ou renommer un enregistrement de @migrations ou son fichier fille :
@@ -389,6 +392,7 @@ Tasks:
           texte attend un cycle éditorial.
           Soldé le 2026-11-30 : le `Scenario` est restreint à `feeds` sans `embedding` et
           un second dit la fin de liste sous les deux features.
+  [ ] Amendement 2026-12-12 (#119, #121) : ajouter les deux entrées ; tests d'ordre d'abord, puis ./mod.rs.
 
 Done when:
   Les dix `Scenario` (neuf originaux, un pour l'amendement 2026-09-23) sont chacun vérifiés par au

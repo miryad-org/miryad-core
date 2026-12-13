@@ -92,8 +92,8 @@ Must:
     et si une ligne existe il ne fait rien ; sinon il insère @subject, @name, `token_hash`,
     `created_at` = @Utc::now, `expires_at` et `last_used_at` = NULL comme @issue_token. Le secret
     est la valeur fournie par l'appelant, jamais tirée ici ; la prélecture puis l'insertion ne
-    sont pas atomicitaires : deux @ensure_token concurrents sur la même valeur font buter
-    l'insertion perdue sur la contrainte UNIQUE de `token_hash`.
+    sont pas atomicitaires : l'insertion perdue sur la contrainte UNIQUE de `token_hash` est rattrapée
+    (`Handles`, issue #134).
   Aucune validation de format nulle part : le préfixe `mrd_` n'est qu'un marqueur lisible, ni
     @validate_token ni @ensure_token n'exigent l'alphabet base64url ni la longueur ; la chaîne
     vide est hachée et cherchée comme une autre → @AuthError::InvalidToken, sans panic ni erreur
@@ -202,7 +202,7 @@ Returns:
 Raises:
   @AuthError::Database (`MRD-AUTH-016`, via @From<@sea_orm::DbErr> — codes possédés par
     ./error.sdd) : toute panne de base sur la lecture ou l'écriture qui décident du résultat —
-    @insert de @issue_token et @ensure_token (collision UNIQUE `token_hash` comprise), lecture
+    @insert de @issue_token et @ensure_token (hors la collision UNIQUE `token_hash` d'@ensure_token, rattrapée — `Handles`), lecture
     @Select::one de @validate_token et prélecture sur `token_hash` de @ensure_token, `DELETE` de
     @revoke_token. L'`UPDATE` de `last_used_at` dans @validate_token n'est plus de ce chemin depuis
     le 2026-09-27 (deux lignes ci-dessous)
@@ -242,9 +242,10 @@ Handles:
     ligne existe toujours) : absorbé sans remonter d'erreur, `Ok` rendu malgré tout (arbitré
     2026-09-27) — la décision de sécurité (le secret est valide) est déjà prise, une panne de
     bookkeeping ne doit pas invalider une authentification par ailleurs correcte
-  Course @ensure_token : deux appels concurrents de la même valeur, l'un gagne l'insertion,
-    l'autre bute sur la contrainte UNIQUE (`MRD-AUTH-016`) — @ensure_service_account la remonte en
-    @DbErr hors de sa conversion ; l'unicité de la table n'est jamais transgressée
+  Course @ensure_token (issue #134, 2026-12-12) : deux appels concurrents de la même valeur, l'un gagne
+    l'insertion ; l'autre, sur `SqlErr::UniqueConstraintViolation`, relit la ligne par `token_hash` : même
+    `subject` → @Ok, autre `subject` → @AuthError::TokenHashConflict, ligne absente → l'erreur d'origine ;
+    l'unicité de la table n'est jamais transgressée
   Deux lignes portant la même empreinte est impossible par le schéma (UNIQUE de la migration 001)
     ; @Select::one avec `LIMIT 1` ne rend de toute façon que la première
   Chaîne vide ou hors format en entrée : chemin haché → index UNIQUE non touché → `MRD-AUTH-014`
@@ -338,6 +339,7 @@ Tasks:
     changement de comportement observable ; les vecteurs scriptés de test peuvent changer de valeur, pas de propriétés.
     Validé 2026-12-10 (diff relu ; témoin vert avant et après la montée ; tests et clippy `complet` et `defaut` verts ;
     `rand` résolu en 0.10.5, `rngs/thread.rs` identique à la 0.10.4 citée).
+  [ ] Issue #134 : tests d'abord (l'insertion perdue est exercée directement sur une ligne préexistante), puis ./token.rs, doc `# Errors` comprise.
 
 Done when:
   Les `20` `Scenario` sont chacun vérifiés par un test nommé distinct de la liste `Tasks`, joués
@@ -495,3 +497,13 @@ Scenario: l'échec de l'horodatage `last_used_at` n'invalide pas une authentific
   Then @Ok est rendu avec l'@AuthPrincipal attendu — le secret était valide, la panne de
     bookkeeping n'invalide pas la décision de sécurité déjà prise (arbitré 2026-09-27)
   But `last_used_at` de la ligne n'est pas mis à jour
+
+Scenario: @ensure_token dont l'insertion est perdue réussit sous le même titulaire
+  Given une ligne déjà présente pour l'empreinte, apparue après la prélecture, `subject` `svc`
+  When l'insertion d'@ensure_token pour `svc` bute sur l'unicité
+  Then le résultat est @Ok et une seule ligne existe
+
+Scenario: @ensure_token dont l'insertion est perdue face à un autre titulaire est rejeté
+  Given la même situation avec une ligne de `svc-a`
+  When l'insertion est tentée pour `svc-b`
+  Then @Err(AuthError::TokenHashConflict)

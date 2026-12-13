@@ -154,6 +154,8 @@ Must:
     de variable d'environnement.
   Toute erreur `matrix-sdk` passe par `MatrixError::from_sdk` (./error.sdd).
   Compiler sous `#[cfg(feature = "matrix")]`.
+  **Amendement 2026-12-12 (issue #132)** : l'analyse d'un `room_id` passe par la même règle que `config::validate_room_id` (`!` seul →
+    `InvalidId`).
 
 Must not:
   Exposer `matrix_sdk::Client` ; émettre une requête réseau à la construction du `Client` hors restauration ;
@@ -303,6 +305,7 @@ Tasks:
     Validé 2026-11-18 (implementer Qwen `qwen3.8-flash-next`, validator Sonnet GO, batterie 17+17, fmt, `cargo tree`, `specdd lint` verts ; banc live Matrix rejoué 7/7 sous `matrix-sdk` 0.19 contre Palpo/MAS ; PostgreSQL réel non joué) ; rouge E0308 ×2 et overflow ×2 avant, vert après ; assertions inchangées.
   [x] Provider TLS (arbitré le 2026-11-18) : `build_client` appelle `install_crypto_provider()` avant `Client::builder()` ; test d'abord : les tests existants de `build_client`/`connect` sur SQLite mémoire sans réseau (aujourd'hui en panique « No rustls crypto provider is configured » sous 0.19 : `connect_without_session_is_not_logged_in` et ses voisins) sont rouges avant, verts après. Après ./tls.sdd. Périmètre : ./client.rs (`build_client`) seul.
     Validé 2026-11-18 (implementer Qwen `qwen3.8-flash-next`, validator Sonnet GO, batterie 17+17, fmt, `cargo tree`, `specdd lint` verts ; banc live Matrix rejoué 7/7 sous `matrix-sdk` 0.19 contre Palpo/MAS ; PostgreSQL réel non joué) ; mutation « retrait de l'appel » : 7 tests de `client::tests` en panique « No rustls crypto provider is configured » ; TLS réel `ring` prouvé par le banc live.
+  [ ] Issue #132 : `parse_room_id` partage la règle de ./config.rs ; après ./config.sdd.
 
 Done when:
   Les `Scenario` unitaires sont verts ; `../../tests/matrix_live.rs` est écrit et a été exécuté au moins
