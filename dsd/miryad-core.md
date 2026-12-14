@@ -129,6 +129,12 @@ contenus d'origine restent consultables par Git :
     - **Consequences:** hors périmètre : les structs (`HostCall`, `MatrixMessage`, où l'attribut interdit le littéral sans toucher l'exhaustivité d'un `match`) et les enums amont (`ColumnType`, `TableRef`, types de `lymaille`), qui imposent leurs bras `_` à la crate. Case P de `SpecDD /miryad-core.sdd`, avant la tâche R.
     - **Source:** user instruction, 2026-12-05
 
+- **DEC-6 - La publication attend un E2E sur les profils des hôtes (2026-12-14)**
+    - **Context:** la CI ne jouait ni Restate (32 tests `#[ignore]`) ni Matrix (homeserver réel), et `publish` ne vérifiait que le profil par défaut : une version pouvait sortir avec l'un ou l'autre cassé.
+    - **Decision:** un E2E réutilisable, sur les profils `vanyline` et `monitoring-bot`, contre Restate, Palpo + MAS et PostgreSQL + `pgvector`, bloque la publication dès la 0.6.0. Il joue les tests existants ; il est lancé sur tag et à la demande. Le test de 40 minutes des bornes du handler est joué une fois, à part. Essai concluant le 2026-12-14 sur un runner GitHub : bot créé par `mas-cli` sans clic humain, Matrix 8/8, Restate 32/32.
+    - **Alternatives:** à chaque push (écartée : trop long) ; scénarios imitant le parcours d'un hôte (différée, tant qu'aucun bug ne passe au travers) ; livrer ce banc aux hôtes (écartée, issue #136).
+    - **Consequences:** publier prend environ 45 minutes ; `matrix_live` passe sur PostgreSQL (`DEC-4`).
+
 ## Solution Landscape
 
 - `miryad-core/resource-model` : le trait `MiryadResource`, les migrations internes et les hooks CRUD.
@@ -187,7 +193,5 @@ Les anciennes références « roadmap N » encore présentes dans des lignes d'h
 - **OI-1:** Une feature n'entre pas en spec sans arbitrage explicite. Le registre de ces arbitrages vit désormais dans
   les Open Issues et les `TBD` de chaque Solution, et non plus dans une page de roadmap unique. **TBD :** décider si une
   vue transverse des Open Issues est utile. Elle s'obtient aujourd'hui par `grep -rn "Open Issues" dsd/`.
-
-- **OI-3:** **E2E avant publication** (arbitré le 2026-12-14, bloquant pour la 0.6.0) : un workflow réutilisable, matrice `vanyline` et `monitoring-bot`, joue les tests existants contre Restate, Palpo + MAS et PostgreSQL avec `pgvector` ; lancé sur un tag, où `publish` l'attend, et à la demande, pas à chaque push. Aucun outillage n'est livré aux hôtes. **TBD :** faisabilité de Palpo + MAS en CI et obtention d'une session de bot sans clic humain (essai préalable) ; image Restate à épingler.
 
 - **OI-2:** Première vague de `DEC-4`, après le lot 7 et avant la tâche R : inventaire des tests sur SQLite des zones où les moteurs diffèrent (au moins `lymaille` interactif et stores, `embedding`, `events`, `feeds`, tout SQL brut), puis découpe en lots. Déjà relevé (2026-12-04) : `tests/events_dispatch.rs`, helper `block()` (un runtime neuf par appel, pool sqlx partagé) — `scenario_la_purge_respecte_la_retention_et_la_remise_a_tous` échoue parfois sous PostgreSQL (« Tokio context … being shutdown »), local seulement (la CI ne pose pas `MIRYAD_TEST_PG_URL` hors des courses `--ignored`). **Inventaire et forme arbitrés le 2026-12-05** : précédent `lymaille` (bascule PostgreSQL/SQLite par `MIRYAD_TEST_PG_URL`, helper commun `test_db` de `SpecDD /src/test_pg.sdd`, courses ajoutées au job `banc-pg`) ; liste et cases W1-W8 dans `SpecDD /src/test_pg.sdd`. Hors vague : les tests SQLite qui prouvent la branche « hors PostgreSQL » du code (partiront avec elle) et le CRUD portable.
