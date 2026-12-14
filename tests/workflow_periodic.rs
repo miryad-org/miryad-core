@@ -361,8 +361,14 @@ async fn une_chaine_survit_a_l_echec_de_son_travail() {
     let sonde = Sonde::reglee(TICK, Some(2), None); // panique à la 2e tentative
     let pile = Pile::demarrer(Arc::clone(&sonde) as Arc<dyn PeriodicJob>).await;
     pile.arme("sonde:ko").await;
-    // Quatre intervalles : t≈3 (tick 1), t≈6 (tick 2 : panique), t≈9, t≈12.
-    tokio::time::sleep(Duration::from_secs(16)).await;
+    // Quatre intervalles : t≈3 (tick 1), t≈6 (tick 2 : panique), t≈9, t≈12. Attente bornée plutôt
+    // que sommeil fixe : un runner chargé décale les ticks sans rompre la chaîne.
+    let limite = tokio::time::Instant::now() + Duration::from_secs(60);
+    while tokio::time::Instant::now() < limite
+        && (sonde.appels.load(Ordering::SeqCst) < 4 || compte(&sonde, "sonde:ko", 0) < 3)
+    {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     let tentatives = sonde.appels.load(Ordering::SeqCst);
     let reussis = compte(&sonde, "sonde:ko", 0);
     assert!(
