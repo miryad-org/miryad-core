@@ -83,6 +83,14 @@ fn table_specs() -> Vec<TableSpec> {
     specs
 }
 
+/// Noms complets des tables du store (`TABLE_PREFIX` + suffixe), dans l'ordre de création :
+/// source unique pour les opérations qui les parcourent toutes (`SeaOrmCryptoStore::reset`,
+/// ./crypto.sdd, amendement 2026-12-14). Aucune migration n'est ajoutée ni modifiée.
+#[must_use]
+pub(super) fn table_names() -> Vec<String> {
+    table_specs().iter().map(|spec| table_name(spec.suffix)).collect()
+}
+
 /// Tables de sessions et d'appareils (Olm, Megolm, appareils, identités).
 fn session_table_specs() -> Vec<TableSpec> {
     vec![
