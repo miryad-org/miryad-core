@@ -59,6 +59,14 @@ pub enum MessageKind {
 
 /// Session fournie par l'application quand le device code n'est pas possible : jeton de
 /// compatibilité émis par MAS ou par l'administrateur du homeserver (`src/matrix/client.sdd`).
+///
+/// Un `refresh_token` issu de l'API Matrix (`/login` avec `"refresh_token": true`) rend la session
+/// rafraîchie à l'expiration du jeton d'accès, la rotation étant persistée ; un jeton OAuth (par
+/// exemple de device code) n'est pas utilisable ainsi, et le `/_matrix/client/v3/refresh` du
+/// `homeserver_url` doit atteindre MAS. Sans `refresh_token` (session personnelle ou jeton de
+/// compatibilité), la session vit la durée fixée à l'émission, puis les appels rendent
+/// [`MatrixError::SessionRejected`]. Détails : [`MatrixClient::import_session`] (issue #133,
+/// `matrix#DEC-7`).
 #[derive(Clone)]
 pub struct SessionImport {
     /// Identifiant Matrix du bot, ex. `@bot:server`.
@@ -212,10 +220,15 @@ impl MatrixClient {
     /// Enregistre une session importée (en remplaçant l'existante) puis la restaure. La session
     /// reste en base si la restauration échoue (arbitrage 2026-10-18).
     ///
-    /// Le jeton d'accès importé n'est jamais rafraîchi : après son expiration (300 s côté MAS), les
-    /// appels rendent `401 M_UNKNOWN_TOKEN`, même avec un jeton de rafraîchissement valide. Il faut
-    /// alors reprendre une session par `login_with_device_code`, qui enregistre la session OAuth et
-    /// fait tourner le rafraîchissement.
+    /// Une session importée **avec** un `refresh_token` issu de `/login` (avec
+    /// `"refresh_token": true`) est rafraîchie à l'expiration du jeton d'accès et la rotation est
+    /// persistée : l'envoi réussit après expiration, puis `connect` et l'envoi après une seconde
+    /// expiration (amendement 2026-12-14, issue #133, `matrix#DEC-7`). Deux conditions : le
+    /// `refresh_token` doit venir de l'API Matrix — un jeton OAuth, par exemple de device code,
+    /// n'est pas utilisable ainsi — et le `/_matrix/client/v3/refresh` du `homeserver_url` doit
+    /// atteindre MAS. **Sans** `refresh_token` (session personnelle ou jeton de compatibilité), la
+    /// session vit la durée fixée à l'émission, puis les appels rendent
+    /// [`MatrixError::SessionRejected`].
     ///
     /// # Errors
     ///

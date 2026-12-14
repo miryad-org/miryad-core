@@ -13,12 +13,20 @@
 //!   appliquées (amendement 2026-12-14, E3 : ce banc n'emploie plus SQLite) ; sans elle, échec
 //!   explicite (pas de repli SQLite). Exception : le banc de persistance
 //!   `persisted_session_survives_token_expiry` garde son propre schéma persistant (`MIRYAD_MATRIX_PG_URL`).
+//! - `MIRYAD_MATRIX_MAS_URL` : URL directe de MAS (API de compatibilité), pour
+//!   `imported_session_is_refreshed` (issue #133) : le relais local du test y envoie `/login`,
+//!   `/logout` et `/refresh`, tout le reste va à `MIRYAD_MATRIX_HOMESERVER`.
+//! - `MIRYAD_MATRIX_PASSWORD_USER` et `MIRYAD_MATRIX_PASSWORD` : compte à mot de passe créé par
+//!   le banc (`e2e/matrix-up.sh`) pour le même test. **Secrets** : jamais affichés.
 //!
 //! Couverts ici : connexion par `import_session`, envoi idempotent par `txn_id`, ordre chronologique
 //! de `recent_messages`, non-remise des messages du bot par `run_sync` puis arrêt propre ; et
 //! (tâche D bis, issue #87) relation de fil relue par `recent_messages`, réponse, édition et rejeu
 //! du `txn_id` sur chacun, échec rapide d'une relation vers un événement inconnu (`matrix#OI-7`,
-//! point (b), assertion `EventNotFound` depuis la tâche J du 2026-11-22).
+//! point (b), assertion `EventNotFound` depuis la tâche J du 2026-11-22). Et (issue #133,
+//! amendement 2026-12-14 de `src/matrix/client.sdd`) : une session importée avec un `refresh_token`
+//! de `/login` rafraîchie à l'expiration du jeton d'accès, rotation persistée, reconstruction par
+//! `connect` puis seconde expiration (`imported_session_is_refreshed`).
 //!
 //! À écrire quand un second compte de test existe (scénarios à deux comptes ou deux processus,
 //! non écrits à ce jour) :
@@ -71,6 +79,12 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::StatusCode;
+use axum::response::Response;
+use axum::routing::any;
 use miryad_core::matrix::{
     MatrixClient, MatrixConfig, MatrixError, MatrixEventHandler, MatrixMessage, MessageKind, MessageRelation,
     SessionImport,
@@ -110,6 +124,9 @@ struct SessionJson {
     device_id: String,
     access_token: String,
     refresh_token: Option<String>,
+    /// Durée de vie du jeton d'accès en millisecondes, annoncée par MAS au login de
+    /// compatibilité (`expires_in_ms`) ; absente des sessions importées du banc.
+    expires_in_ms: Option<i64>,
 }
 
 struct StoreMigrator;
@@ -982,4 +999,319 @@ async fn persisted_session_survives_token_expiry() {
         .await
         .expect("run_sync doit rendre Ok(()) : la session restaurée doit rester valide");
     println!("RECONNECT_OK user_id={}", client.user_id());
+}
+
+// ---------------------------------------------------------------------------
+// Issue #133 (amendement 2026-12-14 de `src/matrix/client.sdd`, `matrix#DEC-7`) : une session
+// importée avec un `refresh_token` de `/login` survit à l'expiration du jeton d'accès, et la
+// rotation est persistée. Constat mesuré au banc : Palpo 0.4.0 ne relaie pas `/refresh` à MAS.
+// Le test ouvre donc sa propre session par mot de passe auprès de MAS et l'importe en pointant
+// sur un relais local (axum + reqwest, déjà dans le graphe) qui envoie `/_matrix/client/*/login`,
+// `/logout` et `/refresh` à MAS, tout le reste à Palpo.
+// ---------------------------------------------------------------------------
+
+/// Les jetons de compatibilité du banc expirent à 60 s
+/// (`experimental.compat_token_ttl: 60` dans `e2e/matrix-up.sh`, amendement #133 de
+/// `.github/workflows/workflows.sdd`). On attend un peu plus que cette durée avant de juger
+/// l'expiration : sans attente, le test ne prouve rien.
+const COMPAT_TOKEN_EXPIRY_WAIT: Duration = Duration::from_secs(75);
+
+/// Attente que la tâche de persistance du premier client ait écrit la rotation de jetons dans le
+/// store avant la reconstruction par `connect` : le signal `TokensRefreshed` est émis pendant le
+/// rafraîchissement, l'écriture suit.
+const ROTATION_SETTLE_WAIT: Duration = Duration::from_secs(3);
+
+/// Plafond du corps relayé : les réponses du banc sont de petites JSON Matrix (aucune
+/// synchronisation n'est jouée par ce test).
+const RELAY_BODY_LIMIT: usize = 8 * 1024 * 1024;
+
+/// En-têtes sautillés à la relaye : `reqwest` les recalcule (l'hôte depuis l'URL, la longueur du
+/// corps depuis les octets).
+const RELAY_STRIPPED_HEADERS: [&str; 4] = ["host", "content-length", "transfer-encoding", "connection"];
+
+/// Etat du relais local : deux homeservers en amont, un client HTTP partagé.
+struct Relay {
+    mas: String,
+    palpo: String,
+    http: reqwest::Client,
+}
+
+/// Chemins relatés vers MAS : `/_matrix/client/<version>/login`, `…/logout`, `…/logout/all` et
+/// `…/refresh`. Tout le reste va à Palpo.
+fn routes_to_mas(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/_matrix/client/") else {
+        return false;
+    };
+    let mut segments = rest.split('/').filter(|segment| !segment.is_empty());
+    // Le segment de version (`v3`, `unstable`, …) n'est pas un routeur.
+    let _ = segments.next();
+    matches!(
+        (segments.next(), segments.next()),
+        (Some("login" | "logout" | "refresh"), None) | (Some("logout"), Some("all"))
+    )
+}
+
+/// Réponse du relais quand la requête ou la réponse amont échoue : 502 nu.
+fn relay_failure() -> Response {
+    Response::builder()
+        .status(StatusCode::BAD_GATEWAY)
+        .body(Body::empty())
+        .expect("relais : réponse 502 construite")
+}
+
+/// Relais une requête : même méthode, mêmes en-têtes (sauf les sautés), même corps ; la réponse
+/// du cible est rendue telle quelle. Aucun jeton n'est journalisé (ni en succès ni en échec).
+async fn relay_request(State(relay): State<Arc<Relay>>, request: Request) -> Response {
+    let (method, uri, headers) = (
+        request.method().clone(),
+        request.uri().clone(),
+        request.headers().clone(),
+    );
+    let target = if routes_to_mas(uri.path()) {
+        &relay.mas
+    } else {
+        &relay.palpo
+    };
+    let path_and_query = match uri.path_and_query() {
+        Some(path_and_query) => path_and_query.to_string(),
+        None => String::new(),
+    };
+    let url = format!("{target}{path_and_query}");
+    let Ok(body) = axum::body::to_bytes(request.into_body(), RELAY_BODY_LIMIT).await else {
+        return relay_failure();
+    };
+    let mut outbound = relay.http.request(method, url);
+    for (name, value) in &headers {
+        if !RELAY_STRIPPED_HEADERS.contains(&name.as_str()) {
+            outbound = outbound.header(name, value.clone());
+        }
+    }
+    match outbound.body(body).send().await {
+        Ok(response) => {
+            let mut builder = Response::builder().status(response.status());
+            for (name, value) in response.headers() {
+                if !RELAY_STRIPPED_HEADERS.contains(&name.as_str()) {
+                    builder = builder.header(name, value.clone());
+                }
+            }
+            let bytes = response.bytes().await.unwrap_or_default();
+            builder
+                .body(Body::from(bytes))
+                .expect("relais : réponse rendue au client")
+        }
+        Err(_) => relay_failure(),
+    }
+}
+
+/// Démarre le relais local sur un port libre (127.0.0.1:0) et rend son URL. Le service tourne
+/// tant que le test vit ; l'erreur d'écoute est impossible sur le loopback.
+async fn start_relay(mas_url: &str, palpo_url: &str) -> String {
+    let relay = Arc::new(Relay {
+        mas: mas_url.to_owned(),
+        palpo: palpo_url.to_owned(),
+        http: reqwest::Client::new(),
+    });
+    let app = Router::new()
+        .fallback(any(relay_request))
+        .with_state(Arc::clone(&relay));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("relais : port libre attribué");
+    let url = format!("http://{}", listener.local_addr().expect("adresse du relais"));
+    tokio::spawn(async move {
+        if let Err(err) = axum::serve(listener, app).await {
+            eprintln!("relais local arrêté : {err}");
+        }
+    });
+    url
+}
+
+/// Ouvre une session par mot de passe auprès de MAS (issue #133) : `POST
+/// /_matrix/client/v3/login` avec `"refresh_token": true`. Le corps de réponse porte les jetons :
+/// aucun n'est affiché, même en cas d'échec (seul le statut HTTP est cité).
+async fn login_with_password(mas_url: &str, user: &str, password: &str) -> SessionJson {
+    let body = serde_json::json!({
+        "type": "m.login.password",
+        "identifier": {"type": "m.id.user", "user": user},
+        "password": password,
+        "refresh_token": true,
+    });
+    let response = reqwest::Client::new()
+        .post(format!("{mas_url}/_matrix/client/v3/login"))
+        .json(&body)
+        .send()
+        .await
+        .expect("login par mot de passe : requête émise");
+    let status = response.status();
+    let text = response.text().await.expect("login par mot de passe : corps lu");
+    assert!(
+        status.is_success(),
+        "login par mot de passe refusé par MAS : HTTP {status} (corps non affiché)"
+    );
+    let parsed: SessionJson = serde_json::from_str(&text).unwrap_or_else(|_| {
+        panic!("login par mot de passe : JSON inattendu du corps MAS (corps non affiché)")
+    });
+    assert!(
+        parsed.refresh_token.is_some(),
+        "MAS n'a rendu aucun refresh_token : sans lui ce test ne prouve rien"
+    );
+    // La preuve d'expiration : le banc fixe les jetons de compatibilité rafraîchissables à 60 s
+    // (`experimental.compat_token_ttl: 60` dans `e2e/matrix-up.sh`). On l'exige ici plutôt que de
+    // la supposer : sans cette durée, le test ne prouverait rien.
+    assert_eq!(
+        parsed.expires_in_ms,
+        Some(60_000),
+        "MAS n'annonce pas des jetons à 60 s (expires_in_ms attendu Some(60000), obtenu {:?}) : \
+         le banc doit venir de e2e/matrix-up.sh (amendement #133)",
+        parsed.expires_in_ms
+    );
+    parsed
+}
+
+/// Crée une salle au compte de mot de passe, par le relais (tout sauf `/login`, `/logout`,
+/// `/refresh` va à Palpo). La salle du banc est privée (réservée au bot), le compte de mot de
+/// passe ne la joint pas : ce test crée la sienne. Le corps ne contient aucun jeton.
+async fn create_room(relay_url: &str, access_token: &str) -> String {
+    let response = reqwest::Client::new()
+        .post(format!("{relay_url}/_matrix/client/v3/createRoom"))
+        .bearer_auth(access_token)
+        .json(&serde_json::json!({"name": "e2e-refresh", "preset": "private_chat"}))
+        .send()
+        .await
+        .expect("createRoom : requête émise");
+    let status = response.status();
+    let text = response.text().await.expect("createRoom : corps lu");
+    assert!(status.is_success(), "createRoom refusé : HTTP {status}");
+    let parsed: serde_json::Value = serde_json::from_str(&text)
+        .unwrap_or_else(|_| panic!("createRoom : JSON inattendu du corps (non affiché)"));
+    parsed
+        .get("room_id")
+        .and_then(serde_json::Value::as_str)
+        .expect("createRoom : room_id absent du corps")
+        .to_owned()
+}
+
+/// Issue #133 (`matrix#DEC-7`, amendement 2026-12-14 de `src/matrix/client.sdd`) : une session
+/// importée **avec** un `refresh_token` de `/login` est rafraîchie à l'expiration du jeton
+/// d'accès et la rotation est persistée. Envoi, expiration, envoi, reconstruction par `connect`,
+/// expiration, envoi : les trois envois réussissent (Scenario « une session importée avec
+/// `refresh_token` survit à l'expiration »).
+#[ignore = "nécessite le banc Palpo + MAS d'e2e/matrix-up.sh : MIRYAD_MATRIX_MAS_URL, MIRYAD_MATRIX_PASSWORD_USER, MIRYAD_MATRIX_PASSWORD"]
+#[tokio::test]
+async fn imported_session_is_refreshed() {
+    const NEEDED: [&str; 6] = [
+        "MIRYAD_MATRIX_HOMESERVER",
+        "MIRYAD_MATRIX_PASSPHRASE",
+        "MIRYAD_TEST_PG_URL",
+        "MIRYAD_MATRIX_MAS_URL",
+        "MIRYAD_MATRIX_PASSWORD_USER",
+        "MIRYAD_MATRIX_PASSWORD",
+    ];
+    let missing: Vec<&str> = NEEDED
+        .iter()
+        .copied()
+        .filter(|name| !std::env::var(name).is_ok_and(|value| !value.is_empty()))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "variables d'environnement absentes : {}. Variables requises pour \
+         imported_session_is_refreshed : {}",
+        missing.join(", "),
+        NEEDED.join(", ")
+    );
+    let env = |name: &str| std::env::var(name).unwrap_or_default();
+    let suffix = unique_suffix();
+
+    // Relais local : /login, /logout, /refresh vers MAS, tout le reste vers Palpo (Palpo 0.4.0
+    // ne relaie pas /refresh à MAS — constat mesuré, amendement #133).
+    let relay = start_relay(&env("MIRYAD_MATRIX_MAS_URL"), &env("MIRYAD_MATRIX_HOMESERVER")).await;
+
+    // Session par mot de passe auprès de MAS (jamais par le relais : celui-ci est le
+    // « homeserver » du client, pas l'authentifiateur).
+    let session = login_with_password(
+        &env("MIRYAD_MATRIX_MAS_URL"),
+        &env("MIRYAD_MATRIX_PASSWORD_USER"),
+        &env("MIRYAD_MATRIX_PASSWORD"),
+    )
+    .await;
+    let refresh_token = session
+        .refresh_token
+        .clone()
+        .expect("refresh_token vérifié au login");
+
+    // Salle du test (la salle du banc est privée, le compte de mot de passe ne la joint pas).
+    let room = create_room(&relay, &session.access_token).await;
+
+    // Import sur un schéma PostgreSQL neuf, puis premier envoi (jeton neuf).
+    let db = fresh_db().await;
+    let config = MatrixConfig::new(
+        &relay,
+        env("MIRYAD_MATRIX_PASSPHRASE"),
+        format!("refresh-test-{suffix}"),
+    );
+    let client = MatrixClient::import_session(
+        db.clone(),
+        config.clone(),
+        SessionImport {
+            user_id: session.user_id,
+            device_id: session.device_id,
+            access_token: session.access_token,
+            refresh_token: Some(refresh_token),
+        },
+    )
+    .await
+    .expect("import_session sur le relais du test");
+    client
+        .join_room(&room)
+        .await
+        .expect("jonction à la salle du test");
+    client
+        .send(
+            &room,
+            &format!("miryad live test refresh avant {suffix}"),
+            None,
+            MessageKind::Text,
+            None,
+            None,
+        )
+        .await
+        .expect("envoi avant expiration : le jeton neuf doit passer");
+
+    // Expiration : un peu plus de 60 s après l'émission. Le second envoi ne réussit que si le
+    // jeton a été rafraîchi par le relais — l'ancien est mort côté MAS.
+    tokio::time::sleep(COMPAT_TOKEN_EXPIRY_WAIT).await;
+    client
+        .send(
+            &room,
+            &format!("miryad live test refresh après {suffix}"),
+            None,
+            MessageKind::Text,
+            None,
+            None,
+        )
+        .await
+        .expect("envoi après expiration : le jeton doit être rafraîchi par le relais");
+
+    // La rotation doit être écrite dans le store avant la reconstruction.
+    tokio::time::sleep(ROTATION_SETTLE_WAIT).await;
+    drop(client);
+
+    // Reconstruction par connect : la session relue est la session pivotée. Seconde expiration,
+    // troisième envoi — il ne réussit qu'avec le refresh_token pivoté persisté par la tâche de
+    // persistance du premier client.
+    let reconnected = MatrixClient::connect(db, config)
+        .await
+        .expect("connect : session restaurée depuis le store");
+    tokio::time::sleep(COMPAT_TOKEN_EXPIRY_WAIT).await;
+    reconnected
+        .send(
+            &room,
+            &format!("miryad live test refresh reconstruit {suffix}"),
+            None,
+            MessageKind::Text,
+            None,
+            None,
+        )
+        .await
+        .expect("envoi après seconde expiration : la rotation doit avoir été persistée");
 }
