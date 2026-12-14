@@ -95,8 +95,11 @@ lymaille = { version = "0.7.0", optional = true, features = ["ts-rs"] }
 # Provider `ring` du provider TLS de src/lymaille/tls.sdd (DSD `DEC-4`) ; `rustls` est déjà dans
 # le graphe via `reqwest`, aucune dépendance de fond nouvelle.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"], optional = true }
-# `Module` Rhai du module des ressources (src/lymaille/resource_module.sdd) ; version unifiée
-# avec celle de `lymaille`, un seul exemplaire dans le graphe.
+# `Module` Rhai du module des ressources (src/lymaille/resource_module.sdd) et résolveur de modules
+# borné du kind `rhai` du moteur de workflow (src/workflow/rhai_step.sdd, amendement 2026-12-14,
+# issue #137, `DEC-17` — `BoundedResolver` implémente `rhai::ModuleResolver`, dont ses types ne sont
+# pas ré-exportés par `vynil_core::engine`) ; version unifiée avec celle de `lymaille` et de
+# `vynil-core`, un seul exemplaire dans le graphe. Activée par `lymaille` et par `workflow`.
 rhai = { version = "1.27", default-features = false, features = ["std", "sync"], optional = true }
 # Export TypeScript des événements de session (src/lymaille/mod.sdd, amendement DEC-27/DEC-30) ;
 # features par défaut uniquement (`serde-compat`) : aucune feature d'implémentation de type tiers —
@@ -141,7 +144,7 @@ mcp = ["db", "dep:vynil-core", "dep:jsonschema"]
 # async-trait n'est pas dans ce tableau : déjà dépendance directe non optionnelle utilisée hors
 # gating (src/auth/oidc.rs, src/migration/*) ; la rendre optionnelle casserait tout build sans
 # workflow — contrat tranché dans src/workflow/mod.sdd `Must` (implémentation 2026-09-23).
-workflow = ["db", "dep:restate-sdk", "dep:uuid", "dep:vynil-core", "vynil-core?/rhai", "dep:tokio"]
+workflow = ["db", "dep:restate-sdk", "dep:uuid", "dep:vynil-core", "vynil-core?/rhai", "dep:tokio", "dep:rhai"]
 # Client System One (src/systemone/mod.sdd) : aucune dépendance nouvelle, hors `default` (décision 2026-10-06).
 systemone = []
 # Client Matrix de bot (src/matrix/mod.sdd), hors `default` (arbitrage 2026-10-06).

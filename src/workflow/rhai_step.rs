@@ -36,16 +36,17 @@
 //! [`StepError`]: super::step::StepError
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::Duration;
 
+use rhai::{EvalAltResult, ModuleResolver, Position};
 use serde::Deserialize;
 use serde_json::Value;
 use vynil_core::cancel::{self, CancelToken};
 use vynil_core::engine::{
-    Dynamic, Engine, FileModuleResolver, ImmutableString, ModuleResolversCollection, Scope, Script,
-    core_rhai_register,
+    Dynamic, Engine, FileModuleResolver, ImmutableString, Scope, Script, core_rhai_register,
 };
 use vynil_core::hashes::crypto_rhai_register;
 use vynil_core::semver::semver_rhai_register;
@@ -78,6 +79,12 @@ const MAX_TIMEOUT_SECS: u64 = 3600;
 /// et 384 en release (mesure A6 du 2026-11-01) ; cette pile garantit que
 /// `set_max_call_levels(512)` — la limite logique — s'épuise avant la pile native.
 const SCRIPT_STACK_SIZE: usize = 256 * 1024 * 1024;
+
+/// Plafond en octets d'une sortie de script (`print`, `debug`) (amendement 2026-12-14, issue
+/// #137, `dsd/miryad-core/workflow.md` `DEC-17`) : chaque appel devient un événement
+/// `tracing::debug!` dont le texte est borné à ce plafond — coupé sur une frontière de caractère,
+/// suivi de `…`. Rien n'est écrit sur la sortie standard du processus.
+const MAX_SCRIPT_OUTPUT: usize = 4096;
 
 /// Fermeture d'extension posée par [`RhaiStep::with_setup`] : le type exact des éléments de
 /// `RhaiStep::setups`, dicté par `./rhai_step.sdd` `Must` — elle reçoit le `Script` neuf de
@@ -214,15 +221,122 @@ impl Default for RhaiStep {
     }
 }
 
+/// Borne une sortie de script (`print`, `debug`) à [`MAX_SCRIPT_OUTPUT`] octets (amendement
+/// 2026-12-14, issue #137, `dsd/miryad-core/workflow.md` `DEC-17`) : sous le plafond, le texte est
+/// rendu tel quel ; au-delà, il est coupé sur une frontière de caractère (jamais au milieu d'un
+/// caractère UTF-8) et suivi de `…`.
+fn borner(texte: &str) -> String {
+    if texte.len() <= MAX_SCRIPT_OUTPUT {
+        return texte.to_string();
+    }
+    let mut fin = MAX_SCRIPT_OUTPUT;
+    while !texte.is_char_boundary(fin) {
+        fin = fin.saturating_sub(1);
+    }
+    // `fin` est une frontière de caractère < `texte.len()` : la tranche est toujours présente.
+    let prefix = texte.get(..fin).unwrap_or(texte);
+    format!("{prefix}…")
+}
+
+/// Résolveur de modules privé (amendement 2026-12-14, issue #137, `dsd/miryad-core/workflow.md`
+/// `DEC-17`) : remplace le `ModuleResolversCollection` de `FileModuleResolver` que `build_script`
+/// portait auparavant. `FileModuleResolver` accepte un chemin absolu ou `../` et suit les liens
+/// symboliques hors de sa base ; celui-ci borne chaque `import` aux entrées de `resolver_path`
+/// (dans l'ordre) en vérifiant le chemin **réel** (liens suivis) sous la racine réelle. Pour
+/// `import "<p>"` :
+///
+/// 1. `<p>` absolu ou contenant un composant `..` ⇒ erreur, sans accès disque ;
+/// 2. pour chaque racine, dans l'ordre : candidat = racine + `<p>`, extension forcée à `rhai` ;
+///    candidat absent ⇒ racine suivante ;
+/// 3. candidat et racine canonicalisés ; si le candidat réel n'est pas sous la racine réelle ⇒
+///    erreur, **sans** essayer les racines suivantes ;
+/// 4. sinon, résolution déléguée à `FileModuleResolver::new_with_path(racine)`.
+///
+/// Aucune racine ne porte le module (dont `resolver_path` vide) ⇒ `ErrorModuleNotFound`. Le refus
+/// (cas 1 et 3) cite `<p>` tel qu'écrit par le script, jamais un chemin du serveur. Les liens
+/// **internes** à la racine passent (montage d'une `ConfigMap` Kubernetes : `fichier → ..data/fichier`).
+/// Les `import` écrits dans un module importé passent par le même résolveur (résolveur de l'engine).
+struct BoundedResolver {
+    roots: Vec<PathBuf>,
+}
+
+impl BoundedResolver {
+    /// Construit le résolveur portant les entrées de `resolver_path` dans l'ordre.
+    fn new(resolver_path: Vec<String>) -> Self {
+        Self {
+            roots: resolver_path.into_iter().map(PathBuf::from).collect(),
+        }
+    }
+}
+
+impl ModuleResolver for BoundedResolver {
+    fn resolve(
+        &self,
+        engine: &Engine,
+        source: Option<&str>,
+        path: &str,
+        pos: Position,
+    ) -> Result<rhai::Shared<rhai::Module>, Box<EvalAltResult>> {
+        // Cas 1 : chemin absolu ou composant `..` → refus, sans accès disque.
+        let demandé = Path::new(path);
+        if demandé.is_absolute()
+            || demandé
+                .components()
+                .any(|composant| composant == std::path::Component::ParentDir)
+        {
+            return Err(Box::new(refus_import(path, pos)));
+        }
+        for racine in &self.roots {
+            let candidat = candidate_path(racine, path);
+            // Cas 2 : candidat absent (ou illisible) → racine suivante.
+            let Ok(réel_candidat) = std::fs::canonicalize(&candidat) else {
+                continue;
+            };
+            let Ok(réel_racine) = std::fs::canonicalize(racine) else {
+                continue;
+            };
+            // Cas 3 : le candidat réel sort de la racine réelle → refus, sans autres racines.
+            if !réel_candidat.starts_with(&réel_racine) {
+                return Err(Box::new(refus_import(path, pos)));
+            }
+            // Cas 4 : délégation à `FileModuleResolver` sur cette racine.
+            return FileModuleResolver::new_with_path(racine.clone()).resolve(engine, source, path, pos);
+        }
+        // Aucune racine ne porte le module (dont `resolver_path` vide).
+        Err(Box::new(EvalAltResult::ErrorModuleNotFound(
+            path.to_string(),
+            pos,
+        )))
+    }
+}
+
+/// Erreur d'exécution du refus d'import (cas 1 et 3 de [`BoundedResolver`]) : cite `<p>` tel
+/// qu'écrit par le script, jamais un chemin du serveur. Renvoyée non encadrée — les appelants la
+/// encadrent dans le `Box<EvalAltResult>` que le `ModuleResolver` attend.
+fn refus_import(path: &str, pos: Position) -> EvalAltResult {
+    EvalAltResult::ErrorRuntime(
+        Dynamic::from(format!("import refusé hors du resolver_path: {path}")),
+        pos,
+    )
+}
+
+/// Chemin candidat d'un `import` sous une racine : `racine + <p>` avec l'extension forcée à `rhai`
+/// (comme `FileModuleResolver::get_file_path`).
+fn candidate_path(racine: &Path, path: &str) -> PathBuf {
+    racine.join(path).with_extension("rhai")
+}
+
 /// Construit le `Script` neuf d'une exécution par la liste blanche explicite de
 /// `./rhai_step.sdd` (« Construction du moteur », amendement 2026-10-30, `dsd/miryad-core/workflow.md`
 /// `DEC-8`, `FR-16`) : `Script` à la main (`Engine::new()`, `Scope::new()`), résolveur de modules =
-/// `ModuleResolversCollection` portant un `FileModuleResolver` par entrée de `resolver_path`, dans
-/// l'ordre (vide ⇒ tout `import` échoue, fail-closed, comme `new_bare`) ; plafonds d'expression et
-/// d'appels de `new_bare` (`256`/`128`, `512`) ; puis, **dans cet ordre exact**, les trois registrars
-/// de `vynil-core` 0.9.1 (`core`, `crypto`, `semver`), les quatre
-/// `log_*` du step ([`register_step_logs`]) et les shims de [`Script::add_common`] (`assert`,
-/// `import_run`, `import_template` — leur chemin de saut appelle `log_debug`, enregistré avant).
+/// [`BoundedResolver`] portant les entrées de `resolver_path` dans l'ordre (vide ⇒ tout `import`
+/// échoue, fail-closed ; absolu, `../` et liens sortants de la racine refusés — amendement
+/// 2026-12-14, issue #137, `DEC-17`) ; plafonds d'expression et d'appels de `new_bare`
+/// (`256`/`128`, `512`) ; puis, **dans cet ordre exact**, les trois registrars de `vynil-core`
+/// 0.9.1 (`core`, `crypto`, `semver`), les quatre `log_*` du step ([`register_step_logs`]), les
+/// sorties du script routées vers `tracing` ([`register_script_output`], amendement 2026-12-14) et
+/// les shims de [`Script::add_common`] (`assert`, `import_run`, `import_template` — leur chemin de
+/// saut appelle `log_debug`, enregistré avant).
 /// Ne sont **jamais** enregistrés : le groupe hôte (`host_rhai_register` : `get_env`, les `log_*`
 /// du processus, `fs`, `shell`), ni les registrars `password`, `oci`, `http`, `s3`, `k8s` — quelles que soient les features de `vynil-core` activées ailleurs
 /// dans le graphe. Un registrar ajouté plus tard par `vynil-core` n'atteint les scripts que par un
@@ -235,17 +349,16 @@ fn build_script(resolver_path: Vec<String>, run: &RunInfo) -> Script {
         engine: Engine::new(),
         ctx: Scope::new(),
     };
-    let mut resolver = ModuleResolversCollection::new();
-    for path in resolver_path {
-        resolver.push(FileModuleResolver::new_with_path(path));
-    }
-    script.engine.set_module_resolver(resolver);
+    script
+        .engine
+        .set_module_resolver(BoundedResolver::new(resolver_path));
     script.engine.set_max_expr_depths(256, 128);
     script.engine.set_max_call_levels(512);
     core_rhai_register(&mut script.engine);
     crypto_rhai_register(&mut script.engine);
     semver_rhai_register(&mut script.engine);
     register_step_logs(&mut script.engine, run);
+    register_script_output(&mut script.engine, run);
     script.add_common();
     script
 }
@@ -272,6 +385,26 @@ fn register_step_logs(engine: &mut Engine, run: &RunInfo) {
     let (run_key, step_id) = (run.run_key.clone(), run.step_id.clone());
     engine.register_fn("log_error", move |message: ImmutableString| {
         tracing::error!(run_key = %run_key, step_id = %step_id, "{message}");
+    });
+}
+
+/// Route les sorties du script (`print`, `debug`) vers `tracing` (amendement 2026-12-14, issue
+/// #137, `dsd/miryad-core/workflow.md` `DEC-17`) : `build_script` pose `engine.on_print` et
+/// `engine.on_debug` — chaque appel devient un événement `tracing::debug!` portant les champs
+/// structurés `run_key` et `step_id` (clones capturés de `run`) et le texte borné à
+/// [`MAX_SCRIPT_OUTPUT`] octets ([`borner`]) ; `on_debug` ajoute au message la position rendue par
+/// rhai. Rien n'est écrit sur la sortie standard du processus (les handlers par défaut de rhai,
+/// qui font `println!`, sont remplacés).
+fn register_script_output(engine: &mut Engine, run: &RunInfo) {
+    let (run_key, step_id) = (run.run_key.clone(), run.step_id.clone());
+    engine.on_print(move |texte| {
+        let message = borner(texte);
+        tracing::debug!(run_key = %run_key, step_id = %step_id, "{message}");
+    });
+    let (run_key, step_id) = (run.run_key.clone(), run.step_id.clone());
+    engine.on_debug(move |texte, _source, pos| {
+        let message = format!("{} @ {pos}", borner(texte));
+        tracing::debug!(run_key = %run_key, step_id = %step_id, "{message}");
     });
 }
 
@@ -1507,6 +1640,278 @@ import_template("zz_module_absent", #{});
             json!({ "a": "p1" }),
             "la modification est locale à l'exécution : moteur neuf à chaque `run`"
         );
+    }
+
+    /// Répertoire temporaire unique pour les `Scenario` de résolveur de modules (aucune crate
+    /// `tempfile` en dev-dependencies) : nom dérivé du pid et d'un compteur, créé par l'appelant,
+    /// supprimé en fin de test (meilleure effort — une panique en phase rouge le laisse dans
+    /// `/tmp`, sans collision car le pid change à chaque exécution).
+    fn temp_dir(nom: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COMPTEUR: AtomicUsize = AtomicUsize::new(0);
+        let unique = COMPTEUR.fetch_add(1, Ordering::SeqCst);
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("miryad_rhai_{nom}_{pid}_{unique}"));
+        std::fs::create_dir_all(&dir).expect("répertoire temporaire créé");
+        dir
+    }
+
+    /// Scenario « print et debug partent dans les traces, bornés » (2026-12-14, `DEC-17`) : le
+    /// moteur de [`build_script`](super::build_script) est évalué **sur le fil du test** (pas via
+    /// `run`, donc ni pool bloquant ni fil dédié) ; `print` et `debug` deviennent des événements
+    /// `tracing` de niveau DEBUG portant `run_key` et `step_id`, le texte étant borné à 4096 octets
+    /// (coupé sur une frontière de caractère, suivi de `…`). La capture est **thread-local**
+    /// (`with_default`) : les événements émis sur ce fil n'atteignent pas le subscriber global posé
+    /// par le test `log_info`, et aucun test voisin n'est affecté.
+    #[tokio::test]
+    async fn print_et_debug_partent_dans_les_traces_bornes() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let journal = CaptureJournal::default();
+        let run = RunInfo {
+            run_key: "r1".into(),
+            step_id: "s1".into(),
+            depth: 0,
+            vars: json!({}),
+            trigger: None,
+        };
+        let grand = "x".repeat(10_000);
+        let script = format!(r#"print("salut"); debug(42); print("{grand}");"#);
+
+        tracing::subscriber::with_default(
+            tracing_subscriber::registry::Registry::default().with(CoucheJournal(journal.clone())),
+            || {
+                let mut moteur = super::build_script(Vec::new(), &run);
+                let _ = moteur
+                    .eval(&script)
+                    .expect("print/debug ne doivent pas faire échouer le script");
+            },
+        );
+
+        let evenements = journal.0.lock().expect("test mutex is not poisoned");
+        assert_eq!(
+            evenements.len(),
+            3,
+            "print, debug puis print : trois événements `debug` attendus"
+        );
+        for evenement in evenements.iter() {
+            assert_eq!(
+                evenement.niveau,
+                tracing::Level::DEBUG,
+                "print et debug émettent tous deux au niveau DEBUG"
+            );
+            assert_champs_du_step(evenement, "r1", "s1");
+        }
+        // Le dernier texte (le `print` de 10 000 caractères) est borné à 4096 octets plus `…`.
+        let dernier = evenements.last().expect("au moins un événement capturé");
+        let message = dernier
+            .champs
+            .iter()
+            .find(|(nom, _)| nom == "message")
+            .map(|(_, valeur)| valeur.as_str())
+            .expect("un champ `message`");
+        assert!(
+            message.ends_with('…'),
+            "le texte borné se termine par `…` : {message:?}"
+        );
+        let prefix = message.strip_suffix('…').expect("`…` retiré du texte borné");
+        assert!(
+            prefix.len() <= 4096,
+            "le texte borné fait au plus 4096 octets (mesuré {})",
+            prefix.len()
+        );
+        assert!(
+            prefix.len() < 10_000,
+            "la borne a bien coupé le texte de 10 000 caractères (préfixe de {} octets)",
+            prefix.len()
+        );
+    }
+
+    /// Scenario « un import absolu ou remontant est refusé » (2026-12-14, `DEC-17`) : `import
+    /// "../m"` (composant `..`) et `import "<chemin absolu>"` (absolu) sont refusés **sans accès
+    /// disque**, au message `import refusé hors du resolver_path: <p>` où `<p>` est le chemin tel
+    /// qu'écrit par le script. Le message ne cite jamais le chemin de la racine de résolution (le
+    /// « chemin du répertoire » du `Scenario`) — seul `<p>`, fourni par le script, y figure.
+    #[tokio::test]
+    async fn un_import_absolu_ou_remontant_est_refuse() {
+        let base = std::fs::canonicalize(temp_dir("absolu")).expect("base canonicalisée");
+        // Racine de résolution `base/racine` ; module `base/module.rhai` dans son répertoire parent.
+        let root = base.join("racine");
+        std::fs::create_dir_all(&root).expect("racine créée");
+        let module_parent = base.join("module.rhai");
+        std::fs::write(&module_parent, "fn value() { 7 }").expect("module parent écrit");
+
+        let root_str = root.to_string_lossy().into_owned();
+        let step = RhaiStep::new(vec![root_str.clone()]);
+        let run = run_info();
+
+        // `import "../module"` : composant `..` → refus, sans accès disque.
+        let Err(erreur) = step
+            .run(
+                &run,
+                json!({ "script": "import \"../module\" as m; #{ v: m::value() }" }),
+                no_inputs(),
+            )
+            .await
+        else {
+            panic!("`import \"../module\"` devait être refusé");
+        };
+        assert!(!erreur.retryable, "refus d'import : jamais retryable");
+        assert!(
+            erreur.message.contains("import refusé hors du resolver_path"),
+            "message attendu : {:#?}",
+            erreur.message
+        );
+        assert!(
+            !erreur.message.contains(&root_str),
+            "le message ne cite pas la racine de résolution : {:#?}",
+            erreur.message
+        );
+
+        // `import "<chemin absolu du module>"` : absolu → refus. `<p>` est le chemin absolu tel que
+        // le script l'a écrit ; la racine de résolution ne doit jamais y figurer.
+        let script_absolu = format!("import \"{}\" as m; #{{}}", module_parent.to_string_lossy());
+        let Err(erreur) = step
+            .run(&run, json!({ "script": script_absolu }), no_inputs())
+            .await
+        else {
+            panic!("`import \"<absolu>\"` devait être refusé");
+        };
+        assert!(!erreur.retryable, "refus d'import : jamais retryable");
+        assert!(
+            erreur.message.contains("import refusé hors du resolver_path"),
+            "message attendu : {:#?}",
+            erreur.message
+        );
+        assert!(
+            !erreur.message.contains(&root_str),
+            "le message ne cite pas la racine de résolution : {:#?}",
+            erreur.message
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Scenario « un lien symbolique sortant est refusé, un lien interne passe » (2026-12-14,
+    /// `DEC-17`) : `root/dehors.rhai` est un lien vers un fichier hors de la racine → refus (le
+    /// chemin **réel**, liens suivis, sort de la racine) ; la disposition d'une `ConfigMap`
+    /// Kubernetes (`..2026/module.rhai`, `..data → ..2026`, `module.rhai → ..data/module.rhai`) est
+    /// un lien **interne** à la racine → passe et rend la valeur exportée.
+    #[tokio::test]
+    async fn un_lien_symbolique_sortant_est_refuse_un_lien_interne_passe() {
+        let base = std::fs::canonicalize(temp_dir("symlink")).expect("base canonicalisée");
+        // Cible hors de la racine, pour le lien sortant.
+        let hors = base.join("hors.rhai");
+        std::fs::write(&hors, "fn value() { 99 }").expect("hors écrit");
+        let root = base.join("racine");
+        std::fs::create_dir_all(&root).expect("racine créée");
+        // Lien sortant : root/dehors.rhai → hors.rhai (hors de la racine).
+        std::os::unix::fs::symlink(&hors, root.join("dehors.rhai")).expect("lien sortant créé");
+        // Disposition ConfigMap : ..2026/module.rhai, ..data → ..2026, module.rhai → ..data/module.rhai.
+        let dir_2026 = root.join("..2026");
+        std::fs::create_dir_all(&dir_2026).expect("..2026 créé");
+        std::fs::write(dir_2026.join("module.rhai"), "fn value() { 5 }").expect("module.rhai écrit");
+        std::os::unix::fs::symlink("..2026", root.join("..data")).expect("..data créé");
+        std::os::unix::fs::symlink("..data/module.rhai", root.join("module.rhai"))
+            .expect("module.rhai (lien interne) créé");
+
+        let step = RhaiStep::new(vec![root.to_string_lossy().into_owned()]);
+        let run = run_info();
+
+        // `import "dehors"` : le lien réel sort de la racine → refus.
+        let Err(erreur) = step
+            .run(
+                &run,
+                json!({ "script": "import \"dehors\" as d; #{ v: d::value() }" }),
+                no_inputs(),
+            )
+            .await
+        else {
+            panic!("`import \"dehors\"` (lien sortant) devait être refusé");
+        };
+        assert!(!erreur.retryable, "refus d'import : jamais retryable");
+        assert!(
+            erreur.message.contains("import refusé hors du resolver_path"),
+            "message attendu : {:#?}",
+            erreur.message
+        );
+
+        // `import "module"` : lien interne (ConfigMap) → passe, rend la valeur exportée.
+        let rendu = step
+            .run(
+                &run,
+                json!({ "script": "import \"module\" as m; #{ v: m::value() }" }),
+                no_inputs(),
+            )
+            .await
+            .expect("le lien interne (ConfigMap) doit passer et rendre la valeur");
+        assert_eq!(rendu, json!({ "v": 5 }));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Scenario « l'ordre des racines et les imports imbriqués sont conservés » (2026-12-14,
+    /// `DEC-17`) : deux racines portant chacune `commun.rhai` (valeurs distinctes) — `commun`
+    /// résout vers la **première** racine ; un module de la seconde importe `"../x"` (composant
+    /// `..`) — cet import **imbriqué** passe par le même résolveur et est refusé, `x` n'étant jamais
+    /// cherché sur le disque.
+    #[tokio::test]
+    async fn l_ordre_des_racines_et_les_imports_imbriques_sont_conserves() {
+        let base = std::fs::canonicalize(temp_dir("ordres")).expect("base canonicalisée");
+        let root1 = base.join("root1");
+        let root2 = base.join("root2");
+        std::fs::create_dir_all(&root1).expect("root1 créé");
+        std::fs::create_dir_all(&root2).expect("root2 créé");
+        std::fs::write(root1.join("commun.rhai"), "fn value() { \"r1\" }").expect("commun r1 écrit");
+        std::fs::write(root2.join("commun.rhai"), "fn value() { \"r2\" }").expect("commun r2 écrit");
+        // Module de la seconde racine important `../x` : `x` n'existe pas, mais le refus porte sur
+        // le composant `..`, indépendamment de l'existence de `x`.
+        std::fs::write(
+            root2.join("imbrique.rhai"),
+            "import \"../x\" as x;\nfn value() { 0 }",
+        )
+        .expect("imbrique écrit");
+
+        let step = RhaiStep::new(vec![
+            root1.to_string_lossy().into_owned(),
+            root2.to_string_lossy().into_owned(),
+        ]);
+        let run = run_info();
+
+        // `commun` résout vers la première racine (ordre conservé).
+        let rendu = step
+            .run(
+                &run,
+                json!({ "script": "import \"commun\" as c; #{ v: c::value() }" }),
+                no_inputs(),
+            )
+            .await
+            .expect("`commun` doit résoudre vers la première racine");
+        assert_eq!(
+            rendu,
+            json!({ "v": "r1" }),
+            "`commun` est celui de la première racine"
+        );
+
+        // Le module de la seconde importe `../x` : l'import imbriqué est refusé.
+        let Err(erreur) = step
+            .run(
+                &run,
+                json!({ "script": "import \"imbrique\" as i; #{ v: i::value() }" }),
+                no_inputs(),
+            )
+            .await
+        else {
+            panic!("l'import imbriqué `../x` devait être refusé");
+        };
+        assert!(!erreur.retryable, "refus d'import imbriqué : jamais retryable");
+        assert!(
+            erreur.message.contains("import refusé hors du resolver_path"),
+            "message attendu : {:#?}",
+            erreur.message
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// Un événement `tracing` capturé : niveau et champs rendus (`message`, `run_key`, `step_id`).
