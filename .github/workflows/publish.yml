@@ -7,8 +7,13 @@ on:
       - 'v*'
 
 jobs:
+  e2e:
+    name: E2E
+    uses: ./.github/workflows/e2e.yml
+
   publish:
     name: cargo publish
+    needs: e2e
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

@@ -1,7 +1,7 @@
 //! Crate d'intégration rattachée à `src/workflow/interpreter.sdd` (`Tasks` : « valider par un test
 //! d'intégration le protocole de fan-out avec l'implémentation réelle »). Contrairement à la
 //! batterie unitaire, ces tests parlent à un vrai `restate-server` (conteneur `podman`, image
-//! `docker.restate.dev/restatedev/restate:latest`, réseau hôte, ports libres) et servent le vrai
+//! `docker.restate.dev/restatedev/restate:1.8.1`, réseau hôte, ports libres) et servent le vrai
 //! `DagInterpreter` + le vrai `StepDispatcher` (registre de kinds de fixture) depuis le processus
 //! de test. Y sont aussi rattachés, depuis l'issue #80 : la preuve des noms de `ctx.run` dans
 //! `sys_journal` (`src/workflow/dispatcher.sdd`, tâche « Issue #80 (1) ») et les mesures des
@@ -94,7 +94,7 @@ use restate_sdk::prelude::IntoServiceDefinition;
 use serde_json::Value;
 use serde_json::json;
 
-const IMAGE: &str = "docker.restate.dev/restatedev/restate:latest";
+const IMAGE: &str = "docker.restate.dev/restatedev/restate:1.8.1";
 
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")

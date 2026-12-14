@@ -2,7 +2,7 @@
 //! un vrai `restate-server` (objets virtuels, `send_after`, suspension/reprise de chaîne, marge
 //! d'une minute de `start`). Contrairement aux scénarios unitaires inline de `./periodic.rs`
 //! (routage, `register`, validation de clé, rattrapage de panique), ceux-ci ne se prouvent que
-//! contre Restate : conteneur `podman` (image `docker.restate.dev/restatedev/restate:latest`,
+//! contre Restate : conteneur `podman` (image `docker.restate.dev/restatedev/restate:1.8.1`,
 //! réseau hôte, ports libres — banc de `./workflow_restate.rs`), l'objet `Periodic` servi dans le
 //! processus de test avec une `PeriodicJob` de fixture, et l'armement par `start_periodic`.
 //!
@@ -58,7 +58,7 @@ use miryad_core::workflow::register_deployment;
 use restate_sdk::prelude::Endpoint;
 use restate_sdk::prelude::HttpServer;
 
-const IMAGE: &str = "docker.restate.dev/restatedev/restate:latest";
+const IMAGE: &str = "docker.restate.dev/restatedev/restate:1.8.1";
 
 /// Intervalle commun de toutes les chaînes de fixture : assez lent pour que le restate-server
 /// journalise distinctement chaque tick, assez rapide pour que les fenêtres de mesure tiennent.
@@ -323,7 +323,7 @@ async fn attendre_ticks(sonde: &Sonde, cle: &str, depuis_ms: u128, n: usize, fen
 // ============================================================================
 
 #[tokio::test]
-#[ignore = "exige podman et l'image docker.restate.dev/restatedev/restate:latest ; lancement : \
+#[ignore = "exige podman et l'image docker.restate.dev/restatedev/restate:1.8.1 ; lancement : \
             cargo test --no-default-features --features workflow --test workflow_periodic -- --ignored"]
 async fn start_est_idempotent() {
     let sonde = Sonde::reglee(TICK, None, None);
