@@ -110,6 +110,11 @@ pub(crate) fn from_sdk(e: &matrix_sdk::Error) -> MatrixError {
         // Amendement 2026-12-14 (issue #131) : le store de chiffrement appartient à un autre
         // appareil ; les autres erreurs du store restent `Sdk`.
         matrix_sdk::Error::CryptoStoreError(inner) => from_crypto_store(inner),
+        // La restauration d'une session emballe la même erreur dans `OlmError` (mesuré au banc).
+        matrix_sdk::Error::OlmError(olm) => match olm.as_ref() {
+            matrix_sdk_crypto::OlmError::Store(inner) => from_crypto_store(inner),
+            _ => MatrixError::Sdk(e.to_string()),
+        },
         _ => MatrixError::Sdk(e.to_string()),
     }
 }
@@ -526,6 +531,23 @@ mod tests {
             "MRD-MATRIX-013: crypto store belongs to @bot:x/A, session is @bot:x/B: \
              use a new account_key or reset_store",
             "le message cite les deux appareils et reset_store"
+        );
+    }
+
+    // Scenario: un magasin d'un autre appareil est nommé — chemin réel de la restauration : le SDK
+    // emballe le désaccord dans `OlmError::Store` (mesuré au banc, issue #131).
+    #[test]
+    fn from_sdk_mismatch_wrapped_in_olm_error_is_store_mismatch() {
+        let mismatch = matrix_sdk_crypto::store::CryptoStoreError::MismatchedAccount {
+            expected: ("@bot:x".try_into().expect("identifiant"), "A".into()),
+            got: ("@bot:x".try_into().expect("identifiant"), "B".into()),
+        };
+        let err = from_sdk(&matrix_sdk::Error::OlmError(Box::new(
+            matrix_sdk_crypto::OlmError::Store(mismatch),
+        )));
+        assert!(
+            matches!(&err, MatrixError::StoreMismatch { expected, got } if expected == "@bot:x/A" && got == "@bot:x/B"),
+            "obtenu : {err:?}"
         );
     }
 

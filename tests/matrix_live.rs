@@ -1315,3 +1315,157 @@ async fn imported_session_is_refreshed() {
         .await
         .expect("envoi après seconde expiration : la rotation doit avoir été persistée");
 }
+
+// ---------------------------------------------------------------------------
+// Issue #131 (amendement 2026-12-14 de `src/matrix/client.sdd`, `matrix#DEC-6`) : les
+// désaccords entre le magasin de chiffrement et la session qui ne se prouvent qu'en réel.
+//
+// - StoreMismatch : la restauration d'une session d'un **autre appareil** sur un store qui porte
+//   déjà un compte doit rendre `MatrixError::StoreMismatch` (les deux appareils nommés
+//   `@user:serveur/APPAREIL`, ni jeton ni clé) ; `MatrixClient::reset_store` efface le compte et
+//   le nouvel import réussit. Deux logins par mot de passe du même compte du banc
+//   (`e2e/matrix-up.sh`) : même utilisateur, appareils différents. Le test
+//   `store_mismatch_names_the_device_and_reset_store_repairs` ci-dessous le couvre.
+// - StoreKeysConflict : **pas de test live**. La condition décrite par `src/matrix/sync.sdd` est
+//   « le serveur refuse l'envoi de clés à usage unique déjà présentes pour l'appareil » (même
+//   appareil, magasin neuf). matrix-sdk ne signale ce conflit que sur un `400` dont le message
+//   commence par `One time key` (son canal `subscribe_to_duplicate_key_upload_errors`). Mesuré au
+//   banc (Palpo 0.4.0, 2026-12-15) : deux `POST /_matrix/client/v3/keys/upload` pour le même
+//   appareil (stores neufs distincts) ont tous deux rendu `200 OK` — Palpo ajoute ou remplace les
+//   clés (`insert … on conflict … do update`) et ne formule jamais ce refus. `run_sync` a rendu
+//   `Ok(())` deux fois : le signal n'a jamais été émis, donc la trace `MRD-MATRIX-014` non plus.
+//   Conformément à la consigne (issue #131) : ni simulation, ni assertion affaiblie — le test
+//   n'est pas écrit.
+// ---------------------------------------------------------------------------
+
+/// Vérifie que toutes les variables d'environnement d'un test live sont posées ; échoue en
+/// nommant celles qui manquent (pas de skip silencieux — motif des tests live).
+fn require_env(names: &[&str], test: &str) {
+    let missing: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|name| !std::env::var(name).is_ok_and(|value| !value.is_empty()))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "variables d'environnement absentes : {}. Variables requises pour {test} : {}",
+        missing.join(", "),
+        names.join(", ")
+    );
+}
+
+/// Construit un `SessionImport` à partir d'une session JSON du banc ; les jetons sont clonés,
+/// jamais affichés.
+fn session_import_of(session: &SessionJson) -> SessionImport {
+    SessionImport {
+        user_id: session.user_id.clone(),
+        device_id: session.device_id.clone(),
+        access_token: session.access_token.clone(),
+        refresh_token: session.refresh_token.clone(),
+    }
+}
+
+/// Issue #131 (`matrix#DEC-6`) : `StoreMismatch` nomme les deux appareils, et `reset_store`
+/// répare. Scenario couvert : la restauration d'une session d'un autre appareil sur un store déjà
+/// peuplé (amendement 2026-12-14 de `src/matrix/client.sdd`), suivi de `reset_store` puis du
+/// réimport.
+#[ignore = "nécessite le banc Palpo + MAS d'e2e/matrix-up.sh : MIRYAD_MATRIX_MAS_URL, MIRYAD_MATRIX_PASSWORD_USER, MIRYAD_MATRIX_PASSWORD"]
+#[tokio::test]
+async fn store_mismatch_names_the_device_and_reset_store_repairs() {
+    require_env(
+        &[
+            "MIRYAD_MATRIX_HOMESERVER",
+            "MIRYAD_MATRIX_PASSPHRASE",
+            "MIRYAD_TEST_PG_URL",
+            "MIRYAD_MATRIX_MAS_URL",
+            "MIRYAD_MATRIX_PASSWORD_USER",
+            "MIRYAD_MATRIX_PASSWORD",
+        ],
+        "store_mismatch_names_the_device_and_reset_store_repairs",
+    );
+    let env = |name: &str| std::env::var(name).unwrap_or_default();
+    let suffix = unique_suffix();
+
+    // Premier appareil : premier login par mot de passe auprès de MAS (jamais affiché).
+    let first = login_with_password(
+        &env("MIRYAD_MATRIX_MAS_URL"),
+        &env("MIRYAD_MATRIX_PASSWORD_USER"),
+        &env("MIRYAD_MATRIX_PASSWORD"),
+    )
+    .await;
+
+    // Import sur une base neuve : le store (account_key par défaut) accueille le compte du
+    // premier appareil.
+    let db = fresh_db().await;
+    let config = MatrixConfig::new(
+        env("MIRYAD_MATRIX_HOMESERVER"),
+        env("MIRYAD_MATRIX_PASSPHRASE"),
+        format!("mismatch-test-{suffix}"),
+    );
+    let client_first = MatrixClient::import_session(db.clone(), config.clone(), session_import_of(&first))
+        .await
+        .expect("import_session du premier appareil : le store neuf doit l'accueillir");
+
+    // Second appareil : second login par mot de passe du même compte — même utilisateur, appareil
+    // différent (la condition « autre appareil » du désaccord de store).
+    let second = login_with_password(
+        &env("MIRYAD_MATRIX_MAS_URL"),
+        &env("MIRYAD_MATRIX_PASSWORD_USER"),
+        &env("MIRYAD_MATRIX_PASSWORD"),
+    )
+    .await;
+    assert_eq!(
+        second.user_id, first.user_id,
+        "les deux logins doivent porter le même compte"
+    );
+    assert_ne!(
+        second.device_id, first.device_id,
+        "les deux logins doivent créer des appareils différents (condition « autre appareil »)"
+    );
+
+    // Import du second appareil sur la même base et le même account_key : le store porte déjà le
+    // compte du premier appareil → `StoreMismatch` nommant les deux appareils. La session importée
+    // reste enregistrée (comme pour tout échec de restauration) — reset_store l'effacera.
+    let mismatch = MatrixClient::import_session(db.clone(), config.clone(), session_import_of(&second)).await;
+    match mismatch {
+        Err(MatrixError::StoreMismatch { expected, got }) => {
+            assert_eq!(
+                expected,
+                format!("{}/{}", first.user_id, first.device_id),
+                "expected doit nommer l'appareil porté par le store (@user:serveur/APPAREIL)"
+            );
+            assert_eq!(
+                got,
+                format!("{}/{}", second.user_id, second.device_id),
+                "got doit nommer l'appareil de la session refusée (@user:serveur/APPAREIL)"
+            );
+        }
+        Err(other) => panic!(
+            "l'import d'une session d'un autre appareil doit rendre StoreMismatch \
+             (amendement 2026-12-14, issue #131), obtenu Err({other:?})"
+        ),
+        Ok(_) => panic!(
+            "l'import d'une session d'un autre appareil doit être refusé (StoreMismatch), \
+             pas réussi"
+        ),
+    }
+
+    // reset_store efface tout ce que le store porte pour le compte (session comprise) ; aucun
+    // client de ce compte ne doit être vivant : le premier est déposé, puis un bref délai pour
+    // que ses tâches de fond (cross-signing, sauvegardes) se taisent avant la remise à zéro.
+    drop(client_first);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    MatrixClient::reset_store(&db, &config.account_key)
+        .await
+        .expect("reset_store après StoreMismatch");
+
+    // Le nouvel import réussit : le store neuf accueille le second appareil.
+    let repaired = MatrixClient::import_session(db, config, session_import_of(&second))
+        .await
+        .expect("import_session après reset_store : le second appareil doit réussir");
+    assert_eq!(
+        repaired.user_id(),
+        first.user_id,
+        "le client réparé porte le compte (même utilisateur que le premier appareil)"
+    );
+}

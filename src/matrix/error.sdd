@@ -60,7 +60,9 @@ Must:
     - `HttpError::RefreshToken` : `RefreshTokenRequired` → `SessionRejected` ; `MatrixAuth(e)` → `e` traduite comme une erreur
       HTTP, tout `4xx` hors `429` devenant `SessionRejected` (transport, `5xx`, `429` restent `Network` retryable) ; `OAuth(e)`
       → `SessionRejected` si le serveur répond `invalid_grant`, sinon `Network { retryable: true }` ;
-    - `matrix_sdk::Error::CryptoStoreError(MismatchedAccount { expected, got })` → `StoreMismatch`.
+    - `matrix_sdk::Error::CryptoStoreError(MismatchedAccount { expected, got })` → `StoreMismatch`, et de même quand le SDK
+      l'emballe dans `matrix_sdk::Error::OlmError(OlmError::Store(…))` — chemin réel de la restauration, mesuré au banc le
+      2026-12-15.
     `403 M_FORBIDDEN` reste `RoomUnavailable`. `InvitePending`, `StoreKeysConflict` et `StorePassphrase` sont décidées par
     ./client.rs et ./sync.rs, jamais par `from_sdk`.
 
@@ -128,6 +130,6 @@ Scenario: un rafraîchissement refusé est une session rejetée (2026-12-14)
   Then les résultats sont `SessionRejected`, `SessionRejected`, `Network { retryable: true }`
 
 Scenario: un magasin d'un autre appareil est nommé (2026-12-14)
-  Given `CryptoStoreError::MismatchedAccount` pour `@bot:x/A` attendu et `@bot:x/B` reçu
+  Given `CryptoStoreError::MismatchedAccount` pour `@bot:x/A` attendu et `@bot:x/B` reçu, nu ou emballé dans `OlmError::Store`
   When `from_sdk` est appelé
   Then le résultat est `StoreMismatch` et son message cite les deux appareils et `reset_store`
