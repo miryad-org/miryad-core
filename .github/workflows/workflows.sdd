@@ -13,6 +13,9 @@ Owns:
   ./publish.yml
   ./audit.yml
   ../dependabot.yml
+  ./e2e.yml
+  ../../e2e/matrix-up.sh
+  ../../e2e/pg-tests.sh
 
 Can read:
   ../../tooling.sdd
@@ -138,6 +141,24 @@ Must:
     la boucle `--ignored` du job `banc-pg` gagne le filtre `matrix::events::`, qui ne sélectionne que le scénario PostgreSQL de
     déduplication du pont — aucun homeserver Matrix n'est requis.
 
+  **Amendement 2026-12-14 (E2E avant publication, DSD `miryad-core` `DEC-6`)** :
+    `./e2e.yml` est un workflow réutilisable (`workflow_call`) et lançable à la main (`workflow_dispatch`) ; il n'a ni `push` ni `pull_request`. `./publish.yml`
+    l'appelle sur le tag et `cargo publish` en dépend (`needs`) : un échec d'un job E2E ne publie rien.
+    Job `profil`, matrice `vanyline` et `monitoring-bot` (`fail-fast: false`), features **identiques** à celles des profils de `../../tooling.sdd`. Il démarre
+    PostgreSQL + `pgvector`, Palpo et MAS par `../../e2e/matrix-up.sh`, puis joue dans l'ordre, sous les features du profil :
+    (a) les tests PostgreSQL par `../../e2e/pg-tests.sh` ; (b) `--test workflow_restate --test workflow_periodic -- --ignored --test-threads=1` (un conteneur Restate par test : en parallèle, leur démarrage dépasse le délai sur un runner), sauf
+    `un_step_de_40_minutes_survit_aux_bornes_relevees_du_handler` ; (c) `--test matrix_live -- --ignored --test-threads=1`, sauf les bancs qui exigent un humain
+    (`device_code_login_then_echo`, `persisted_session_survives_token_expiry`).
+    Job `restate-long`, joué **une seule fois**, en parallèle : le seul test `un_step_de_40_minutes_survit_aux_bornes_relevees_du_handler`, sous `--features workflow`.
+    `../../e2e/pg-tests.sh <arguments de features cargo>` joue **tous** les tests `#[ignore]` de la bibliothèque (`--lib -- --ignored` : tous n'exigent que PostgreSQL ; un test ignoré qui exigerait autre chose va dans `tests/`), sauf l'échec amont connu
+    `test_save_inbound_group_session_from_old_backup`, puis les courses sans `--ignored` déjà en place et la course `--test events_dispatch -- --ignored` (les seuls tests ignorés de `tests/` qui n'exigent que PostgreSQL) ; plus de liste de filtres (arbitré le 2026-12-14, prévaut sur les listes des amendements antérieurs) ; le job `banc-pg` de `./ci.yml` l'appelle avec
+    `--all-features` au lieu de sa liste en ligne. Sous un profil, une course sans test est admise, un total nul échoue.
+    `../../e2e/matrix-up.sh` crée un banc jetable : secrets tirés à chaque exécution, jamais écrits dans le dépôt ni affichés ; session de bot émise par
+    `mas-cli` sans aucune action humaine ; salon chiffré ; les variables sont écrites dans `$WORK/env` en mode 600. `ENGINE` vaut `docker` par défaut, `podman` en local.
+    Chaque étape de tests échoue si **aucun** test n'a été exécuté (jamais de succès à vide). Les journaux de Palpo et MAS sont affichés sur échec seulement.
+    Toutes les images (PostgreSQL, Palpo, MAS, Restate) sont épinglées par un tag de version explicite, vérifié publié à l'implémentation ; jamais `latest`.
+    Aucun de ces fichiers n'est livré aux hôtes ni inclus dans la crate publiée.
+
 Must not:
   Publier alors que les tests ou le harnais ont échoué.
   Dockeriser, déployer, appliquer un chart ou brancher un secret PostgreSQL dans cette CI (le service jetable du job `banc-pg`, sans secret, n'en est pas un — amendement 2026-11-29) :
@@ -247,10 +268,24 @@ Tasks:
     --test feeds_mcp --test events_dispatch` ; un échec fait échouer le job. Preuve : les mêmes commandes jouées sur le banc local, vertes ;
     la preuve en CI vient au premier push. Fichier : ./ci.yml.
     Validé 2026-12-05 (validator PASS : ./ci.yml seul touché ; job `banc-pg` : boucle `--ignored` inchangée (10 filtres), courses sans `--ignored` `--lib lymaille::` conservée + `--lib feeds::`, `--lib notifications::`, `--lib embedding::`, `--lib triggers::`, `--no-fail-fast --test notifications_rest --test notifications_mcp --test feeds_mcp --test events_dispatch` (`--no-fail-fast` ajouté par le primary pour un diagnostic complet), comptées dans le total, échec bloquant, garde total 0 conservée ; `MIRYAD_TEST_PG_URL` au seul job, checkout/toolchain/cache inchangés, aucun test Restate/podman/Matrix sélectionné ; YAML valide, `bash -n` OK ; rejeu du script complet contre le banc local : boucle 104, courses 614+101+40+52+64+14, total 989, rc 0. La preuve en CI vient au premier push.)
+  [x] E1 — `../../e2e/pg-tests.sh` et `banc-pg` qui l'appelle ; preuve : verte sur le banc local, en `--all-features` et sous les features de chaque profil. Validé 2026-12-14 (validator PASS ; CI complète et E2E verts sur GitHub, runs 49309606532 et 49309606186).
+  [x] E2 — Image Restate épinglée dans `../../tests/workflow_restate.rs` et `../../tests/workflow_periodic.rs` (constante `IMAGE` et textes qui la citent, rien d'autre). Validé 2026-12-14 (validator PASS ; CI complète et E2E verts sur GitHub, runs 49309606532 et 49309606186).
+  [x] E3 — `matrix_live` sous PostgreSQL (`../../src/matrix/client.sdd`, amendement 2026-12-14) ; après E1. Validé 2026-12-14 (validator PASS ; CI complète et E2E verts sur GitHub, runs 49309606532 et 49309606186).
+  [x] E4 — `./e2e.yml`, `../../e2e/matrix-up.sh` et la dépendance dans `./publish.yml` ; preuve : un lancement complet vert sur GitHub avant tout tag. Validé 2026-12-14 (validator PASS ; CI complète et E2E verts sur GitHub, runs 49309606532 et 49309606186).
 
 Done when:
   La CI prouve les tests, le harnais et le formatage sur chaque combinaison de features, et un
     tag dont la version ne correspond pas à `Cargo.toml` ne publie rien.
+
+Scenario: un E2E rouge ne publie rien (2026-12-14)
+  Given un tag `v*` dont un job de `./e2e.yml` échoue
+  When `./publish.yml` s'exécute
+  Then `cargo publish` n'est pas lancé et aucune release n'est créée
+
+Scenario: un banc muet n'est pas un succès (2026-12-14)
+  Given une étape E2E dont le filtre ne sélectionne aucun test
+  When elle se termine
+  Then le job échoue
 
 Scenario: sea-orm absent du graphe sans db (2026-10-19)
   Given le job `no-db-graph`

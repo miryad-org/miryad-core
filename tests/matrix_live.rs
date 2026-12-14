@@ -8,6 +8,11 @@
 //! - `MIRYAD_MATRIX_ROOM` : identifiant de la salle de test, forme `!x:y` (`send` n'accepte pas d'alias).
 //! - `MIRYAD_MATRIX_SESSION` : JSON `{"user_id", "device_id", "access_token", "refresh_token"?}`
 //!   (`SessionImport`). Les jetons ne sont jamais affichés, y compris en cas d'échec.
+//! - `MIRYAD_TEST_PG_URL` : URL PostgreSQL du banc de test (jamais affichée — elle porte un mot de
+//!   passe). Chaque test y ouvre un schéma neuf isolé pour le store Matrix, migrations du store
+//!   appliquées (amendement 2026-12-14, E3 : ce banc n'emploie plus SQLite) ; sans elle, échec
+//!   explicite (pas de repli SQLite). Exception : le banc de persistance
+//!   `persisted_session_survives_token_expiry` garde son propre schéma persistant (`MIRYAD_MATRIX_PG_URL`).
 //!
 //! Couverts ici : connexion par `import_session`, envoi idempotent par `txn_id`, ordre chronologique
 //! de `recent_messages`, non-remise des messages du bot par `run_sync` puis arrêt propre ; et
@@ -70,7 +75,7 @@ use miryad_core::matrix::{
     MatrixClient, MatrixConfig, MatrixError, MatrixEventHandler, MatrixMessage, MessageKind, MessageRelation,
     SessionImport,
 };
-use sea_orm::{ConnectOptions, Database, DatabaseConnection};
+use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection};
 use sea_orm_migration::MigratorTrait;
 use tokio::sync::oneshot;
 
@@ -169,13 +174,53 @@ fn unique_suffix() -> String {
     format!("{}-{nanos}", std::process::id())
 }
 
-/// Base SQLite mémoire migrée, une seule connexion (sinon chaque connexion verrait sa base).
+/// URL PostgreSQL du banc de test ; échec explicite si `MIRYAD_TEST_PG_URL` est absente ou vide,
+/// dans le même style que les `MIRYAD_MATRIX_*` (pas de repli silencieux, pas de SQLite). L'URL
+/// n'est jamais affichée : elle porte un mot de passe.
+fn pg_url_banc() -> String {
+    std::env::var("MIRYAD_TEST_PG_URL")
+        .ok()
+        .filter(|url| !url.is_empty())
+        .unwrap_or_else(|| {
+            panic!(
+                "variables d'environnement absentes : MIRYAD_TEST_PG_URL. Variable requise pour \
+                 les tests live : un schéma PostgreSQL neuf et isolé pour le store Matrix."
+            )
+        })
+}
+
+/// Schéma PostgreSQL neuf `t_<10 chiffres>_<8 hex>` sur `MIRYAD_TEST_PG_URL`, migrations du store
+/// Matrix appliquées (amendement 2026-12-14, E3 : ce banc n'emploie plus SQLite). Le `search_path`
+/// du pool est ce schéma **puis `public`** — le type `vector` de l'extension `pgvector` du banc vit
+/// dans `public` (case V1, `src/matrix/store/test_support.sdd`). Les messages d'échec ne citent
+/// jamais l'URL (mot de passe) : l'erreur d'origine est épurée.
 async fn fresh_db() -> DatabaseConnection {
-    let mut opts = ConnectOptions::new("sqlite::memory:");
-    opts.max_connections(1).min_connections(1);
+    let url = pg_url_banc();
+    // L'erreur d'origine est conservée pour le diagnostic, l'URL (mot de passe) en est retirée.
+    let scrub = |what: &str, err: sea_orm::DbErr| -> String {
+        format!(
+            "PostgreSQL de test : {what} : {}",
+            err.to_string().replace(url.as_str(), "<url>")
+        )
+    };
+    let boot = Database::connect(url.as_str())
+        .await
+        .unwrap_or_else(|err| panic!("{}", scrub("connexion d'amorçage impossible", err)));
+    let maintenant = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duree| duree.as_secs());
+    let schema = format!("t_{maintenant:010}_{:08x}", rand::random::<u32>());
+    boot.execute_unprepared(&format!("CREATE SCHEMA \"{schema}\""))
+        .await
+        .unwrap_or_else(|err| panic!("{}", scrub("création du schéma de test impossible", err)));
+    boot.close()
+        .await
+        .unwrap_or_else(|err| panic!("{}", scrub("fermeture de l'amorçage impossible", err)));
+    let mut opts = ConnectOptions::new(url.clone());
+    opts.set_schema_search_path(format!("{schema},public"));
     let db = Database::connect(opts)
         .await
-        .expect("base SQLite mémoire ouverte");
+        .unwrap_or_else(|err| panic!("{}", scrub("pool sur le schéma de test impossible", err)));
     StoreMigrator::up(&db, None)
         .await
         .expect("migrations du store Matrix appliquées");

@@ -1,0 +1,90 @@
+---
+name: E2E
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+jobs:
+  profil:
+    name: E2E (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: vanyline
+            args: "--no-default-features --features swagger-ui,workflow,mcp,lymaille,matrix,dashboards,events,triggers,notifications,feeds,embedding,lymaille-feeds"
+          - name: monitoring-bot
+            args: "--no-default-features --features static-frontend,db,workflow,mcp,matrix"
+    env:
+      FEATURES: ${{ matrix.args }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Installer la toolchain épinglée (rust-toolchain.toml)
+        run: rustup toolchain install
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Démarrer PostgreSQL, Palpo et MAS
+        run: WORK="$RUNNER_TEMP/e2e" bash e2e/matrix-up.sh
+
+      - name: Tests PostgreSQL
+        shell: bash
+        run: |
+          . "$RUNNER_TEMP/e2e/env"
+          # shellcheck disable=SC2086 # découpage voulu des arguments de features
+          bash e2e/pg-tests.sh $FEATURES
+
+      - name: Tests Restate (sauf le test de 40 minutes, joué à part)
+        shell: bash
+        run: |
+          . "$RUNNER_TEMP/e2e/env"
+          set -o pipefail
+          # Un journal et une garde par crate de test : aucune ne peut se taire derrière l'autre.
+          for banc in workflow_restate workflow_periodic; do
+            # shellcheck disable=SC2086
+            cargo test $FEATURES --test "$banc" -- --ignored --test-threads=1 \
+              --skip un_step_de_40_minutes_survit_aux_bornes_relevees_du_handler 2>&1 | tee "$banc.log"
+            grep -qE "test result: ok\. [1-9]" "$banc.log"
+          done
+
+      - name: Tests live Matrix (sauf les bancs qui exigent un humain)
+        shell: bash
+        run: |
+          . "$RUNNER_TEMP/e2e/env"
+          set -o pipefail
+          # shellcheck disable=SC2086
+          cargo test $FEATURES --test matrix_live -- --ignored --test-threads=1 \
+            --skip device_code_login_then_echo --skip persisted_session_survives_token_expiry 2>&1 | tee matrix.log
+          grep -qE "test result: ok\. [1-9]" matrix.log
+
+      - name: Journaux des conteneurs
+        if: failure()
+        run: |
+          docker logs --tail 100 miryad-e2e-mas
+          docker logs --tail 100 miryad-e2e-palpo
+
+  restate-long:
+    name: E2E (Restate, step de 40 minutes)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Installer la toolchain épinglée (rust-toolchain.toml)
+        run: rustup toolchain install
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Step de 40 minutes contre les bornes du handler
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --features workflow --test workflow_restate -- --ignored --exact \
+            un_step_de_40_minutes_survit_aux_bornes_relevees_du_handler 2>&1 | tee restate.log
+          grep -qE "test result: ok\. [1-9]" restate.log

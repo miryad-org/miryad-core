@@ -259,57 +259,6 @@ jobs:
         shell: bash
         run: psql "$MIRYAD_TEST_PG_URL" -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION IF NOT EXISTS vector'
 
-      - name: "cargo test --all-features sur le banc PostgreSQL (filtres --ignored explicites, puis courses sans --ignored)"
-        # libtest n'accepte qu'un seul filtre positionnel par invocation : chaque filtre de la
-        # liste est joué dans sa propre course, additive, et les « passed » sont sommés.
-        # Aucun test exigeant Restate, podman ou un homeserver Matrix n'est sélectionné ici.
-        shell: bash
-        run: |
-          total=0
-          for filtre in \
-            banc_pg \
-            dashboards::migration:: \
-            dashboards::resolve:: \
-            events::migration:: \
-            matrix::events:: \
-            triggers::migration:: \
-            feeds:: \
-            lymaille:: \
-            workflow::subagent_step:: \
-            sur_postgres \
-            deux_repliques
-          do
-            echo "=== filtre : $filtre ==="
-            if out=$(cargo test --all-features -- --ignored "$filtre" 2>&1); then status=0; else status=1; fi
-            echo "$out"
-            n=$(printf '%s\n' "$out" | awk '/test result:/ { for (i = 1; i <= NF; i++) if ($i == "passed;") s += $(i - 1) } END { print s + 0 }')
-            echo "=== filtre $filtre : $n test(s) passé(s) ==="
-            total=$((total + n))
-            if [ "$status" -ne 0 ]; then echo "course du filtre $filtre en échec" ; exit 1 ; fi
-          done
-          # Lot 7, case Q3 (amendement 2026-12-04), étendu par la case W7 de la vague 1 de DEC-4
-          # (2026-12-05) : ces tests choisissent PostgreSQL quand MIRYAD_TEST_PG_URL est posée
-          # (crate::test_pg::test_db, et sa copie locale dans les tests d'intégration) ; courses
-          # sans --ignored, une par ligne, additives.
-          for course in \
-            "--lib lymaille::" \
-            "--lib feeds::" \
-            "--lib notifications::" \
-            "--lib embedding::" \
-            "--lib triggers::" \
-            "--no-fail-fast --test notifications_rest --test notifications_mcp --test feeds_mcp --test events_dispatch"
-          do
-            echo "=== course : $course (sans --ignored) ==="
-            # shellcheck disable=SC2086 # découpage voulu des arguments de la course
-            if out=$(cargo test --all-features $course 2>&1); then status=0; else status=1; fi
-            echo "$out"
-            n=$(printf '%s\n' "$out" | awk '/test result:/ { for (i = 1; i <= NF; i++) if ($i == "passed;") s += $(i - 1) } END { print s + 0 }')
-            echo "=== $course : $n test(s) passé(s) ==="
-            total=$((total + n))
-            if [ "$status" -ne 0 ]; then echo "course $course en échec" ; exit 1 ; fi
-          done
-          echo "total des tests passés sur le banc : $total"
-          if [ "$total" -eq 0 ]; then
-            echo "aucun test exécuté sur le banc PostgreSQL : le job échoue"
-            exit 1
-          fi
+      - name: "Tests PostgreSQL sur le banc (liste dans e2e/pg-tests.sh)"
+        # Aucun test exigeant Restate, podman ou un homeserver Matrix n'y est sélectionné.
+        run: bash e2e/pg-tests.sh --all-features
