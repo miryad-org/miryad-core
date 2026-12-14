@@ -33,6 +33,7 @@ use crate::lymaille::interactive::activation::discard_draft;
 use crate::lymaille::interactive::event::SessionEvent;
 use crate::lymaille::interactive::event::SessionEventKind;
 use crate::lymaille::interactive::event::SessionOutcome;
+use crate::lymaille::interactive::manager::ListedConversation;
 use crate::lymaille::interactive::manager::SessionHandle;
 use crate::lymaille::interactive::manager::SessionManager;
 use crate::lymaille::store::LymailleStores;
@@ -134,12 +135,14 @@ pub(crate) struct TextBody {
     text: String,
 }
 
-/// Filtre de liste `?agent=&kind=&limit=` — tout est optionnel, le vide garde tout.
+/// Filtre de liste `?agent=&kind=&limit=&context=` — tout est optionnel, le vide garde tout.
+/// `context` filtre par égalité exacte sur le contexte de la session (issue #114).
 #[derive(Deserialize)]
 pub(super) struct ListQuery {
     agent: Option<String>,
     kind: Option<String>,
     limit: Option<String>,
+    context: Option<String>,
 }
 
 /// Résumés expurgés rendus par `GET /conversations` : six clés par ligne, le détail (fonctions,
@@ -164,6 +167,11 @@ pub(crate) struct SessionItem {
     /// état armé ou si le plafond a refusé l'épinglage. Aucune autre information sur la
     /// délégation n'est exposée.
     armed: bool,
+    /// Le contexte de la session (amendement du 2026-12-13, issue #114) — chaîne, **vide sans
+    /// contexte**.
+    context: String,
+    /// La date de dernière activité (amendement du 2026-12-13, issue #114) — RFC 3339 UTC.
+    updated_at: String,
 }
 
 #[derive(Serialize, ts_rs::TS)]
@@ -235,19 +243,25 @@ pub(super) async fn list_conversations(
             .map_err(|_cause| RestError::InvalidInput("invalid limit filter".to_owned()))?;
         filter = filter.with_limit(parsed);
     }
-    let summaries = manager.list(&principal.subject, &filter).await.map_err(to_rest)?;
+    let entries = manager
+        .list_entries(&principal.subject, &filter, query.context.as_deref())
+        .await
+        .map_err(to_rest)?;
     Ok(Json(ListBody {
-        items: summaries
+        items: entries
             .iter()
-            .map(|summary| session_item(&manager, summary))
+            .map(|entry| session_item(&manager, entry))
             .collect(),
     }))
 }
 
-/// Ligne expurgée d'un résumé : le titre est déjà masqué par le `Redactor` côté `list` de
-/// `SessionManager` ; l'état de revue ne rend que sa classe, jamais la raison ; `armed` dit si la
-/// session est épinglée dans ce processus (amendement du 2026-12-07, DSD `FR-6`).
-fn session_item(manager: &SessionManager, summary: &SessionSummary) -> SessionItem {
+/// Ligne expurgée d'une conversation listée : le titre est déjà masqué par le `Redactor` côté
+/// `list_entries` de `SessionManager` ; l'état de revue ne rend que sa classe, jamais la raison ;
+/// `armed` dit si la session est épinglée dans ce processus (amendement du 2026-12-07, DSD
+/// `FR-6`) ; `context` et `updated_at` complètent la ligne (amendement du 2026-12-13, issue
+/// #114) — le contexte est vide sans contexte, la date en RFC 3339 UTC.
+fn session_item(manager: &SessionManager, entry: &ListedConversation) -> SessionItem {
+    let summary = &entry.summary;
     SessionItem {
         id: summary.id().as_str().to_owned(),
         title: summary.title().to_owned(),
@@ -256,6 +270,10 @@ fn session_item(manager: &SessionManager, summary: &SessionSummary) -> SessionIt
         turns: summary.turns(),
         review: render_review(summary.review()),
         armed: session_armed(manager, summary),
+        context: entry.context.clone(),
+        updated_at: entry
+            .updated_at
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
     }
 }
 
@@ -427,15 +445,18 @@ async fn load_state(
 }
 
 /// Rendu de l'état persisté en événements du flux (DSD `DEC-30`, arbitrage historique complet du
-/// 2026-11-05) : dans l'ordre de l'état, chaque `Message::User` rend `UserMessage { turn, text }`
-/// (il ouvre un tour), chaque `ToolCall` d'un message d'assistant rend `ToolCallSummary`
-/// (`has_result` = un `Message::ToolResult` de même `call_id` suit), et chaque réponse d'assistant
-/// non vide rend `TurnEnded { outcome : valid }`. Les teneurs (`text`, `response`) passent par le
-/// `Redactor` du chemin d'affichage ; ni arguments d'outil ni contenu de `ToolResult` ne sortent.
-/// `System` (prompt), `Boundary` et `Discarded` (réponse écartée, conservée pour audit seulement)
-/// ne sont jamais rendus et ne comptent pas comme tour. Chaque événement porte l'instant de son
-/// message (`Message::at()`) ; un message sans instant (état antérieur au format 1.2) garde
-/// l'instant de création de la session.
+/// 2026-11-05 ; amendement du 2026-12-13, issue #122) : dans l'ordre de l'état, chaque
+/// `Message::User` rend `UserMessage { turn, text }` (il ouvre un tour), chaque `ToolCall` d'un
+/// message d'assistant rend `ToolCallSummary` (`has_result` = un `Message::ToolResult` de même
+/// `call_id` suit) — le texte d'un message d'assistant est rendu **avant** les `ToolCallSummary`
+/// de ce même message (ordre du streaming en direct). Dans un tour, le **dernier** texte
+/// d'assistant non vide rend `TurnEnded { outcome : valid }` et les textes précédents du même
+/// tour rendent `TextDelta`, chacun à l'instant de son message. Les teneurs (`text`, `response`)
+/// passent par le `Redactor` du chemin d'affichage ; ni arguments d'outil ni contenu de
+/// `ToolResult` ne sortent. `System` (prompt), `Boundary` et `Discarded` (réponse écartée,
+/// conservée pour audit seulement) ne sont jamais rendus et ne comptent pas comme tour. Chaque
+/// événement porte l'instant de son message (`Message::at()`) ; un message sans instant (état
+/// antérieur au format 1.2) garde l'instant de création de la session.
 fn history_events(state: &SessionState) -> Vec<SessionEvent> {
     render_history(state, &Redactor::new())
 }
@@ -468,6 +489,42 @@ fn render_history(state: &SessionState, redactor: &Redactor) -> Vec<SessionEvent
             Message::Assistant {
                 content, tool_calls, ..
             } => {
+                // Issue #122 (amendement du 2026-12-13) : dans un tour, seul le
+                // **dernier** texte d'assistant non vide rend `TurnEnded { outcome : valid }` ;
+                // les textes précédents du même tour rendent `TextDelta`, chacun à l'instant de
+                // son message. La recherche du texte suivant s'arrête au prochain
+                // `Message::User` (ouverture du tour suivant) ; `Discarded`/`System`/
+                // `ToolResult`/`Boundary` sont sautés. Un historique rendu ne porte jamais
+                // d'échec d'assemblage (issue #124) : le `code` reste absent. Le texte d'un
+                // message est rendu **avant** les `ToolCallSummary` de ce même message — c'est
+                // l'ordre du streaming en direct.
+                if !content.is_empty() {
+                    let fin_de_tour = !messages
+                        .iter()
+                        .skip(index.saturating_add(1))
+                        .take_while(|later| !matches!(later, Message::User { .. }))
+                        .any(|later| {
+                            matches!(later, Message::Assistant { content, .. } if !content.is_empty())
+                        });
+                    let kind = if fin_de_tour {
+                        SessionEventKind::TurnEnded {
+                            turn: turn.max(1),
+                            outcome: SessionOutcome::Valid,
+                            response: redactor.redact(content),
+                            code: None,
+                        }
+                    } else {
+                        SessionEventKind::TextDelta {
+                            turn: turn.max(1),
+                            text: redactor.redact(content),
+                        }
+                    };
+                    events.push(SessionEvent {
+                        session: session.clone(),
+                        at: at.clone(),
+                        kind,
+                    });
+                }
                 for call in tool_calls {
                     events.push(SessionEvent {
                         session: session.clone(),
@@ -481,17 +538,6 @@ fn render_history(state: &SessionState, redactor: &Redactor) -> Vec<SessionEvent
                                         Message::ToolResult { call_id, .. }
                                             if call_id == call.id())
                             }),
-                        },
-                    });
-                }
-                if !content.is_empty() {
-                    events.push(SessionEvent {
-                        session: session.clone(),
-                        at: at.clone(),
-                        kind: SessionEventKind::TurnEnded {
-                            turn: turn.max(1),
-                            outcome: SessionOutcome::Valid,
-                            response: redactor.redact(content),
                         },
                     });
                 }

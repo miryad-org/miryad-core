@@ -12,7 +12,7 @@ References:
   `lymaille` 0.6.0 : `SubagentLauncher`, `LaunchRequest` (`subagent()`, `task()`, `run()`, `session()`, `resumed()`, `cancel()`, `collector()`), `DelegationError::Launch`, `SubagentOutcome`
 
 Exposes:
-  `TurnScope` — `pub(crate) struct`, `Debug` manuel (jamais le jeton) : `context: ToolsetContext` (le contexte de toolsets de la session, lu seul), `token: Option<Zeroizing<String>>` (le jeton interactif du tour, `None` pour un tour automatique ou une session sans jeton). Constructeur `TurnScope::new(context, token)` (ajouté au lot 9 : les champs sont privés au fichier).
+  `TurnScope` — `pub(crate) struct`, `Debug` manuel (jamais le jeton) : `context: Option<ToolsetContext>` (le contexte **stocké** de la session, lu seul, sans les ajouts de l'hôte que le run complète lui-même ; `None` pour une session sans contexte lié — issue #116), `token: Option<Zeroizing<String>>` (le jeton interactif du tour, `None` pour un tour automatique ou une session sans jeton). Constructeur `TurnScope::new(context, token)` (ajouté au lot 9 : les champs sont privés au fichier).
   `LauncherScope` — `pub(crate) struct`, `Clone`, `Default` (vide) : `set(&self, scope: TurnScope)`, `clear(&self)`, `is_set(&self) -> bool`.
   `SessionSubagentLauncher` — `pub(crate) struct`, `Debug` manuel (jamais le sujet ni le jeton) : `SessionSubagentLauncher::new(step: Arc<SubagentStep>, subject: String, parent: SessionId, scope: LauncherScope) -> Self` ; implémente `lymaille::SubagentLauncher`.
 

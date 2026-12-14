@@ -26,9 +26,12 @@ use ::lymaille::Event;
 use ::lymaille::EventKind;
 use ::lymaille::EventSink;
 use ::lymaille::SessionId;
+use ::lymaille::Timestamp;
 
 use super::event::SessionEvent;
 use super::event::SessionEventKind;
+use super::event::SessionOutcome;
+use super::event::timestamp_rfc3339;
 use crate::lymaille::error::LymailleError;
 use crate::lymaille::host_module::HostSession;
 use crate::lymaille::store::SeaEventLog;
@@ -44,6 +47,11 @@ pub(crate) const HOST_INVALID: &str = "host event invalid";
 /// Texte fixe de refus d'un événement de délégation invalide (`publish_delegation`, `Must` de
 /// ./hub.sdd, amendement du 2026-12-07).
 pub(crate) const DELEGATION_INVALID: &str = "delegation event invalid";
+
+/// Texte fixe du `TurnEnded` d'échec d'assemblage (`publish_assembly_failure`, `Must` de
+/// ./manager.sdd, amendement du 2026-12-13, issue #124) : le détail de l'erreur ne quitte jamais
+/// le serveur — seule l'étape qui a échoué est nommée par le `code`.
+pub(crate) const ASSEMBLY_FAILED_TEXT: &str = "session assembly failed";
 
 /// Nombre maximal d'entrées de la liste `watchers` d'un `AutoTurnStarted`
 /// (`publish_delegation`, `Must` de ./hub.sdd, amendement du 2026-12-07).
@@ -318,6 +326,32 @@ impl EventHub {
         });
         self.inner.route(id.as_str(), &event);
         Ok(())
+    }
+
+    /// Diffuse le `TurnEnded` d'échec d'assemblage (`./hub.sdd`, amendement du 2026-12-13, issue
+    /// #124) : **par le même chemin que les événements amont** (journal, curseur et relais de
+    /// réplique compris). Le `TurnEnded` est construit ici — l'`EventKind::TurnEnded` amont ne
+    /// porte pas de champ `code` — avec le texte fixe [`ASSEMBLY_FAILED_TEXT`], le `code` de
+    /// l'étape qui a échoué et l'horodatage `at` (horloge du gestionnaire). Le détail de l'erreur
+    /// ne quitte jamais le serveur.
+    pub(crate) fn publish_assembly_failure(
+        &self,
+        id: &SessionId,
+        turn: u64,
+        at: Timestamp,
+        code: &'static str,
+    ) {
+        let event = Arc::new(SessionEvent {
+            session: id.as_str().to_owned(),
+            at: timestamp_rfc3339(at),
+            kind: SessionEventKind::TurnEnded {
+                turn,
+                outcome: SessionOutcome::Failed,
+                response: ASSEMBLY_FAILED_TEXT.to_owned(),
+                code: Some(code.to_owned()),
+            },
+        });
+        self.inner.route(id.as_str(), &event);
     }
 
     /// La variante est-elle un événement de délégation valide (`publish_delegation`, `Must` de

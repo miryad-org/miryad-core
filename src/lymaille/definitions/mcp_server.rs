@@ -23,8 +23,10 @@ use crate::resource::MiryadResource;
 #[ts(rename = "McpServerModel")]
 #[sea_orm(table_name = "miryad_lymaille_mcp_servers")]
 pub struct Model {
-    /// Clé primaire entière auto-incrémentée (convention `miryad_*` de la crate).
+    /// Clé primaire entière auto-incrémentée (convention `miryad_*` de la crate). Facultative
+    /// dans le corps (issue #128, ./mod.sdd).
     #[sea_orm(primary_key)]
+    #[serde(default)]
     pub id: i32,
     /// Nom du serveur, libellé de la ressource, unique (contrainte de la migration) : un
     /// identifiant Rhai (`[A-Za-z0-9_]+`), car c'est un rôle MCP des toolsets — il ne change pas
@@ -49,7 +51,10 @@ pub struct Model {
     #[ts(type = "string[]")]
     pub allowed_groups: serde_json::Value,
     /// Horodatage de création, posé par le hook de création ; `before_update` le laisse à celui
-    /// de la ligne existante (aucune entité de la crate ne porte d'`updated_at`).
+    /// de la ligne existante (aucune entité de la crate ne porte d'`updated_at`). Facultative
+    /// dans le corps : la valeur du client est ignorée, l'instant de création est celui du
+    /// serveur (issue #128).
+    #[serde(default)]
     #[schema(value_type = String, format = DateTime)]
     #[ts(type = "string")]
     pub created_at: DateTimeUtc,
@@ -166,10 +171,9 @@ impl Entity {
         }
         match existing {
             Some(ligne) => active.created_at = ActiveValue::Set(ligne.created_at),
-            None if matches!(active.created_at, ActiveValue::NotSet) => {
-                active.created_at = ActiveValue::Set(chrono::Utc::now());
-            }
-            None => {}
+            // Issue #128 (./mod.sdd) : `created_at` appartient au serveur — instant courant à la
+            // création, quelle que soit la valeur reçue du client.
+            None => active.created_at = ActiveValue::Set(chrono::Utc::now()),
         }
         Ok(())
     }
@@ -823,5 +827,68 @@ mod tests {
             "colonne request_timeout_secs typée number dans la déclaration"
         );
         std::fs::remove_dir_all(&dir).expect("le répertoire de test se nettoie");
+    }
+
+    /// Issue #128 — Scenario « le corps minimal suffit et les dates sont celles du serveur »
+    /// (`./mcp_server.sdd`) : un corps sans `id` ni `created_at` se désérialise en `Model` et crée ;
+    /// le même corps portant un `created_at` du passé met à jour sans que la date bouge —
+    /// l'instant de création est celui du hook, la valeur du client est ignorée. Aucune colonne
+    /// dérivée pour cette ressource.
+    #[tokio::test]
+    async fn le_corps_minimal_suffit_et_les_dates_sont_celles_du_serveur() {
+        use sea_orm::IntoActiveModel as _;
+        let corps = json!({
+            "name": "serveur1",
+            "url": "https://mcp.example/",
+            "request_timeout_secs": 30,
+            "connect_timeout_secs": 5,
+            "auth_mode": "none",
+            "allowed_groups": ["all"],
+        });
+        let modelee: Model = serde_json::from_value(corps.clone()).expect("le corps minimal se désérialise");
+        let rendu = Entity::before_create(&hook_db(), modelee.into_active_model(), &principal())
+            .await
+            .expect("le corps minimal crée");
+        let cree = match rendu.created_at {
+            Set(at) => at,
+            autre => panic!("`created_at` est posé par le serveur : {autre:?}"),
+        };
+        let maintenant = Utc::now();
+        assert!(
+            cree <= maintenant,
+            "`created_at` ne dépasse pas l'instant : {cree}"
+        );
+        assert!(
+            maintenant.signed_duration_since(cree).num_seconds() < 60,
+            "`created_at` est l'instant de création : {cree}"
+        );
+        let mut corps_avec_date = corps;
+        corps_avec_date["created_at"] = json!("2020-01-01T00:00:00Z");
+        let modelee_avec_date: Model =
+            serde_json::from_value(corps_avec_date).expect("le corps avec une date du passé se désérialise");
+        let existing = Model {
+            id: 1,
+            name: "serveur1".to_string(),
+            url: "https://mcp.example/".to_string(),
+            request_timeout_secs: 30,
+            connect_timeout_secs: 5,
+            auth_mode: "none".to_string(),
+            auth_ref: None,
+            allowed_groups: json!(["all"]),
+            created_at: cree,
+        };
+        let rendu_maj = Entity::before_update(
+            &hook_db(),
+            modelee_avec_date.into_active_model(),
+            &existing,
+            &principal(),
+        )
+        .await
+        .expect("la mise à jour avec le même corps réussit");
+        assert_eq!(
+            rendu_maj.created_at,
+            Set(cree),
+            "`created_at` reste l'instant de création, la valeur du client est ignorée"
+        );
     }
 }

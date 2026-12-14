@@ -30,11 +30,15 @@ use crate::resource::MiryadResource;
 #[ts(rename = "CatalogContextModel")]
 #[sea_orm(table_name = "miryad_lymaille_catalog_contexts")]
 pub struct Model {
-    /// Clé primaire entière auto-incrémentée (convention `miryad_*` de la crate).
+    /// Clé primaire entière auto-incrémentée (convention `miryad_*` de la crate). Facultative
+    /// dans le corps (issue #128, ./mod.sdd).
     #[sea_orm(primary_key)]
+    #[serde(default)]
     pub id: i32,
     /// Identifiant du contexte (`G_…`), copie dérivée du `name` du contexte par les hooks —
-    /// libellé de la ressource, unique au catalogue (contrainte de la migration).
+    /// libellé de la ressource, unique au catalogue (contrainte de la migration). Facultative
+    /// dans le corps (issue #128).
+    #[serde(default)]
     pub name: String,
     /// Le `lymaille::ToolsetContext`, colonne JSON : la source de vérité, validée par
     /// `before_create` et `before_update`. Ne contient aucun secret (le constructeur de
@@ -49,7 +53,9 @@ pub struct Model {
     /// type est vérifiée à l'ouverture, pas au hook (hook synchrone sans connexion) ; le hook ne
     /// contrôle que la **forme** de la référence.
     pub context_type: Option<String>,
-    /// Horodatage de création, posé par le hook de création.
+    /// Horodatage de création, posé par le hook de création. Facultative dans le corps : la valeur
+    /// du client est ignorée, l'instant de création est celui du serveur (issue #128).
+    #[serde(default)]
     #[schema(value_type = String, format = DateTime)]
     #[ts(type = "string")]
     pub created_at: DateTimeUtc,
@@ -120,8 +126,9 @@ impl Entity {
     /// sans jamais le citer), `level` du contexte égal à `Shared` (jeton JSON `shared`),
     /// `name` du catalogue (`G_` exact via `classify`, DSD `DEC-9` — tout autre rendu, y
     /// compris une erreur de `classify`, est le même refus), et sur une mise à jour `name` ne
-    /// change pas. `name` est toujours réécrit depuis le contexte ; `created_at` est posé à la
-    /// création s'il manque, et reste celui de la ligne existante à la mise à jour.
+    /// change pas. `name` est toujours réécrit depuis le contexte ; `created_at` appartient au
+    /// serveur (issue #128) : instant courant à la création, valeur de la ligne existante à la
+    /// mise à jour, quelle que soit la valeur reçue.
     /// `pub(crate)` (issue #73, ./store/publish.sdd) : le chemin de publication du catalogue
     /// applique **la même** validation avant toute écriture, sans dupliquer une règle des hooks ;
     /// logique strictement inchangée.
@@ -169,9 +176,9 @@ impl Entity {
         active.name = ActiveValue::Set(name);
         match existing {
             None => {
-                if matches!(active.created_at, ActiveValue::NotSet) {
-                    active.created_at = ActiveValue::Set(chrono::Utc::now());
-                }
+                // Issue #128 (./mod.sdd) : `created_at` appartient au serveur — instant courant à
+                // la création, quelle que soit la valeur reçue du client.
+                active.created_at = ActiveValue::Set(chrono::Utc::now());
                 // Issue #73 : à la création, la provenance reçue est ignorée — la ligne naît
                 // « non gérée » ; seul `../store/publish.rs` la pose (amendement du 2026-11-13
                 // de ./catalog_context.sdd).
@@ -793,5 +800,62 @@ mod tests {
             "colonne managed_by typée string | null dans la déclaration (issue #73)"
         );
         std::fs::remove_dir_all(&dir).expect("le répertoire de test se nettoie");
+    }
+
+    /// Issue #128 — Scenario « le corps minimal suffit et les dates sont celles du serveur »
+    /// (`./catalog_context.sdd`) : un corps sans `id`, `created_at` ni `name` se désérialise en
+    /// `Model` et crée ; le même corps portant un `created_at` du passé met à jour sans que la date
+    /// bouge — l'instant de création est celui du hook, la valeur du client est ignorée, la
+    /// colonne dérivée `name` est remplie.
+    #[tokio::test]
+    async fn le_corps_minimal_suffit_et_les_dates_sont_celles_du_serveur() {
+        use sea_orm::IntoActiveModel as _;
+        let context = contexte("G_prod", ContextLevel::Shared, json!({"namespace": "prod"}));
+        let corps = json!({ "context": context.clone() });
+        let modelee: Model = serde_json::from_value(corps.clone()).expect("le corps minimal se désérialise");
+        let rendu = Entity::before_create(&hook_db(), modelee.into_active_model(), &principal())
+            .await
+            .expect("le corps minimal crée");
+        let cree = match rendu.created_at {
+            Set(at) => at,
+            autre => panic!("`created_at` est posé par le serveur : {autre:?}"),
+        };
+        let maintenant = Utc::now();
+        assert!(
+            cree <= maintenant,
+            "`created_at` ne dépasse pas l'instant : {cree}"
+        );
+        assert!(
+            maintenant.signed_duration_since(cree).num_seconds() < 60,
+            "`created_at` est l'instant de création : {cree}"
+        );
+        assert_eq!(rendu.name, Set("G_prod".to_string()), "colonne dérivée remplie");
+        let mut corps_avec_date = corps;
+        corps_avec_date["created_at"] = json!("2020-01-01T00:00:00Z");
+        let modelee_avec_date: Model =
+            serde_json::from_value(corps_avec_date).expect("le corps avec une date du passé se désérialise");
+        let existing = Model {
+            id: 1,
+            name: "G_prod".to_string(),
+            context,
+            context_type: None,
+            created_at: cree,
+            managed_by: None,
+            managed_version: None,
+            managed_digest: None,
+        };
+        let rendu_maj = Entity::before_update(
+            &hook_db(),
+            modelee_avec_date.into_active_model(),
+            &existing,
+            &principal(),
+        )
+        .await
+        .expect("la mise à jour avec le même corps réussit");
+        assert_eq!(
+            rendu_maj.created_at,
+            Set(cree),
+            "`created_at` reste l'instant de création, la valeur du client est ignorée"
+        );
     }
 }

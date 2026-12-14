@@ -671,7 +671,7 @@ recouper avec leurs tests nommés avant la release.
 
 - **DEC-37 - Le plafond de sessions ouvertes est supprimé** (2026-12-12 ; issues #126, #127)
     - **Context:** `max_open_per_user` comptait des sessions chargées qui ne coûtent presque rien, se contournait par `resume`, ne bornait pas les tours simultanés et refusait un client qui ouvre une session par écran.
-    - **Decision:** `SessionLimits::max_open_per_user` et le refus `too many open sessions` sont retirés (rupture de configuration, 0.6.0). `idle_ttl` reste.
+    - **Decision:** `Limits::max_open_per_user` et le refus `too many open sessions` sont retirés (rupture de configuration, 0.6.0). `idle_ttl` reste.
     - **Alternatives:** balayer avant de compter ; un plafond désactivé par défaut ; borner les tours actifs (à rouvrir si le besoin apparaît).
     - **Consequences:** le `403` de plafond, indiscernable des autres (#127), disparaît.
     - **Source:** user instruction, 2026-12-12

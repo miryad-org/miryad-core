@@ -421,6 +421,71 @@ impl TurnLock for LeaseTurnLock {
     }
 }
 
+/// L'étape de l'assemblage qui a échoué (`./assemble.sdd`, amendement du 2026-12-13, issue
+/// #124). L'étape est portée par le type d'erreur interne de l'assemblage et **jamais déduite
+/// d'un texte** : elle est taguée au site d'échec. Lue par `./manager.sdd` pour nommer l'étape du
+/// `TurnEnded` d'échec d'assemblage — le détail de l'erreur ne quitte jamais le serveur.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AssembleStep {
+    /// La définition de l'agent (agent inconnu, panne du store des définitions).
+    AgentUnavailable,
+    /// Le profil absent, inconnu ou sans défaut.
+    ProfileMissing,
+    /// Le provider, le secret ou le client d'inférence.
+    ProviderUnavailable,
+    /// Le contexte, les toolsets, les droits ou les types requis.
+    ToolsetFailed,
+    /// Le montage d'un serveur MCP.
+    McpFailed,
+    /// Le reste.
+    Internal,
+}
+
+impl AssembleStep {
+    /// Le code fixe de l'étape, porté par le `code` du `TurnEnded` (`./manager.sdd`, issue
+    /// #124) — jamais le détail de l'erreur.
+    #[must_use]
+    pub(crate) const fn code(self) -> &'static str {
+        match self {
+            Self::AgentUnavailable => "agent_unavailable",
+            Self::ProfileMissing => "profile_missing",
+            Self::ProviderUnavailable => "provider_unavailable",
+            Self::ToolsetFailed => "toolset_failed",
+            Self::McpFailed => "mcp_failed",
+            Self::Internal => "internal",
+        }
+    }
+}
+
+/// L'erreur interne de l'assemblage : l'[étape](AssembleStep) qui a produit l'échec et l'erreur
+/// `lymaille` elle-même. Les fonctions publiques ([`assemble_session`], [`assemble_auto_session`])
+/// continuent de rendre [`LymailleError`] — l'étape n'est lue que par le gestionnaire
+/// (`./manager.sdd`, issue #124).
+#[derive(Debug)]
+pub(crate) struct AssembleError {
+    /// L'étape qui a échoué.
+    pub(crate) step: AssembleStep,
+    /// L'erreur `lymaille` elle-même (détail qui ne quitte jamais le serveur).
+    pub(crate) source: LymailleError,
+}
+
+/// Un échec non tagué est `internal` : seuls les sites tagués (agent, profil, provider, toolset,
+/// MCP) portent une étape précise (`./assemble.sdd`, amendement du 2026-12-13, issue #124).
+impl From<LymailleError> for AssembleError {
+    fn from(source: LymailleError) -> Self {
+        Self {
+            step: AssembleStep::Internal,
+            source,
+        }
+    }
+}
+
+/// Tague `source` avec l'étape `pas` — le site d'échec nomme son étape, jamais l'inverse
+/// (`./assemble.sdd`, amendement du 2026-12-13, issue #124).
+fn au_pas(pas: AssembleStep, source: LymailleError) -> AssembleError {
+    AssembleError { step: pas, source }
+}
+
 /// Assemble le moteur et le `TurnRunner` de la session `session` de l'agent `agent_id` pour ce
 /// principal (`Must` de la spec, étapes 1 à 6).
 ///
@@ -461,6 +526,7 @@ pub async fn assemble_session(
         TurnOrigin::Human,
     )
     .await
+    .map_err(|error| error.source)
 }
 
 /// L'origine d'un tour (`./assemble.sdd`, amendement du 2026-12-07 (g), DSD `DEC-5` (e)) :
@@ -490,8 +556,11 @@ impl TurnOrigin {
 ///
 /// Les mêmes que [`assemble_session`], moins le refus `forward` sans jeton (retiré en origine
 /// automatique).
-// Allow provisoire : consommateur ../interactive/manager.sdd (run H-b) ; l'allow disparaît avec
-// lui. ./assemble.sdd, amendement du 2026-12-07 (g).
+// Spec `assemble.sdd` (`Must` (g), amendement du 2026-12-13, issue #124) : la signature est
+// fixée par la spec et rend `LymailleError` ; le gestionnaire appelle `assemble_turn` (qui porte
+// l'étape de l'échec) avec la même configuration — jeton `None`, origine automatique — donc cette
+// entrée n'a plus de consommateur de production. L'allow provisoire demeure jusqu'à ce que la
+// spec retire l'entrée.
 #[allow(dead_code)]
 pub(crate) async fn assemble_auto_session(
     deps: &AssembleDeps,
@@ -501,18 +570,38 @@ pub(crate) async fn assemble_auto_session(
     session: &SessionId,
     lease: Option<CancelHandle>,
 ) -> Result<AssembledSession, LymailleError> {
-    assemble_with(
-        deps,
-        caller,
-        kind,
-        agent_id,
-        session,
-        None,
-        lease,
-        &[],
-        TurnOrigin::Automatic,
-    )
-    .await
+    assemble_turn(deps, caller, kind, agent_id, session, None, lease, true)
+        .await
+        .map_err(|error| error.source)
+}
+
+/// Assemblage d'un tour pour le gestionnaire (`./manager.sdd`, amendement du 2026-12-13, issue
+/// #124) : même configuration que [`assemble_session`] (origine humaine, jeton fourni) ou que
+/// [`assemble_auto_session`] (origine automatique, jeton `None`), mais rend [`AssembleError`] —
+/// l'étape qui a échoué, lue par le gestionnaire pour nommer le `TurnEnded` d'échec. En origine
+/// automatique le jeton est **forcément** `None` (un tour automatique n'a pas de jeton
+/// interactif).
+// Spec `assemble.sdd` (amendement du 2026-12-13, issue #124) et `./manager.sdd` : l'assemblage
+// d'un tour porte la signature-contract plus l'origine du tour — 8 paramètres, l'origine
+// automatique forcée sans jeton interactif.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn assemble_turn(
+    deps: &AssembleDeps,
+    caller: &CallerPrincipal,
+    kind: SessionKind,
+    agent_id: &str,
+    session: &SessionId,
+    token: Option<Zeroizing<String>>,
+    lease: Option<CancelHandle>,
+    automatic: bool,
+) -> Result<AssembledSession, AssembleError> {
+    let origin = if automatic {
+        TurnOrigin::Automatic
+    } else {
+        TurnOrigin::Human
+    };
+    let token = if automatic { None } else { token };
+    assemble_with(deps, caller, kind, agent_id, session, token, lease, &[], origin).await
 }
 
 /// Stratégie de compaction d'une session (`./assemble.sdd`, amendement du 2026-12-03 (b)) : le
@@ -552,7 +641,7 @@ async fn assemble_with(
     lease: Option<CancelHandle>,
     reserved: &[&str],
     origin: TurnOrigin,
-) -> Result<AssembledSession, LymailleError> {
+) -> Result<AssembledSession, AssembleError> {
     install_crypto_provider();
     // Étapes 1 à 3 : stores du sujet de l'appelant, définition relue, profil et client
     // d'inférence — la référence d'auth n'est résolue qu'ici, à la construction du client
@@ -560,9 +649,12 @@ async fn assemble_with(
     // `check_grants` sur elle — le droit se lit sur les dépendances des toolsets (étape 4 bis).
     let resolved = resolve_inference(deps, caller, agent_id).await?;
     // Étape 4 : toolsets actifs du contexte lié (immuable, porté par l'état persisté — `DEC-28`),
-    // restreints pour un sous-agent par `select_toolsets` ; les noms ignorés de la restriction
-    // sont des avis, jamais des toolsets ajoutés.
-    let scope = resolve_scope(&resolved.stores, &resolved.definition, session).await?;
+    // complétés par les ajouts de l'hôte pour l'appelant (issue #116, DSD `DEC-36`), restreints
+    // pour un sous-agent par `select_toolsets` ; les noms ignorés de la restriction et les noms
+    // ajoutés introuvables sont des avis, jamais des toolsets ajoutés. L'étape de l'échec est
+    // taguée dans `resolve_scope` elle-même (issue #124) : le LOAD du store de sessions est
+    // `internal`, le reste du périmètre `toolset_failed`.
+    let scope = resolve_scope(deps, caller, &resolved.stores, &resolved.definition, session).await?;
     // L'annulation racine de la session est créée avant les montages `delegate`/`todo` du lot 9
     // (case G3, `Must` (c)) — déplacement en amont sans changement de comportement.
     let cancel = CancelHandle::new();
@@ -684,7 +776,8 @@ async fn assemble_with(
     // Garde : l'outil passe toujours par `skill_tool_de_session`, seul porteur du redactor de session
     // (clé du provider, jeton) ; le test `le_skill_masque_la_cle_du_provider` n'observe que ce chemin.
     // Amendement du 2026-12-03 (a) : prompt rendu puis masqué, avant que `skills` ne parte dans l'outil.
-    let prompt = prompt_de_session(&resolved, &scope, &skills, state.created_at(), token.as_ref())?;
+    let prompt = prompt_de_session(&resolved, &scope, &skills, state.created_at(), token.as_ref())
+        .map_err(|error| au_pas(AssembleStep::AgentUnavailable, error))?;
     let skill_tool = skill_tool_de_session(deps, skills, &resolved, &state, &limits, token.as_ref())?;
     let segment = SegmentContext::new(
         prompt,
@@ -724,12 +817,12 @@ async fn assemble_with(
         turn_config,
     );
     runner.with_native_tool(skill_tool).map_err(from_session)?;
-    // Lot 9, run G-b (case G4, `Must` (d)) : la portée de tour du pilote porte le contexte résolu
+    // Lot 9, run G-b (case G4, `Must` (d)) : la portée de tour du pilote porte le contexte stocké
     // et un clone du jeton du tour ; la pompe suit les rôles montés à ce tour (remplacement,
     // `DEC-8` (d)) ; la boîte du pilote est donnée au coureur. Sans pilote, rien ne change.
     #[cfg(feature = "workflow")]
     if let Some(entry) = delegation_entry.as_ref() {
-        entry.scope.set(delegation_du_tour(&scope, token.as_ref())?);
+        entry.scope.set(delegation_du_tour(&scope, token.as_ref()));
         entry.pump.set_sources(sources);
         runner.with_inbox(entry.driver.inbox());
     }
@@ -772,19 +865,27 @@ async fn resolve_inference(
     deps: &AssembleDeps,
     caller: &CallerPrincipal,
     agent_id: &str,
-) -> Result<Resolved, LymailleError> {
+) -> Result<Resolved, AssembleError> {
     let stores = match &deps.host {
         Some(host) => {
             LymailleStores::new(deps.db.clone(), caller.subject.clone()).with_host(Arc::clone(host))
         }
         None => LymailleStores::new(deps.db.clone(), caller.subject.clone()),
     };
+    // Étapes 1 à 3 : la définition de l'agent est `agent_unavailable` ; le profil (absent, sans
+    // défaut, inconnu) est `profile_missing` ; le provider, le secret et le client d'inférence
+    // sont `provider_unavailable` (issue #124 — l'étape est taguée au site, jamais déduite).
     let definition: AgentDefinition = stores
         .agents()
         .get_agent(agent_id)
         .await
-        .map_err(from_agents)?
-        .ok_or_else(|| LymailleError::NotFound(format!("unknown agent: {agent_id}")))?;
+        .map_err(|error| au_pas(AssembleStep::AgentUnavailable, from_agents(error)))?
+        .ok_or_else(|| {
+            au_pas(
+                AssembleStep::AgentUnavailable,
+                LymailleError::NotFound(format!("unknown agent: {agent_id}")),
+            )
+        })?;
     // Été 2 (amendement du 2026-11-13, issue #75, ./assemble.sdd) : un agent dont la définition
     // ne désigne pas de profil (`profile()` = `None`, définition sans `with_profile` — la colonne
     // dérivée `profile` est alors la chaîne vide, ./../definitions/agent.rs) suit le profil par
@@ -799,26 +900,59 @@ async fn resolve_inference(
             Some(hote) => hote
                 .default_profile()
                 .await
-                .map_err(|_| LymailleError::Config(SANS_PROFIL_PAR_DEFAUT.to_owned()))?
-                .ok_or_else(|| LymailleError::Config(SANS_PROFIL_PAR_DEFAUT.to_owned()))?,
-            None => return Err(LymailleError::Config(SANS_PROFIL_PAR_DEFAUT.to_owned())),
+                .map_err(|_| {
+                    au_pas(
+                        AssembleStep::ProfileMissing,
+                        LymailleError::Config(SANS_PROFIL_PAR_DEFAUT.to_owned()),
+                    )
+                })?
+                .ok_or_else(|| {
+                    au_pas(
+                        AssembleStep::ProfileMissing,
+                        LymailleError::Config(SANS_PROFIL_PAR_DEFAUT.to_owned()),
+                    )
+                })?,
+            None => {
+                return Err(au_pas(
+                    AssembleStep::ProfileMissing,
+                    LymailleError::Config(SANS_PROFIL_PAR_DEFAUT.to_owned()),
+                ));
+            }
         },
     };
     let profile = stores
         .profiles()
         .resolve_profile(&profil, None)
         .await
-        .map_err(from_agents)?;
+        .map_err(|error| {
+            let source = from_agents(error);
+            // Issue #124 : une panne du store des profils n'est ni un profil « absent », ni
+            // « inconnu », ni « sans défaut » — elle nomme `internal` ; seule la résolution
+            // sémantique (profil absent, inconnu ou sans taille résolvable) nomme
+            // `profile_missing` (`./manager.sdd`, amendement du 2026-12-13).
+            let pas = if matches!(source, LymailleError::Store(_)) {
+                AssembleStep::Internal
+            } else {
+                AssembleStep::ProfileMissing
+            };
+            au_pas(pas, source)
+        })?;
     let provider: Provider = stores
         .providers()
         .get_provider(profile.provider())
         .await
-        .map_err(from_agents)?
-        .ok_or_else(|| LymailleError::Config("inference provider is unknown".to_string()))?;
+        .map_err(|error| au_pas(AssembleStep::ProviderUnavailable, from_agents(error)))?
+        .ok_or_else(|| {
+            au_pas(
+                AssembleStep::ProviderUnavailable,
+                LymailleError::Config("inference provider is unknown".to_string()),
+            )
+        })?;
     let api_key: Option<Zeroizing<String>> = provider
         .auth()
         .map(|reference| deps.secrets.resolve(reference))
-        .transpose()?;
+        .transpose()
+        .map_err(|error| au_pas(AssembleStep::ProviderUnavailable, error))?;
     let client = deps.inference.make(
         provider.address().to_owned(),
         api_key.as_deref().map(ToString::to_string),
@@ -836,6 +970,19 @@ async fn resolve_inference(
 /// persisté, rôles exigés, et les noms de restriction hors contexte (`Selection::ignored()`).
 struct Scope {
     context_name: String,
+    /// Contexte **stocké** brut (avant complétion par l'hôte, issue #116) — `None` sans contexte
+    /// lié. Porté par la délégation : un run délégué reçoit le contexte stocké et le complète
+    /// lui-même pour son sujet (`../../workflow/subagent_step.sdd`).
+    #[cfg_attr(not(feature = "workflow"), allow(dead_code))]
+    // ../../workflow/subagent_step.sdd, issue #116 : lu par `delegation_du_tour` et `declare_subagents` sous `workflow` seulement ; sans `workflow`, aucun consommateur.
+    stored: Option<ToolsetContext>,
+    /// Noms ajoutés par l'hôte (issue #116, DSD `DEC-36`) et **réellement trouvés** — leur
+    /// toolset est monté. `declare_subagents` complète le contexte stocké avec ceux-ci pour le
+    /// contrôle de compatibilité de la délégation ; un nom ajouté introuvable n'y est jamais
+    /// ajouté (il ferait échouer `delegable_subagents`).
+    #[cfg_attr(not(feature = "workflow"), allow(dead_code))]
+    // Issue #116 (DSD `DEC-36`) : lu par `declare_subagents` sous `workflow` seulement ; sans `workflow`, aucun consommateur.
+    host_added: Vec<String>,
     context: Option<ToolsetContext>,
     bindings: BTreeMap<String, String>,
     toolsets: Vec<Toolset>,
@@ -850,53 +997,166 @@ fn empty_context() -> Result<ToolsetContext, LymailleError> {
     ToolsetContext::new("empty".to_owned(), ::lymaille::ContextLevel::Session).map_err(from_toolsets)
 }
 
+/// Message fixe d'une panne de l'hôte sur `context_toolsets` (issue #116) : [`HostError`] ne porte
+/// aucun contenu, la crate rend sa propre phrase — jamais le nom du contexte ni l'appelant.
+const HOST_TOOLSETS_FAILED: &str = "host context toolsets failed";
+
+/// Ajout d'une toolset par l'hôte à un contexte **stocké** selon l'appelant (issue #116, DSD
+/// `DEC-36`). Rend le contexte complété, les noms **réellement ajoutés** (pas un doublon de la
+/// liste du contexte) et les noms **refusés** par `with_toolset` (vides/blank — défense en
+/// profondeur, jamais abandonnés en silence) ; le consommateur applique sa politique « ajouté
+/// introuvable » et « refusé » à ces noms. Garde : seuls les contextes stockés (`classify` →
+/// `Catalog` ou `Private`) reçoivent des ajouts — un contexte hôte (`H_…`) est déjà fourni par
+/// `resolve_context`. Sans hôte, aucun nom ajouté. **Une panne de l'hôte échoue** (`Store` à message
+/// fixe) — comme celle de `resolve_context`, jamais un échec ouvert (issue #116).
+///
+/// # Errors
+///
+/// [`LymailleError::Store`] (code `MRD-LYMAILLE-009`, message fixe [`HOST_TOOLSETS_FAILED`]) sur une
+/// panne de l'hôte.
+pub(crate) async fn complete_context_toolsets(
+    context: ToolsetContext,
+    context_name: &str,
+    caller: &CallerPrincipal,
+    host: Option<&SharedHost>,
+) -> Result<(ToolsetContext, Vec<String>, Vec<String>), LymailleError> {
+    let Ok(kind) = classify(context_name) else {
+        return Ok((context, Vec::new(), Vec::new()));
+    };
+    if !matches!(kind, IdKind::Catalog | IdKind::Private) {
+        return Ok((context, Vec::new(), Vec::new()));
+    }
+    let Some(host) = host else {
+        return Ok((context, Vec::new(), Vec::new()));
+    };
+    let rendered = host
+        .context_toolsets(context_name, caller)
+        .await
+        .map_err(|_panne| LymailleError::Store(HOST_TOOLSETS_FAILED.to_owned()))?;
+    let mut added: Vec<String> = Vec::new();
+    let mut refused: Vec<String> = Vec::new();
+    let mut context = context;
+    for name in rendered {
+        if context.toolset_names().contains(&name) {
+            continue;
+        }
+        match context.clone().with_toolset(name.clone()) {
+            Ok(next) => {
+                context = next;
+                added.push(name);
+            }
+            Err(_refus) => refused.push(name),
+        }
+    }
+    Ok((context, added, refused))
+}
+
 /// Toolsets **actifs** de la session (`DEC-32`) : la liste du contexte lié à la session
 /// (immuable, porté par l'état persisté — `DEC-28`) — privé de l'appelant ou `G_…` du catalogue,
 /// `H_…` par `resolve_context` de l'hôte, `SeaContextStore` ne lit jamais la ligne privée d'un
-/// autre (règle 3 de `../store/mod.rs`) — restreinte pour un sous-agent par `select_toolsets`
-/// (`lymaille` 0.4.0) : la restriction n'étend jamais la liste, ses noms hors liste sont reportés
-/// en `ignored`. Puis les rôles exigés par les toolsets et aplatis de leurs types (`DEC-28`).
+/// autre (règle 3 de `../store/mod.rs`) — complétée par les ajouts de l'hôte pour l'appelant
+/// (issue #116, DSD `DEC-36`, avant la restriction) — restreinte pour un sous-agent par
+/// `select_toolsets` (`lymaille` 0.4.0) : la restriction n'étend jamais la liste, ses noms hors
+/// liste sont reportés en `ignored`, comme un nom ajouté par l'hôte et introuvable en base. Puis
+/// les rôles exigés par les toolsets et aplatis de leurs types (`DEC-28`).
+///
+/// Rend l'erreur interne de l'assemblage (`AssembleError`) : chaque site d'échec tague son étape
+/// (issue #124, `./assemble.sdd`, amendement du 2026-12-13) — un échec de chargement du store de
+/// sessions est `internal` (il n'a rien à voir avec les toolsets), tout le reste de la résolution
+/// du périmètre est `toolset_failed`. L'étape est taguée au site, jamais déduite d'un texte.
 async fn resolve_scope(
+    deps: &AssembleDeps,
+    caller: &CallerPrincipal,
     stores: &LymailleStores,
     definition: &AgentDefinition,
     session: &SessionId,
-) -> Result<Scope, LymailleError> {
-    let state = stores.sessions().load(session).await.map_err(from_session)?;
+) -> Result<Scope, AssembleError> {
+    let state = stores
+        .sessions()
+        .load(session)
+        .await
+        .map_err(|error| au_pas(AssembleStep::Internal, from_session(error)))?;
     let context_name = state.map_or_else(String::new, |state| state.toolset_context().to_owned());
+    let mut added: Vec<String> = Vec::new();
+    let mut refused: Vec<String> = Vec::new();
+    let mut contexte_stocks: Option<ToolsetContext> = None;
     let context: Option<ToolsetContext> = if context_name.is_empty() {
         None
     } else {
-        stores
+        match stores
             .contexts()
             .get_context(&context_name)
             .await
-            .map_err(from_toolsets)?
+            .map_err(|error| au_pas(AssembleStep::ToolsetFailed, from_toolsets(error)))?
+        {
+            Some(context) => {
+                contexte_stocks = Some(context.clone());
+                let (completed, names_added, names_refused) =
+                    complete_context_toolsets(context, &context_name, caller, deps.host.as_ref())
+                        .await
+                        .map_err(|error| au_pas(AssembleStep::ToolsetFailed, error))?;
+                added = names_added;
+                refused = names_refused;
+                Some(completed)
+            }
+            None => None,
+        }
     };
-    let selection = match &context {
-        Some(context) => ::lymaille::select_toolsets(context, definition),
-        None => ::lymaille::select_toolsets(&empty_context()?, definition),
+    let selection = if let Some(context) = &context {
+        ::lymaille::select_toolsets(context, definition)
+    } else {
+        let vide = empty_context().map_err(|error| au_pas(AssembleStep::ToolsetFailed, error))?;
+        ::lymaille::select_toolsets(&vide, definition)
     };
     let mut toolsets: Vec<Toolset> = Vec::new();
+    let mut host_added: Vec<String> = Vec::new();
+    let mut ignored: Vec<String> = selection.ignored().to_vec();
+    // Défense en profondeur (issue #116) : un nom refusé par l'hôte (vide/blank) est signalé comme
+    // un nom ajouté introuvable, jamais abandonné en silence.
+    ignored.extend(refused);
     for name in selection.names() {
-        let toolset = stores
+        match stores
             .toolsets()
             .get_active(name)
             .await
-            .map_err(from_toolsets)?
-            .ok_or_else(|| LymailleError::NotFound(format!("unknown toolset: {name}")))?;
-        toolsets.push(toolset);
+            .map_err(|error| au_pas(AssembleStep::ToolsetFailed, from_toolsets(error)))?
+        {
+            Some(toolset) => {
+                toolsets.push(toolset);
+                if added.contains(name) {
+                    // Nom ajouté par l'hôte et réellement trouvé (issue #116, DSD `DEC-36`) : son
+                    // toolset est monté — `declare_subagents` complétera le contexte stocké avec.
+                    host_added.push(name.clone());
+                }
+            }
+            None if added.contains(name) => {
+                // Un nom ajouté par l'hôte et introuvable en base est ignoré et rejoint les noms
+                // `ignored` (avis), sans faire échouer l'assemblage (issue #116, DSD `DEC-36`).
+                ignored.push(name.clone());
+            }
+            None => {
+                return Err(au_pas(
+                    AssembleStep::ToolsetFailed,
+                    LymailleError::NotFound(format!("unknown toolset: {name}")),
+                ));
+            }
+        }
     }
     let bindings: BTreeMap<String, String> =
         context.as_ref().map_or_else(BTreeMap::new, toolset_context_roles);
-    let (required, optional) = role_requirements(&toolsets, stores).await?;
+    let (required, optional) = role_requirements(&toolsets, stores)
+        .await
+        .map_err(|error| au_pas(AssembleStep::ToolsetFailed, error))?;
     Ok(Scope {
         context_name,
+        stored: contexte_stocks,
+        host_added,
         context,
         bindings,
         toolsets,
         required,
         optional,
-        ignored: selection.ignored().to_vec(),
+        ignored,
     })
 }
 
@@ -1060,7 +1320,7 @@ async fn gather_capabilities(
     reserved: &[&str],
     origin: TurnOrigin,
     #[cfg(feature = "workflow")] delegation_modules: Vec<(String, rhai::Module)>,
-) -> Result<(Capabilities, Vec<Arc<dyn NotificationSource>>, Vec<String>), LymailleError> {
+) -> Result<(Capabilities, Vec<Arc<dyn NotificationSource>>, Vec<String>), AssembleError> {
     let mut base: Vec<&str> = reserved.to_vec();
     base.extend(deps.host_modules.admin_only_names());
     // Amendement du 2026-12-06 (`../upstream.sdd`, DSD `DEC-34`) : les modules amont dont la
@@ -1082,7 +1342,10 @@ async fn gather_capabilities(
         };
         let mut reserved_toolset: Vec<&str> = base.clone();
         reserved_toolset.extend(brut.iter().map(String::as_str));
-        check_grants(caller, &dependencies, &reserved_toolset)?;
+        // Étape 4 bis : le droit sur les dépendances des toolsets est `toolset_failed` (issue
+        // #124) — contexte, toolsets, droits et types requis.
+        check_grants(caller, &dependencies, &reserved_toolset)
+            .map_err(|error| au_pas(AssembleStep::ToolsetFailed, error))?;
     }
     let mut capabilities = build_capabilities(deps, caller, session)?;
     // Lot 9, run G-b (case G3, `Must` (c)) et run W (case W2, `Must` (c2)) : `delegate`, `todo`
@@ -1093,9 +1356,10 @@ async fn gather_capabilities(
     #[cfg(feature = "workflow")]
     for (name, module) in delegation_modules {
         let Some(next) = capabilities.with_module(&name, Arc::new(module)) else {
-            return Err(LymailleError::InvalidDefinition(format!(
-                "invalid module name: {name}"
-            )));
+            return Err(au_pas(
+                AssembleStep::Internal,
+                LymailleError::InvalidDefinition(format!("invalid module name: {name}")),
+            ));
         };
         capabilities = next;
     }
@@ -1121,12 +1385,14 @@ async fn gather_capabilities(
         &registry_names,
         origin,
     )
-    .await?;
+    .await
+    .map_err(|error| au_pas(AssembleStep::McpFailed, error))?;
     for (role, module) in mcp_modules {
         let Some(next) = capabilities.with_module(&role, Arc::new(module)) else {
-            return Err(LymailleError::Config(format!(
-                "mcp role name collides with a module: {role}"
-            )));
+            return Err(au_pas(
+                AssembleStep::McpFailed,
+                LymailleError::Config(format!("mcp role name collides with a module: {role}")),
+            ));
         };
         capabilities = next;
     }
@@ -1200,9 +1466,12 @@ fn build_engine(
     capabilities: &Capabilities,
     token: Option<&Zeroizing<String>>,
     #[cfg(feature = "workflow")] delegation: Option<&SessionDelegation>,
-) -> Result<(Arc<ScratchpadEngine>, Vec<String>, SessionSkills), LymailleError> {
+) -> Result<(Arc<ScratchpadEngine>, Vec<String>, SessionSkills), AssembleError> {
     let limits = ScratchpadLimits::new();
-    let resolved_context = resolve_context(scope)?;
+    // Le contexte résolu est `toolset_failed` (issue #124) ; le reste de l'étape 5 (mémoire,
+    // construction du moteur) est `internal`.
+    let resolved_context =
+        resolve_context(scope).map_err(|error| au_pas(AssembleStep::ToolsetFailed, error))?;
     let assembled = assemble(&scope.toolsets, capabilities, &resolved_context, &limits);
     // Amendement du 2026-12-01 (b) : les skills des seuls toolsets présentés, lus avant que la
     // présentation ne parte au moteur.
@@ -1883,15 +2152,12 @@ async fn modules_delegation(
 }
 
 /// La portée de tour posée sur le pilote à chaque assemblage (lot 9, run G-b, case G4,
-/// `Must` (d)) : le contexte résolu de la session (clone) et un clone du jeton du tour. Une
-/// session sans contexte lié porte le contexte de secours (liste vide).
+/// `Must` (d)) : le contexte **stocké** de la session (issue #116 — un run délégué le complète
+/// lui-même pour son sujet, `../../workflow/subagent_step.sdd`) et un clone du jeton du tour. Une
+/// session sans contexte lié porte `None` — aucun contexte factice n'est rendu au sous-agent.
 #[cfg(feature = "workflow")]
-fn delegation_du_tour(scope: &Scope, token: Option<&Zeroizing<String>>) -> Result<TurnScope, LymailleError> {
-    let context = match &scope.context {
-        Some(context) => context.clone(),
-        None => empty_context()?,
-    };
-    Ok(TurnScope::new(context, token.cloned()))
+fn delegation_du_tour(scope: &Scope, token: Option<&Zeroizing<String>>) -> TurnScope {
+    TurnScope::new(scope.stored.clone(), token.cloned())
 }
 
 /// Les sous-agents déclarés (`Must` (b), lot 9) : ceux que `delegable_subagents` de `lymaille`
@@ -1913,7 +2179,24 @@ async fn declare_subagents(
     scope: &Scope,
 ) -> Result<(BTreeMap<String, (serde_json::Value, u32)>, Vec<String>), LymailleError> {
     let empty = empty_context()?;
-    let context = scope.context.as_ref().unwrap_or(&empty);
+    // Issue #116 (DSD `DEC-36`) : le contrôle de compatibilité de la délégation porte sur la
+    // liste **complète** — le contexte stocké, complété par les noms ajoutés par l'hôte et
+    // réellement trouvés (leur toolset est monté). Un nom ajouté introuvable n'y est jamais
+    // ajouté : il ferait échouer `delegable_subagents` ; il est déjà un avis porté par la
+    // portée de la session. La portée de tour du pilote, elle, ne porte que le contexte stocké —
+    // un run délégué le complète lui-même pour son sujet (`delegation_du_tour`).
+    let mut context = match scope.stored.clone() {
+        Some(stored) => stored,
+        None => empty,
+    };
+    for name in &scope.host_added {
+        // Chaque nom a déjà été accepté par `with_toolset` dans `complete_context_toolsets` ; un
+        // refus ici (impossible par construction) écarte le nom — le sous-agent restreint à ce
+        // toolset n'est alors pas déclaré (avis fixe).
+        if let Ok(completed) = context.clone().with_toolset(name.clone()) {
+            context = completed;
+        }
+    }
     // Les types de contexte exigés par les toolsets actifs, lus une fois : `delegable_subagents`
     // prend une lookup synchrone — même motif que `role_requirements`.
     let type_names: BTreeSet<String> = scope
@@ -1950,7 +2233,7 @@ async fn declare_subagents(
         &resolved.definition,
         &subagents,
         &scope.toolsets,
-        context,
+        &context,
         &lookup,
     )
     .map_err(from_toolsets)?;

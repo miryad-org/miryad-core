@@ -63,7 +63,7 @@ Tasks:
     Nommage TS arbitré par Sébastien le 2026-11-16 : suffixe `Model` conservé ; le `Model` est exporté sous `<PascalCase(entité)>Model` (déjà livré : `#[ts(rename = "…Model")]` dans ./mcp_server.rs).
     la ligne » ; `DateTimeUtc` exporté `string` (RFC 3339, comme sérialisé) et `i32` `number`. Puis test de contrat (valeur du `Model` sérialisée ↔ déclaration exportée), puis ./mcp_server.rs. Après ./mod.sdd et
     ./../mod.sdd (fonction d'export).
-  [ ] Issue #128 : défauts serde et `created_at` du serveur ; test d'abord.
+  [x] Issue #128 : défauts serde et `created_at` du serveur ; test d'abord. Validé 2026-12-14 (validator PASS, batterie complète et banc PostgreSQL).
 
 Done when:
   Les `Scenario` sont verts sous `lymaille` ; la spec est relue et approuvée avant ./mcp_server.rs.

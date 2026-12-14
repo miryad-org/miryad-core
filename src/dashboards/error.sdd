@@ -50,7 +50,7 @@ Tasks:
     Ratifié 2026-11-26 (développeur principal) : Wording des 28 messages fixes : la spec contracte la forme `"MRD-DASHBOARDS-NNN: <message fixe>"` mais ne fige pas les textes ; choix provisoire : anglais minimal aligné sur `workflow`/`lymaille` (le préfixe `"script failed: "` est de fait verrouillé par le test du Scenario « un message est borné »). Options : figer les 28 textes dans `Exposes`, ou assumer le wording actuel. Recommandation : assumer, le contrat observable est le code + la borne + l'absence de contenu.
   [x] Purge `#[non_exhaustive]` (amendement 2026-12-05, DSD `miryad-core` `DEC-5`, case P de /miryad-core.sdd) : retirer l'attribut de `DashboardsError` et `DashboardsFailure` dans ./error.rs ; retirer, dans la crate et dans `tests/`, les bras `_` que ce retrait rend inutiles (`unreachable_patterns`) ; aucun `Scenario` neuf, aucun code `MRD-*` neuf, comportement inchangé. Rupture listée au CHANGELOG 0.5.0.
     Validé 2026-12-05 (validator PASS : attribut retiré des dix-huit enums, grep ne rend que `MatrixMessage`/`HostCall`, trois bras `other @ …::Invalid(_)` et deux `_` de `tests/` retirés à comportement constant ; batterie complet/defaut/vanyline + clippy par feature verts, specdd lint 0/0).
-  [ ] Issue #115 : variante `WriteRefused` ; test des codes d'abord.
+  [x] Issue #115 : variante `WriteRefused` ; test des codes d'abord. Validé 2026-12-14 (validator PASS, batterie complète et banc PostgreSQL).
 
 Done when:
   Les `Scenario` sont verts sur les combinaisons `dashboards` et `--all-features` de ./../../tooling.sdd ; la spec est relue et approuvée avant ./error.rs.

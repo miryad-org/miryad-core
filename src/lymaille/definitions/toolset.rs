@@ -36,14 +36,19 @@ const SKILL_NOM_RESERVE: &str = "rhai-pad";
 #[ts(rename = "ToolsetModel")]
 #[sea_orm(table_name = "miryad_lymaille_catalog_toolsets")]
 pub struct Model {
-    /// Clé primaire entière auto-incrémentée (convention `miryad_*` de la crate).
+    /// Clé primaire entière auto-incrémentée (convention `miryad_*` de la crate). Facultative
+    /// dans le corps (issue #128, ./mod.sdd).
     #[sea_orm(primary_key)]
+    #[serde(default)]
     pub id: i32,
     /// Identifiant du toolset (`G_…`), copie dérivée du `name` de ses versions par les hooks —
-    /// libellé de la ressource, unique au catalogue (contrainte de la migration).
+    /// libellé de la ressource, unique au catalogue (contrainte de la migration). Facultative
+    /// dans le corps (issue #128).
+    #[serde(default)]
     pub toolset_id: String,
     /// Version sémantique de la version active (à défaut du brouillon), copie dérivée par les
-    /// hooks.
+    /// hooks. Facultative dans le corps (issue #128).
+    #[serde(default)]
     pub version: String,
     /// La `lymaille::Toolset` active, colonne JSON nullable — `None` tant qu'aucune version
     /// n'est activée (DSD `DEC-18`).
@@ -55,7 +60,10 @@ pub struct Model {
     #[schema(value_type = Object)]
     #[ts(as = "Option<::lymaille::Toolset>")]
     pub draft: Option<serde_json::Value>,
-    /// Horodatage de création, posé par le hook de création.
+    /// Horodatage de création, posé par le hook de création. Facultative dans le corps : la valeur
+    /// du client est ignorée, l'instant de création est celui du serveur (issue #128) ; `before_update`
+    /// le reprend de la ligne existante.
+    #[serde(default)]
     #[schema(value_type = String, format = DateTime)]
     #[ts(type = "string")]
     pub created_at: DateTimeUtc,
@@ -130,8 +138,12 @@ impl Entity {
         }
         active.toolset_id = ActiveValue::Set(reference.name().to_owned());
         active.version = ActiveValue::Set(reference.version().to_string());
-        if existing.is_none() && matches!(active.created_at, ActiveValue::NotSet) {
-            active.created_at = ActiveValue::Set(chrono::Utc::now());
+        // Issue #128 (./mod.sdd) : `created_at` appartient au serveur — instant courant à la
+        // création, valeur de la ligne existante à la mise à jour, quelle que soit la valeur
+        // reçue du client.
+        match existing {
+            Some(ligne) => active.created_at = ActiveValue::Set(ligne.created_at),
+            None => active.created_at = ActiveValue::Set(chrono::Utc::now()),
         }
         Ok(active)
     }
@@ -655,5 +667,64 @@ mod tests {
             "colonne draft typée Toolset | null dans la déclaration"
         );
         std::fs::remove_dir_all(&dir).expect("le répertoire de test se nettoie");
+    }
+
+    /// Issue #128 — Scenario « le corps minimal suffit et les dates sont celles du serveur »
+    /// (`./toolset.sdd`) : un corps sans `id`, `created_at` ni colonnes dérivées (`toolset_id`,
+    /// `version`) se désérialise en `Model` et crée ; le même corps portant un `created_at` du
+    /// passé met à jour sans que la date bouge — l'instant de création est celui du hook, la
+    /// valeur du client est ignorée, les colonnes dérivées sont remplies.
+    #[tokio::test]
+    async fn le_corps_minimal_suffit_et_les_dates_sont_celles_du_serveur() {
+        use sea_orm::IntoActiveModel as _;
+        let corps = json!({ "draft": version_json("G_git", "1.0.0") });
+        let modelee: Model = serde_json::from_value(corps.clone()).expect("le corps minimal se désérialise");
+        let rendu = Entity::before_create(&hook_db(), modelee.into_active_model(), &principal())
+            .await
+            .expect("le corps minimal crée");
+        let cree = match rendu.created_at {
+            Set(at) => at,
+            autre => panic!("`created_at` est posé par le serveur : {autre:?}"),
+        };
+        let maintenant = chrono::Utc::now();
+        assert!(
+            cree <= maintenant,
+            "`created_at` ne dépasse pas l'instant : {cree}"
+        );
+        assert!(
+            maintenant.signed_duration_since(cree).num_seconds() < 60,
+            "`created_at` est l'instant de création : {cree}"
+        );
+        assert_eq!(
+            rendu.toolset_id,
+            Set("G_git".to_string()),
+            "colonne dérivée remplie"
+        );
+        assert_eq!(rendu.version, Set("1.0.0".to_string()), "colonne dérivée remplie");
+        let mut corps_avec_date = corps;
+        corps_avec_date["created_at"] = json!("2020-01-01T00:00:00Z");
+        let modelee_avec_date: Model =
+            serde_json::from_value(corps_avec_date).expect("le corps avec une date du passé se désérialise");
+        let existing = Model {
+            id: 1,
+            toolset_id: "G_git".to_string(),
+            version: "1.0.0".to_string(),
+            active: None,
+            draft: Some(version_json("G_git", "1.0.0")),
+            created_at: cree,
+        };
+        let rendu_maj = Entity::before_update(
+            &hook_db(),
+            modelee_avec_date.into_active_model(),
+            &existing,
+            &principal(),
+        )
+        .await
+        .expect("la mise à jour avec le même corps réussit");
+        assert_eq!(
+            rendu_maj.created_at,
+            Set(cree),
+            "`created_at` reste l'instant de création, la valeur du client est ignorée"
+        );
     }
 }

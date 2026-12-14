@@ -53,7 +53,7 @@ Tasks:
     Validé le 2026-12-03 (validator PASS : lecture de `turn` en `Option<i32>` conforme au type migré ; un tour négatif ramené à 0 avec un `warn` sans contenu ; Scenario vert sous SQLite et sous le banc PostgreSQL ; mutation i64 rouge sous PostgreSQL (2 tests) ; audit des lectures entières de `src/lymaille/` sans autre écart ; fmt, test --all-features (2179 ok), clippy --all-features --all-targets et clippy --features lymaille verts ; 18 échecs PostgreSQL restants, tous couverts par P2 (7) et P3 (11)).
   [x] Issue #123 : test d'abord, puis `own_only`.
     Validé 2026-12-13 (validator Sonnet PASS : batterie complète et banc PostgreSQL de la bibliothèque).
-  [ ] Issue #114 : tests d'abord, puis `list_entries`.
+  [x] Issue #114 : tests d'abord, puis `list_entries`. Validé 2026-12-14 (validator PASS, batterie complète et banc PostgreSQL).
 
 Done when:
   Les `Scenario` sont verts sous `lymaille` ; la spec est relue et approuvée avant ./session_index.rs.

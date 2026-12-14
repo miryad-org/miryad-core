@@ -56,7 +56,7 @@ Tasks:
     Validé 2026-11-26 (synthèse validator PASS, case 27 : (1) six allows retirés — registry/defaults/bounds/current, @to_hook_error (hooks hors @cfg(test)), @migrations (assemblage clos, doc réécrite à l'indicatif) — appelants vérifiés au source, aucun @cfg_attr nécessaire ; (2) commentaire @builtin.rs aligné (le test assertait déjà l'absence de citation) ; (3) titre de 200 octets écrit de bout en bout dans « une définition valide s'écrit » après pose de la configuration, titre rendu intact ; (4) canari `"s0"` réellement soumis dans le payload `s0`…`s20`, `MRD-DASHBOARDS-021` conservé ; fmt + tests + clippy `-D warnings` verts sur `dashboards`, `dashboards,lymaille`, défaut, `--all-features`).
   [x] Issue #121 : déclarer `mod owner_migration;` et ré-exporter `pub(crate) use owner_migration::owner_migrations;` ; après ./owner_migration.sdd.
     Validé 2026-12-13 (validator Sonnet PASS : batterie complète et banc PostgreSQL de la bibliothèque).
-  [ ] Issue #115 : ré-exporter `DashboardWriteCheck` à plat ; après ./config.sdd.
+  [x] Issue #115 : ré-exporter `DashboardWriteCheck` à plat ; après ./config.sdd. Validé 2026-12-14 (validator PASS, batterie complète et banc PostgreSQL).
 
 Done when:
   Le témoin compile sous `dashboards`, `dashboards,lymaille` et `--all-features` ; `cargo tree` de non-fuite vert ; la spec est relue et approuvée avant ./mod.rs.

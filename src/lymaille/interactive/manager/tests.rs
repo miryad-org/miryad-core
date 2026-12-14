@@ -577,6 +577,116 @@ async fn setup_work(db: &DatabaseConnection) -> CallerPrincipal {
     alice
 }
 
+/// Toolset de test nommé (version `1.0.0`, source minimale) — fixture des `Scenario` de
+/// l'issue #116 côté gestionnaire.
+fn toolset_de_test(name: &str) -> ::lymaille::Toolset {
+    ::lymaille::Toolset::new(
+        name.to_owned(),
+        format!("the toolset {name}"),
+        Semver::parse("1.0.0").expect("la version de fixture se parse"),
+        "fn ping() { 1 }".to_owned(),
+    )
+    .expect("le toolset de fixture se construit")
+}
+
+/// Toolset déclarant un rôle MCP **requis** — fixture du cas `mcp_failed` de l'issue #124 : le
+/// rôle requis doit être lié à un serveur par le contexte, sinon son montage est refusé.
+fn toolset_avec_role(name: &str, role: &str) -> ::lymaille::Toolset {
+    let toolset = ::lymaille::Toolset::new(
+        name.to_owned(),
+        format!("the toolset {name}"),
+        Semver::parse("1.0.0").expect("la version de fixture se parse"),
+        "fn ping() { 1 }".to_owned(),
+    )
+    .expect("le toolset de fixture se construit");
+    toolset
+        .with_role(::lymaille::RoleDecl::new(role.to_owned(), true))
+        .expect("la déclaration du rôle requis est acceptée")
+}
+
+/// Écrit la version **active** d'un toolset privé au table privée de `owner_id`
+/// (`miryad_lymaille_toolsets`).
+async fn put_toolset_prive_actif(db: &DatabaseConnection, owner_id: i32, toolset: &::lymaille::Toolset) {
+    let active = serde_json::to_value(toolset).expect("l'actif se serialise");
+    let mut insert = Query::insert();
+    insert
+        .into_table(Alias::new("miryad_lymaille_toolsets"))
+        .columns([
+            Alias::new("owner_id"),
+            Alias::new("toolset_id"),
+            Alias::new("version"),
+            Alias::new("active"),
+            Alias::new("draft"),
+            Alias::new("created_at"),
+        ])
+        .values(vec![
+            Expr::val(owner_id),
+            Expr::val(toolset.name()),
+            Expr::val(toolset.version().to_string()),
+            Expr::val(active),
+            Expr::val(serde_json::Value::Null),
+            Expr::val(chrono::Utc::now()),
+        ])
+        .expect("les colonnes et valeurs de fixture correspondent");
+    db.execute(&insert)
+        .await
+        .expect("ligne active de toolset prive inseree");
+}
+
+/// Hôte fixture du `Scenario` de l'issue #116 côté gestionnaire (DSD `DEC-36`) : ajoute `perso`
+/// (trouvable) et `absent` (introuvable) au contexte `c1` pour `alice` seulement.
+struct HoteAjoutePerso;
+
+#[async_trait]
+impl LymailleHost for HoteAjoutePerso {
+    async fn context_toolsets(
+        &self,
+        context: &str,
+        caller: &CallerPrincipal,
+    ) -> Result<Vec<String>, HostError> {
+        if context == "c1" && caller.subject == "alice" {
+            Ok(vec!["perso".to_owned(), "absent".to_owned()])
+        } else {
+            Ok(vec![])
+        }
+    }
+}
+
+/// Hôte fixture des `Scenario` de panne de l'hôte (issue #116, DSD `DEC-36`) côté gestionnaire :
+/// `context_toolsets` échoue d'un `HostError` tant que l'indicateur `panne` est posé, sans ajout
+/// sinon. L'indicateur partageable laisse la même fixture jouer les deux côtés d'un scénario —
+/// ouvert quand l'hôte est sain, en panne après.
+struct HoteToolsetsPanne {
+    panne: std::sync::atomic::AtomicBool,
+}
+
+impl HoteToolsetsPanne {
+    fn new(panne: bool) -> Arc<Self> {
+        Arc::new(Self {
+            panne: std::sync::atomic::AtomicBool::new(panne),
+        })
+    }
+
+    fn set_panne(&self, panne: bool) {
+        self.panne.store(panne, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl LymailleHost for HoteToolsetsPanne {
+    async fn context_toolsets(
+        &self,
+        _context: &str,
+        _caller: &CallerPrincipal,
+    ) -> Result<Vec<String>, HostError> {
+        if self.panne.load(std::sync::atomic::Ordering::SeqCst) {
+            Err(HostError)
+        } else {
+            Ok(vec![])
+        }
+    }
+}
+
 /// Insertion brute d'une définition privée, sans contrôle d'écriture (fixture de test, motif
 /// de `./assemble.rs` : `put_agent` refuse un gabarit invalide).
 async fn inserer_agent_brut(db: &DatabaseConnection, owner_id: i32, definition: &AgentDefinition) {
@@ -801,11 +911,19 @@ async fn un_echec_dassemblage_termine_le_tour_en_echec_visible() {
                 turn,
                 outcome: crate::lymaille::interactive::event::SessionOutcome::Failed,
                 response,
+                code,
             }) => {
                 assert_eq!(*turn, 1, "le rang du tour tente est 1 : {kinds:?}");
                 assert_eq!(
                     response, "session assembly failed",
                     "la reponse est le texte fixe, sans detail d'erreur"
+                );
+                // Amendement du 2026-12-13 (issue #124) : le gabarit de l'agent est une partie de
+                // sa définition — son échec de rendu nomme l'étape `agent_unavailable`.
+                assert_eq!(
+                    code.as_deref(),
+                    Some("agent_unavailable"),
+                    "l'échec de rendu du gabarit nomme son étape : {kinds:?}"
                 );
             }
             autre => panic!("TurnEnded failed attendu en dernier : {autre:?} ({kinds:?})"),
@@ -815,6 +933,470 @@ async fn un_echec_dassemblage_termine_le_tour_en_echec_visible() {
         provider.requests().is_empty(),
         "le fournisseur n'est jamais appele : l'assemblage a echoue"
     );
+}
+
+/// Scenario « l'échec d'assemblage nomme son étape » (issue #124, amendement du 2026-12-13) —
+/// cas **profil** : un agent **sans profil** et un hôte absent (donc sans profil par défaut).
+/// L'assemblage échoue à la résolution du profil ; le `TurnEnded` porte `code:
+/// "profile_missing"` et le texte fixe, le fournisseur n'est jamais appelé.
+#[tokio::test(flavor = "multi_thread")]
+async fn l_echec_d_assemblage_nomme_son_etape_profil() {
+    let db = test_db().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    // Agent SANS profil (pas de `.with_profile`) : `definition.profile()` est `None`.
+    let sans_profil = AgentDefinition::new("dev".to_owned(), AgentKind::Work, "le prompt".to_owned());
+    inserer_agent_brut(&db, alice.user_id, &sans_profil).await;
+    put_type(&db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    inserer_contexte_prive(&db, alice.user_id, "c1", Some("t")).await;
+
+    let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+    // Hôte absent (`None`) : aucun profil par défaut ne peut remplacer celui de l'agent.
+    let manager = SessionManager::new(deps_with(
+        db.clone(),
+        Arc::new(ScriptFactory(Arc::clone(&provider))),
+        None,
+        Limits::default(),
+    ));
+    let handle = manager
+        .open("alice", "c1", None)
+        .await
+        .expect("l'ouverture ne résout pas le profil : la session s'ouvre");
+    let mut sub = manager
+        .subscribe("alice", &handle.id)
+        .await
+        .expect("l'abonnement de la propriétaire réussit");
+    manager
+        .send("alice", &handle.id, "bonjour".to_owned(), None)
+        .await
+        .expect("le tour est lancé");
+    let kinds = drain(&mut sub).await;
+    match kinds.last() {
+        Some(SessionEventKind::TurnEnded {
+            outcome: crate::lymaille::interactive::event::SessionOutcome::Failed,
+            response,
+            code,
+            ..
+        }) => {
+            assert_eq!(
+                response, "session assembly failed",
+                "la réponse est le texte fixe, sans détail d'erreur"
+            );
+            assert_eq!(
+                code.as_deref(),
+                Some("profile_missing"),
+                "l'absence de profil nomme son étape : {kinds:?}"
+            );
+        }
+        autre => panic!("TurnEnded failed attendu en dernier : {autre:?} ({kinds:?})"),
+    }
+    assert!(
+        provider.requests().is_empty(),
+        "le fournisseur n'est jamais appelé : l'assemblage a échoué au profil"
+    );
+}
+
+/// Scenario « l'échec d'assemblage nomme son étape » (issue #124, amendement du 2026-12-13) —
+/// cas **toolset absent** : un contexte liste `G_watch`, actif à l'ouverture (sinon `open`
+/// échoue sur `toolset_versions`), puis **retiré du catalogue** avant le tour. `resolve_scope`
+/// le relit au catalogue et le rend introuvable ; le `TurnEnded` porte `code: "toolset_failed"`.
+/// Fixture sous `workflow` : le type `Toolset` et les fixtures de toolset/contexte à toolsets le
+/// sont dans ce profil.
+#[cfg(feature = "workflow")]
+#[tokio::test(flavor = "multi_thread")]
+async fn l_echec_d_assemblage_nomme_son_etape_toolset() {
+    let db = test_db().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
+    // Toolset `G_watch` ACTIF à l'ouverture.
+    put_active_toolset(&db, &toolset_watch()).await;
+    put_type(&db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    inserer_contexte_prive_avec_toolsets(&db, alice.user_id, "c1", Some("t"), &["G_watch"]).await;
+
+    let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+    let manager = SessionManager::new(deps_with(
+        db.clone(),
+        Arc::new(ScriptFactory(Arc::clone(&provider))),
+        None,
+        Limits::default(),
+    ));
+    let handle = manager
+        .open("alice", "c1", None)
+        .await
+        .expect("le toolset est actif à l'ouverture : la session s'ouvre");
+    // Le toolset devient ABSENT après l'ouverture : `open` a verrouillé ses versions, mais
+    // `resolve_scope` du tour relit `get_active` au catalogue — la colonne `active` à NULL le
+    // rend introuvable (`first_json` rend `None` sur un NULL SQL).
+    let update = Query::update()
+        .table(Alias::new("miryad_lymaille_catalog_toolsets"))
+        .values([(Alias::new("active"), Expr::null())])
+        .and_where(Expr::col(Alias::new("toolset_id")).eq("G_watch"))
+        .to_owned();
+    db.execute(&update)
+        .await
+        .expect("le toolset est désactivé du catalogue");
+
+    let mut sub = manager
+        .subscribe("alice", &handle.id)
+        .await
+        .expect("l'abonnement de la propriétaire réussit");
+    manager
+        .send("alice", &handle.id, "bonjour".to_owned(), None)
+        .await
+        .expect("le tour est lancé");
+    let kinds = drain(&mut sub).await;
+    match kinds.last() {
+        Some(SessionEventKind::TurnEnded {
+            outcome: crate::lymaille::interactive::event::SessionOutcome::Failed,
+            response,
+            code,
+            ..
+        }) => {
+            assert_eq!(
+                response, "session assembly failed",
+                "la réponse est le texte fixe, sans détail d'erreur"
+            );
+            assert_eq!(
+                code.as_deref(),
+                Some("toolset_failed"),
+                "le toolset absent nomme son étape : {kinds:?}"
+            );
+        }
+        autre => panic!("TurnEnded failed attendu en dernier : {autre:?} ({kinds:?})"),
+    }
+}
+
+/// Scenario « l'échec d'assemblage nomme son étape » (issue #124, amendement du 2026-12-13) —
+/// cas **provider** : un agent porteur d'un profil dont le provider n'existe pas au catalogue.
+/// Le profil se résout, le provider est introuvable ; le `TurnEnded` porte `code:
+/// "provider_unavailable"` et le texte fixe, le fournisseur n'est jamais appelé.
+#[tokio::test(flavor = "multi_thread")]
+async fn l_echec_d_assemblage_nomme_son_etape_provider() {
+    let db = test_db().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    // Profil « p2 » écrit par `root` : il existe (avec sa taille de contexte, sinon la
+    // résolution échouerait avant le provider), mais son provider « inconnu » n'est jamais
+    // écrit au catalogue.
+    let stores_root = LymailleStores::new(db.clone(), "root".to_owned());
+    stores_root
+        .profiles()
+        .put_profile(
+            &ModelProfile::new("p2".to_owned(), "inconnu".to_owned(), "qwen-test".to_owned())
+                .with_context_size(262_144),
+        )
+        .await
+        .expect("l'admin écrit le profil orphelin");
+    let orphelin = AgentDefinition::new("dev".to_owned(), AgentKind::Work, "le prompt".to_owned())
+        .with_profile("p2".to_owned());
+    inserer_agent_brut(&db, alice.user_id, &orphelin).await;
+    put_type(&db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    inserer_contexte_prive(&db, alice.user_id, "c1", Some("t")).await;
+
+    let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+    let manager = SessionManager::new(deps_with(
+        db.clone(),
+        Arc::new(ScriptFactory(Arc::clone(&provider))),
+        None,
+        Limits::default(),
+    ));
+    let handle = manager
+        .open("alice", "c1", None)
+        .await
+        .expect("l'ouverture ne résout pas le provider : la session s'ouvre");
+    let mut sub = manager
+        .subscribe("alice", &handle.id)
+        .await
+        .expect("l'abonnement de la propriétaire réussit");
+    manager
+        .send("alice", &handle.id, "bonjour".to_owned(), None)
+        .await
+        .expect("le tour est lancé");
+    let kinds = drain(&mut sub).await;
+    match kinds.last() {
+        Some(SessionEventKind::TurnEnded {
+            outcome: crate::lymaille::interactive::event::SessionOutcome::Failed,
+            response,
+            code,
+            ..
+        }) => {
+            assert_eq!(
+                response, "session assembly failed",
+                "la réponse est le texte fixe, sans détail d'erreur"
+            );
+            assert_eq!(
+                code.as_deref(),
+                Some("provider_unavailable"),
+                "le provider introuvable nomme son étape : {kinds:?}"
+            );
+        }
+        autre => panic!("TurnEnded failed attendu en dernier : {autre:?} ({kinds:?})"),
+    }
+    assert!(
+        provider.requests().is_empty(),
+        "le fournisseur n'est jamais appelé : l'assemblage a échoué au provider"
+    );
+}
+
+/// Scenario « l'échec d'assemblage nomme son étape » (issue #124, amendement du 2026-12-13) —
+/// cas **interne** : la table des profils disparaît après l'ouverture, la résolution du profil
+/// du tour échoue d'une panne de store. Une panne n'est ni un profil « absent », ni « inconnu »,
+/// ni « sans défaut » — elle nomme `internal`, jamais `profile_missing`.
+#[tokio::test(flavor = "multi_thread")]
+async fn l_echec_d_assemblage_nomme_son_etape_interne() {
+    let db = test_db().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
+    put_type(&db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    inserer_contexte_prive(&db, alice.user_id, "c1", Some("t")).await;
+
+    let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+    let manager = SessionManager::new(deps_with(
+        db.clone(),
+        Arc::new(ScriptFactory(Arc::clone(&provider))),
+        None,
+        Limits::default(),
+    ));
+    let handle = manager
+        .open("alice", "c1", None)
+        .await
+        .expect("l'ouverture ne résout pas le profil : la session s'ouvre");
+    // La table des profils disparaît : `open` a verrouillé ses versions de toolsets sans jamais
+    // lire les profils ; le tour les relit et échoue d'une panne de store.
+    db.execute_unprepared("DROP TABLE miryad_lymaille_profiles")
+        .await
+        .expect("la table des profils est déposée");
+    let mut sub = manager
+        .subscribe("alice", &handle.id)
+        .await
+        .expect("l'abonnement de la propriétaire réussit");
+    manager
+        .send("alice", &handle.id, "bonjour".to_owned(), None)
+        .await
+        .expect("le tour est lancé");
+    let kinds = drain(&mut sub).await;
+    match kinds.last() {
+        Some(SessionEventKind::TurnEnded {
+            outcome: crate::lymaille::interactive::event::SessionOutcome::Failed,
+            response,
+            code,
+            ..
+        }) => {
+            assert_eq!(
+                response, "session assembly failed",
+                "la réponse est le texte fixe, sans détail d'erreur"
+            );
+            assert_eq!(
+                code.as_deref(),
+                Some("internal"),
+                "une panne de store n'est pas un profil absent : {kinds:?}"
+            );
+        }
+        autre => panic!("TurnEnded failed attendu en dernier : {autre:?} ({kinds:?})"),
+    }
+    assert!(
+        provider.requests().is_empty(),
+        "le fournisseur n'est jamais appelé : l'assemblage a échoué au profil"
+    );
+}
+
+/// Scenario « l'échec d'assemblage nomme son étape » (issue #124, amendement du 2026-12-13) —
+/// cas **mcp** : un toolset déclare le rôle requis `srv` et le contexte ne lie aucun serveur à
+/// ce rôle — le montage le refuse (`Forbidden("mcp server unavailable")`), le rôle **requis**
+/// fait échouer la session ; le `TurnEnded` porte `code: "mcp_failed"` et le texte fixe, le
+/// fournisseur n'est jamais appelé et aucun connecteur n'est créé.
+#[tokio::test(flavor = "multi_thread")]
+async fn l_echec_d_assemblage_nomme_son_etape_mcp() {
+    let db = test_db().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
+    // Toolset privé déclarant le rôle requis `srv` (aucune dépendance).
+    put_toolset_prive_actif(&db, alice.user_id, &toolset_avec_role("srv_outil", "srv")).await;
+    put_type(&db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    inserer_contexte_prive_avec_toolsets(&db, alice.user_id, "c1", Some("t"), &["srv_outil"]).await;
+
+    let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+    let manager = SessionManager::new(deps_with(
+        db.clone(),
+        Arc::new(ScriptFactory(Arc::clone(&provider))),
+        None,
+        Limits::default(),
+    ));
+    let handle = manager
+        .open("alice", "c1", None)
+        .await
+        .expect("l'ouverture ne monte aucun rôle : la session s'ouvre");
+    let mut sub = manager
+        .subscribe("alice", &handle.id)
+        .await
+        .expect("l'abonnement de la propriétaire réussit");
+    manager
+        .send("alice", &handle.id, "bonjour".to_owned(), None)
+        .await
+        .expect("le tour est lancé");
+    let kinds = drain(&mut sub).await;
+    match kinds.last() {
+        Some(SessionEventKind::TurnEnded {
+            outcome: crate::lymaille::interactive::event::SessionOutcome::Failed,
+            response,
+            code,
+            ..
+        }) => {
+            assert_eq!(
+                response, "session assembly failed",
+                "la réponse est le texte fixe, sans détail d'erreur"
+            );
+            assert_eq!(
+                code.as_deref(),
+                Some("mcp_failed"),
+                "le rôle requis refusé nomme son étape : {kinds:?}"
+            );
+        }
+        autre => panic!("TurnEnded failed attendu en dernier : {autre:?} ({kinds:?})"),
+    }
+    assert!(
+        provider.requests().is_empty(),
+        "le fournisseur n'est jamais appelé : l'assemblage a échoué au rôle MCP"
+    );
+}
+
+/// Issue #116 (DSD `DEC-36`), panne de l'hôte côté gestionnaire : `open` sème les versions des
+/// toolsets depuis la même liste complétée que l'assemblage — l'hôte en panne, l'ouverture
+/// échoue d'un `Store` à message fixe, sans jamais semer de session.
+#[tokio::test(flavor = "multi_thread")]
+async fn une_panne_de_lhote_echoue_louverture() {
+    let db = test_db().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
+    put_type(&db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    inserer_contexte_prive(&db, alice.user_id, "c1", Some("t")).await;
+    let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+    // Hôte en panne dès le départ : `context_toolsets` échoue.
+    let hote = HoteToolsetsPanne::new(true);
+    let manager = SessionManager::new(deps_with(
+        db.clone(),
+        Arc::new(ScriptFactory(Arc::clone(&provider))),
+        Some(Arc::clone(&hote) as SharedHost),
+        Limits::default(),
+    ));
+
+    let refus = manager
+        .open("alice", "c1", None)
+        .await
+        .expect_err("l'hôte est en panne : l'ouverture échoue");
+    match refus {
+        crate::lymaille::error::LymailleError::Store(message) => {
+            assert_eq!(
+                message, "host context toolsets failed",
+                "la panne est un message fixe, sans le contexte ni l'appelant : {message}"
+            );
+        }
+        autre => panic!("`Store` attendue, obtenu : {autre:?}"),
+    }
+}
+
+/// Issue #116 (DSD `DEC-36`), panne de l'hôte côté gestionnaire : la session s'ouvre hôte sain,
+/// l'hôte tombe ensuite — le tour échoue à l'assemblage (`resolve_scope` ne complète pas le
+/// contexte stocké) et le `TurnEnded` porte `toolset_failed` et le texte fixe.
+#[tokio::test(flavor = "multi_thread")]
+async fn une_panne_de_lhote_echoue_le_tour() {
+    let db = test_db().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
+    put_type(&db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    inserer_contexte_prive(&db, alice.user_id, "c1", Some("t")).await;
+    let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+    // Hôte sain à l'ouverture, en panne au tour.
+    let hote = HoteToolsetsPanne::new(false);
+    let manager = SessionManager::new(deps_with(
+        db.clone(),
+        Arc::new(ScriptFactory(Arc::clone(&provider))),
+        Some(Arc::clone(&hote) as SharedHost),
+        Limits::default(),
+    ));
+    let handle = manager
+        .open("alice", "c1", None)
+        .await
+        .expect("l'hôte est sain à l'ouverture : la session s'ouvre");
+    hote.set_panne(true);
+    let mut sub = manager
+        .subscribe("alice", &handle.id)
+        .await
+        .expect("l'abonnement de la propriétaire réussit");
+    manager
+        .send("alice", &handle.id, "bonjour".to_owned(), None)
+        .await
+        .expect("le tour est lancé");
+    let kinds = drain(&mut sub).await;
+    match kinds.last() {
+        Some(SessionEventKind::TurnEnded {
+            outcome: crate::lymaille::interactive::event::SessionOutcome::Failed,
+            response,
+            code,
+            ..
+        }) => {
+            assert_eq!(
+                response, "session assembly failed",
+                "la réponse est le texte fixe, sans détail d'erreur"
+            );
+            assert_eq!(
+                code.as_deref(),
+                Some("toolset_failed"),
+                "la panne de l'hôte nomme son étape : {kinds:?}"
+            );
+        }
+        autre => panic!("TurnEnded failed attendu en dernier : {autre:?} ({kinds:?})"),
+    }
+    assert!(
+        provider.requests().is_empty(),
+        "le fournisseur n'est jamais appelé : le tour a échoué à l'assemblage"
+    );
+}
+
+/// Issue #116 (DSD `DEC-36`), panne de l'hôte côté gestionnaire : la session s'ouvre hôte sain,
+/// est fermée, l'hôte tombe — la reprise, qui ré-assemble la session, échoue d'un `Store` à
+/// message fixe.
+#[tokio::test(flavor = "multi_thread")]
+async fn une_panne_de_lhote_echoue_la_reprise() {
+    let db = test_db().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
+    put_type(&db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    inserer_contexte_prive(&db, alice.user_id, "c1", Some("t")).await;
+    let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+    let hote = HoteToolsetsPanne::new(false);
+    let manager = SessionManager::new(deps_with(
+        db.clone(),
+        Arc::new(ScriptFactory(Arc::clone(&provider))),
+        Some(Arc::clone(&hote) as SharedHost),
+        Limits::default(),
+    ));
+    let handle = manager
+        .open("alice", "c1", None)
+        .await
+        .expect("l'hôte est sain à l'ouverture : la session s'ouvre");
+    manager.close("alice", &handle.id).await;
+    hote.set_panne(true);
+
+    let refus = manager
+        .resume("alice", &handle.id)
+        .await
+        .expect_err("l'hôte est en panne : la reprise échoue");
+    match refus {
+        crate::lymaille::error::LymailleError::Store(message) => {
+            assert_eq!(
+                message, "host context toolsets failed",
+                "la panne est un message fixe, sans le contexte ni l'appelant : {message}"
+            );
+        }
+        autre => panic!("`Store` attendue, obtenu : {autre:?}"),
+    }
 }
 
 /// Scenario « un second tour est refusé » : `Conflict("turn active")` pendant que le premier
@@ -1482,6 +2064,55 @@ async fn un_contexte_cree_par_le_crud_souvre() {
     }
 }
 
+/// `Scenario` de l'issue #116 côté gestionnaire (DSD `DEC-36`) : la reprise (contrôle des versions
+/// de toolsets à l'ouverture) lit la même liste complétée que l'assemblage — l'hôte ajoute `perso`
+/// (trouvable) et `absent` (introuvable) au contexte `c1` pour `alice` ; l'ouverture sème les
+/// versions de `base` (listé par le contexte) et `perso` (ajouté par l'hôte), `absent` n'entre dans
+/// aucune version.
+#[tokio::test(flavor = "multi_thread")]
+async fn louverture_seme_les_versions_de_la_liste_completee() {
+    let db = test_db().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
+    put_type(&db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    put_toolset_prive_actif(&db, alice.user_id, &toolset_de_test("base")).await;
+    put_toolset_prive_actif(&db, alice.user_id, &toolset_de_test("perso")).await;
+    inserer_contexte_prive_avec_toolsets(&db, alice.user_id, "c1", Some("t"), &["base"]).await;
+    let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+    let manager = SessionManager::new(deps_with(
+        db.clone(),
+        Arc::new(ScriptFactory(provider)),
+        Some(Arc::new(HoteAjoutePerso) as SharedHost),
+        Limits::default(),
+    ));
+
+    let handle = manager
+        .open("alice", "c1", None)
+        .await
+        .expect("la session s'ouvre sur le contexte complété");
+    let stores = LymailleStores::new(db.clone(), "alice".to_owned());
+    let etat = stores
+        .sessions()
+        .load(&handle.id)
+        .await
+        .expect("l'état de session se relit")
+        .expect("l'état de session existe");
+    let versions = etat.toolset_versions();
+    assert!(
+        versions.contains_key("base"),
+        "la version du toolset listé par le contexte est semée : {versions:?}"
+    );
+    assert!(
+        versions.contains_key("perso"),
+        "la version du toolset ajouté par l'hôte est semée : {versions:?}"
+    );
+    assert!(
+        !versions.contains_key("absent"),
+        "un nom ajouté introuvable n'entre dans aucune version : {versions:?}"
+    );
+}
+
 /// Scenario « un contexte hôte exige un agent de travail explicite » : les trois volets de
 /// l'arbitrage hôte (`H_…` sans type, agent obligatoire, nature `Work` seulement).
 #[tokio::test(flavor = "multi_thread")]
@@ -1591,46 +2222,29 @@ async fn le_contexte_de_la_session_est_immuable() {
     assert_eq!(repris.context, "c1", "la reprise rend le contexte persiste");
 }
 
-/// Scenario « plafond de sessions ouvertes » : `max_open_per_user = 2`, la troisième d'un
-/// non admin est refusée ; l'admin y parvient.
+/// Scenario « aucune limite au nombre de sessions ouvertes » (issue #126, DSD `DEC-37`) :
+/// vingt sessions ouvertes par un non-admin, puis une twenty-first — elle est ouverte.
 #[tokio::test(flavor = "multi_thread")]
-async fn plafond_de_sessions_ouvertes() {
+async fn aucune_limite_au_nombre_de_sessions_ouvertes() {
     let db = test_db().await;
-    wire_catalog(&db).await;
-    let alice = compte(&db, "alice", false).await;
-    put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
-    put_type(&db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
-    inserer_contexte_prive(&db, alice.user_id, "c1", Some("t")).await;
-    let root = compte(&db, "root", true).await;
-    put_agent(&db, &root, &agent("dev", AgentKind::Work)).await;
-    inserer_contexte_prive(&db, root.user_id, "c1", Some("t")).await;
-
+    setup_work(&db).await;
     let provider = Arc::new(ScriptedProvider::new(Vec::new()));
     let manager = SessionManager::new(deps_with(
         db.clone(),
         Arc::new(ScriptFactory(Arc::clone(&provider))),
         None,
-        Limits {
-            max_open_per_user: 2,
-            ..Limits::default()
-        },
+        Limits::default(),
     ));
-    manager.open("alice", "c1", None).await.expect("premiere session");
-    manager.open("alice", "c1", None).await.expect("seconde session");
-    let refus = manager
-        .open("alice", "c1", None)
-        .await
-        .expect_err("le plafond s'applique");
-    match refus {
-        crate::lymaille::error::LymailleError::Forbidden(message) => {
-            assert_eq!(message, "too many open sessions", "le refus nomme le plafond");
-        }
-        autre => panic!("un `Forbidden` est attendu, obtenu : {autre:?}"),
+    for index in 0..20 {
+        manager
+            .open("alice", "c1", None)
+            .await
+            .unwrap_or_else(|error| panic!("la session {index} s'ouvre : {error:?}"));
     }
     manager
-        .open("root", "c1", None)
+        .open("alice", "c1", None)
         .await
-        .expect("l'admin est exempte du plafond");
+        .expect("la vingt-et-unieme session s'ouvre : aucun plafond");
 }
 
 /// Scenario « le jeton n'est jamais persisté » : ni l'état sauvegardé, ni les événements ne
@@ -2536,7 +3150,6 @@ async fn put_active_toolset(db: &DatabaseConnection, toolset: &Toolset) {
 
 /// Ligne de contexte privé `(owner, name)` de type `context_type` listant `toolsets`
 /// (DEC-32 : la liste du contexte est la source des toolsets de la session).
-#[cfg(feature = "workflow")]
 async fn inserer_contexte_prive_avec_toolsets(
     db: &DatabaseConnection,
     owner_id: i32,
@@ -2741,7 +3354,6 @@ async fn une_session_epinglee_n_est_pas_dechargee_par_l_inactivite() {
     ]));
     let limites = Limits {
         idle_ttl: Duration::from_secs(60),
-        ..Limits::default()
     };
     let brute = Arc::clone(&horloge);
     let clock: Arc<dyn Clock> = brute;
@@ -2826,7 +3438,6 @@ async fn le_plafond_d_epinglage_refuse_sans_rien_casser() {
     ]));
     let limites = Limits {
         idle_ttl: Duration::from_secs(60),
-        ..Limits::default()
     };
     let brute = Arc::clone(&horloge);
     let clock: Arc<dyn Clock> = brute;
@@ -3133,7 +3744,6 @@ async fn tick_once_n_avance_que_les_pilotes_epingles() {
     ]));
     let limites = Limits {
         idle_ttl: Duration::from_secs(60),
-        ..Limits::default()
     };
     let brute = Arc::clone(&horloge);
     let clock: Arc<dyn Clock> = brute;
@@ -4035,8 +4645,17 @@ async fn un_watcher_d_une_session_epinglee_relance_le_tour_de_l_agent() {
     );
     // Ni la tâche du run ni son résultat n'apparaissent dans le flux : chaque événement reçu
     // est sérialisé et vérifié — `RunEnded` ne porte que l'identifiant du run et sa classe.
+    // L'événement `script` est excepté de son **seul** champ `script` : l'amendement 2026-12-13
+    // (issue #125, ./event.sdd) porte le source exécuté, qui contient la tâche en argument
+    // littéral de `G_h9::lancer` ; ce champ est vidé avant vérification, et `result` et `error`
+    // du même événement restent contrôlés contre la tâche et son résultat. Les événements de
+    // délégation restent, eux, sans tâche ni résultat.
     for evenement in &recus {
-        let rendu = serde_json::to_string(evenement).expect("l'evenement se serialise");
+        let mut evenement = evenement.clone();
+        if let SessionEventKind::Script { script, .. } = &mut evenement.kind {
+            *script = String::new();
+        }
+        let rendu = serde_json::to_string(&evenement).expect("l'evenement se serialise");
         assert!(
             !rendu.contains(TACHE) && !rendu.contains(RAPPORT),
             "ni la tache du run ni son resultat ne paraissent dans le flux : {rendu}"

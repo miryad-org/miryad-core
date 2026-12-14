@@ -65,7 +65,7 @@ Tasks:
     - Arbitré par le développeur principal le 2026-11-22 : les 10 warnings résiduels sont soldés par des cycles I8 dans ./../workflow/client.sdd, ./../workflow/durable.sdd et ./turn_lock.sdd ; la clause « sans warning » se prouve quand les trois sont `[x]`. Constat d'origine : « `cargo doc --all-features --no-deps` sans warning » n'est pas atteignable par cette seule case — 10 warnings
       résiduels hors périmètre : ./../workflow/client.rs ×5 (lien `../../tests/workflow_restate.rs`), ./../workflow/durable.rs ×2
       (`AWAKEABLE_TIMEOUT_MESSAGE`) + un lien `EventRelay`, ./../turn_lock.rs ×2 (`HEARTBEAT_MIN`/`MAX`). `[!]` ouverts chez ces specs.
-  [ ] Issue #128 : les dix specs filles ; un test moteur par ressource crée et met à jour avec le corps minimal.
+  [x] Issue #128 : les dix specs filles ; un test moteur par ressource crée et met à jour avec le corps minimal. Validé 2026-12-14 (validator PASS, batterie complète et banc PostgreSQL).
 
 Done when:
   Les `Scenario` sont verts ; la spec est relue et approuvée avant ./mod.rs.

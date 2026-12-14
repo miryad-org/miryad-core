@@ -780,6 +780,8 @@ mod tests {
                 at: now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
                 kind: SessionEventKind::Script {
                     agent: "agent".to_owned(),
+                    script: String::new(),
+                    script_truncated: false,
                     duration_ms: 12,
                     result: "résultat masqué".to_owned(),
                     truncated: false,

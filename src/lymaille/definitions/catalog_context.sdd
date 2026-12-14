@@ -73,7 +73,7 @@ Tasks:
     à la forme déclarée, JSON de la déclaration accepté par la crate), puis ./catalog_context.rs.
   [x] Issue #73 — colonnes de provenance (`managed_*`) sur `Model` et hooks (valeurs reçues ignorées, valeurs de la ligne préservées), arbitré le 2026-11-13, voir ./../store/mod.sdd. Spec d'abord, tests d'abord, puis ./catalog_context.rs. Après ./../migration.sdd et la tâche #74 ci-dessus.
     Validé 2026-11-15 (batterie complète verte — hors `lymaille-pg`, feature non déclarée, tâche #81 lot 2 ; relecture `spec-dd` + batterie tenue par le primary). Colonnes `managed_*` sur le `Model`, hooks : `None` à la création (valeurs reçues ignorées), valeurs de `existing` à la mise à jour ; Scenario « la provenance n'est pas écrite par le CRUD » verrouillé par test.
-  [ ] Issue #128 : défauts serde et `created_at` du serveur ; test d'abord.
+  [x] Issue #128 : défauts serde et `created_at` du serveur ; test d'abord. Validé 2026-12-14 (validator PASS, batterie complète et banc PostgreSQL).
 
 Done when:
   Les `Scenario` sont verts sous `lymaille` ; la spec est relue et approuvée avant ./catalog_context.rs.

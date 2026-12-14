@@ -86,6 +86,101 @@ impl SeaSessionIndex {
             .await
             .map_err(|err| SessionError::Store(err.to_string()))
     }
+
+    /// Les sessions retenues par `filter` avec leur contexte et leur date de dernière activité
+    /// (`./session_index.sdd`, amendement du 2026-12-13, issue #114) : le filtre `context`
+    /// (égalité exacte sur le `toolset_context` de l'état) s'applique **avec** les filtres d'agent
+    /// et de revue, **avant** la limite. [`list`](SessionIndex::list) s'appuie sur elle sans
+    /// filtre de contexte.
+    pub(crate) async fn list_entries(
+        &self,
+        filter: &SessionFilter,
+        context: Option<&str>,
+    ) -> SessionResult<Vec<ListedSession>> {
+        let caller = self.principal().await?;
+        let mut select = Query::select();
+        select
+            .columns([
+                Alias::new("session_id"),
+                Alias::new("state"),
+                Alias::new("updated_at"),
+            ])
+            .from(Alias::new(SESSIONS_TABLE));
+        // Cloisonnement : `WHERE subject = ?` sauf pour un admin (relu en base à cet appel) —
+        // sauf si l'index est restreint par `own_only()` (issue #123) : un admin filtre alors sur
+        // son `subject` aussi, le filtre s'appliquant avant la limite.
+        if !caller.is_admin || self.own_only {
+            select.and_where(Expr::col(Alias::new("subject")).eq(self.subject.as_str()));
+        }
+        // La nature est une colonne dérivée (./session.rs) ; l'agent, le drapeau de revue et le
+        // contexte ne le sont pas — leurs filtres s'appliquent après lecture de l'état, la limite
+        // s'appliquant au résultat filtré (`./session_index.sdd`).
+        if let Some(kind) = filter.kind() {
+            select.and_where(Expr::col(Alias::new("kind")).eq(kind_text(kind)?));
+        }
+        select.order_by(Alias::new("updated_at"), Order::Desc);
+        let rows = self
+            .db
+            .query_all(&select)
+            .await
+            .map_err(|err| SessionError::Store(db_text(&err)))?;
+        let limit = filter.limit().unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
+        let mut entries: Vec<ListedSession> = Vec::new();
+        for row in rows {
+            if entries.len() >= limit {
+                break;
+            }
+            let text: String = row
+                .try_get("", "state")
+                .map_err(|err| SessionError::Store(db_text(&err)))?;
+            let Ok(state) = SessionState::from_json(&text) else {
+                // Une ligne d'état illisible est ignorée, jamais l'échec de la liste : la trace
+                // ne cite ni la session ni le contenu (../error.sdd).
+                tracing::warn!("lymaille session index: unreadable session state, row skipped");
+                continue;
+            };
+            if filter.agent().is_some_and(|agent| state.agent().name() != agent) {
+                continue;
+            }
+            if filter.review_requested()
+                && !matches!(review_state(state.labels()), Some(ReviewState::Requested(_)))
+            {
+                continue;
+            }
+            // Filtre de contexte (égalité exacte), avant la limite (issue #114).
+            if context.is_some_and(|contexte| state.toolset_context() != contexte) {
+                continue;
+            }
+            let session_text: String = row
+                .try_get("", "session_id")
+                .map_err(|err| SessionError::Store(db_text(&err)))?;
+            let Some(id) = SessionId::new(session_text) else {
+                tracing::warn!("lymaille session index: empty session identifier, row skipped");
+                continue;
+            };
+            let updated_at: chrono::DateTime<chrono::Utc> = row
+                .try_get("", "updated_at")
+                .map_err(|err| SessionError::Store(db_text(&err)))?;
+            entries.push(ListedSession {
+                id,
+                context: state.toolset_context().to_owned(),
+                updated_at,
+            });
+        }
+        Ok(entries)
+    }
+}
+
+/// Une session listée avec son contexte et sa date de dernière activité (`./session_index.sdd`,
+/// amendement du 2026-12-13, issue #114).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ListedSession {
+    /// Identifiant de la session.
+    pub(crate) id: SessionId,
+    /// Contexte de la session (lu dans l'état — `toolset_context`) ; vide sans contexte.
+    pub(crate) context: String,
+    /// Dernière activité — colonne `updated_at` de la ligne.
+    pub(crate) updated_at: chrono::DateTime<chrono::Utc>,
 }
 
 /// Nature d'un filtre en texte de colonne — même dérivation que `kind_text` de ./session.rs
@@ -116,62 +211,11 @@ fn error_class(text: Option<&str>) -> ScriptErrorClass {
 
 impl SessionIndex for SeaSessionIndex {
     async fn list(&self, filter: &SessionFilter) -> SessionResult<Vec<SessionId>> {
-        let caller = self.principal().await?;
-        let mut select = Query::select();
-        select
-            .columns([Alias::new("session_id"), Alias::new("state")])
-            .from(Alias::new(SESSIONS_TABLE));
-        // Cloisonnement : `WHERE subject = ?` sauf pour un admin (relu en base à cet appel) —
-        // sauf si l'index est restreint par `own_only()` (issue #123) : un admin filtre alors sur
-        // son `subject` aussi, le filtre s'appliquant avant la limite.
-        if !caller.is_admin || self.own_only {
-            select.and_where(Expr::col(Alias::new("subject")).eq(self.subject.as_str()));
-        }
-        // La nature est une colonne dérivée (./session.rs) ; l'agent et le drapeau de revue ne le
-        // sont pas — leur filtre s'applique après lecture de l'état, la limite s'appliquant au
-        // résultat filtré (`./session_index.sdd`).
-        if let Some(kind) = filter.kind() {
-            select.and_where(Expr::col(Alias::new("kind")).eq(kind_text(kind)?));
-        }
-        select.order_by(Alias::new("updated_at"), Order::Desc);
-        let rows = self
-            .db
-            .query_all(&select)
+        // Issue #114 : `list` s'appuie sur `list_entries` sans filtre de contexte — les
+        // identifiants rendus sont inchangés (tri du plus récent au plus ancien).
+        self.list_entries(filter, None)
             .await
-            .map_err(|err| SessionError::Store(db_text(&err)))?;
-        let limit = filter.limit().unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
-        let mut ids: Vec<SessionId> = Vec::new();
-        for row in rows {
-            if ids.len() >= limit {
-                break;
-            }
-            let text: String = row
-                .try_get("", "state")
-                .map_err(|err| SessionError::Store(db_text(&err)))?;
-            let Ok(state) = SessionState::from_json(&text) else {
-                // Une ligne d'état illisible est ignorée, jamais l'échec de la liste : la trace
-                // ne cite ni la session ni le contenu (../error.sdd).
-                tracing::warn!("lymaille session index: unreadable session state, row skipped");
-                continue;
-            };
-            if filter.agent().is_some_and(|agent| state.agent().name() != agent) {
-                continue;
-            }
-            if filter.review_requested()
-                && !matches!(review_state(state.labels()), Some(ReviewState::Requested(_)))
-            {
-                continue;
-            }
-            let session_text: String = row
-                .try_get("", "session_id")
-                .map_err(|err| SessionError::Store(db_text(&err)))?;
-            let Some(id) = SessionId::new(session_text) else {
-                tracing::warn!("lymaille session index: empty session identifier, row skipped");
-                continue;
-            };
-            ids.push(id);
-        }
-        Ok(ids)
+            .map(|entries| entries.into_iter().map(|entry| entry.id).collect())
     }
 
     async fn script_errors(&self, id: &SessionId) -> SessionResult<Vec<ScriptError>> {
@@ -285,6 +329,33 @@ mod tests {
         .expect("ligne de session de test insérée");
     }
 
+    /// Ligne de session portant un `toolset_context` (issue #114) — le contexte lu par
+    /// `list_entries` dans l'état.
+    async fn insert_session_avec_contexte(
+        db: &DatabaseConnection,
+        subject: &str,
+        id: &str,
+        kind: &str,
+        at: &str,
+        contexte: &str,
+    ) {
+        let state = json!({
+            "id": id,
+            "agent": { "name": if kind == "config" { "cfg" } else { "main" }, "fingerprint": "sha-1" },
+            "format": { "major": 1, "minor": 0 },
+            "toolset_context": contexte,
+            "history": [{ "role": "user", "content": "hello" }],
+        })
+        .to_string();
+        db.execute_unprepared(&format!(
+            "INSERT INTO miryad_lymaille_sessions (subject, session_id, kind, state, updated_at) \
+             VALUES ('{subject}', '{id}', '{kind}', '{}', '{at}')",
+            state.replace('\'', "''")
+        ))
+        .await
+        .expect("ligne de session avec contexte insérée");
+    }
+
     /// `Scenario` « un utilisateur ne liste que ses sessions » : des sessions d'`alice` et de
     /// `bob` ; la liste d'`alice` sans filtre ne rend que ses identifiants.
     #[tokio::test]
@@ -304,6 +375,54 @@ mod tests {
             listed,
             vec![session("s-a2"), session("s-a1")],
             "uniquement ses identifiants, triés du plus récent"
+        );
+    }
+
+    /// Scenario « la liste se filtre par contexte avant la limite » (issue #114) : trois
+    /// sessions, la plus ancienne sur `H_project_a`, les autres sur `G_home`. Avec le contexte
+    /// `H_project_a` et la limite 1, la session de `H_project_a` est rendue avec son contexte et
+    /// sa date — le filtre s'applique **avant** la limite (sans lui, la limite 1 rendrait la plus
+    /// récente `G_home`).
+    #[tokio::test]
+    async fn la_liste_se_filtre_par_contexte_avant_la_limite() {
+        let db = test_db().await;
+        user(&db, "alice", false).await;
+        insert_session_avec_contexte(
+            &db,
+            "alice",
+            "s-old",
+            "work",
+            "2026-11-01T00:00:01Z",
+            "H_project_a",
+        )
+        .await;
+        insert_session_avec_contexte(&db, "alice", "s-mid", "work", "2026-11-01T00:00:02Z", "G_home").await;
+        insert_session_avec_contexte(&db, "alice", "s-new", "work", "2026-11-01T00:00:03Z", "G_home").await;
+
+        let entries = index(&db, "alice")
+            .list_entries(&SessionFilter::new().with_limit(1), Some("H_project_a"))
+            .await
+            .expect("la liste filtrée réussit");
+        assert_eq!(
+            entries.len(),
+            1,
+            "la limite porte après le filtre de contexte : seule la session H_project_a"
+        );
+        assert_eq!(
+            entries[0].id,
+            session("s-old"),
+            "la session la plus ancienne, seule du contexte filtré"
+        );
+        assert_eq!(
+            entries[0].context, "H_project_a",
+            "le contexte de la session est rendu"
+        );
+        assert_eq!(
+            entries[0].updated_at,
+            chrono::DateTime::parse_from_rfc3339("2026-11-01T00:00:01Z")
+                .expect("un horodatage figé est en RFC 3339")
+                .with_timezone(&chrono::Utc),
+            "la date de dernière activité est lue de la ligne"
         );
     }
 

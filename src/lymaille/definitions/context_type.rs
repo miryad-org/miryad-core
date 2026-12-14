@@ -45,15 +45,20 @@ const GRANTS_FORME: &str =
 #[ts(rename = "ContextTypeModel")]
 #[sea_orm(table_name = "miryad_lymaille_catalog_context_types")]
 pub struct Model {
-    /// Clé primaire entière auto-incrémentée (convention `miryad_*` de la crate).
+    /// Clé primaire entière auto-incrémentée (convention `miryad_*` de la crate). Facultative
+    /// dans le corps (issue #128, ./mod.sdd).
     #[sea_orm(primary_key)]
+    #[serde(default)]
     pub id: i32,
     /// Identifiant du type de contexte (grammaire `lymaille` 0.2.0 `[A-Za-z0-9_-]+`, préfixe `G_`
     /// du catalogue — arbitrage du 2026-11-05), copie dérivée du `name` de ses versions par les
     /// hooks — libellé de la ressource, unique au catalogue (contrainte de la migration).
+    /// Facultative dans le corps (issue #128).
+    #[serde(default)]
     pub name: String,
     /// Version sémantique de la version active (à défaut du brouillon), copie dérivée par les
-    /// hooks.
+    /// hooks. Facultative dans le corps (issue #128).
+    #[serde(default)]
     pub version: String,
     /// Ensemble des agents autorisés à l'ouverture, tableau JSON d'identifiants (DSD `DEC-28`) :
     /// colonne miryad-core des champs du type — depuis `lymaille` 0.2.0 le
@@ -69,7 +74,9 @@ pub struct Model {
     /// de modules d'hôte que le `script_runner` peut monter. Validé en forme par les hooks — les
     /// toolsets sont relus en base par la connexion du hook, les noms de module ne sont PAS
     /// vérifiés ici (le registre `HostModules` est hors de portée d'un hook, la vérification a
-    /// lieu à l'exécution, `../script_runner.sdd`).
+    /// lieu à l'exécution, `../script_runner.sdd`). Facultative dans le corps (issue #128) :
+    /// absente, la colonne vaut les listes vides — la même forme que pose la migration.
+    #[serde(default = "script_grants_vides")]
     #[schema(value_type = Object)]
     #[ts(type = "{ toolsets: string[]; modules: string[] }")]
     pub script_grants: serde_json::Value,
@@ -83,7 +90,9 @@ pub struct Model {
     #[schema(value_type = Object)]
     #[ts(as = "Option<::lymaille::ContextType>")]
     pub draft: Option<serde_json::Value>,
-    /// Horodatage de création, posé par le hook de création.
+    /// Horodatage de création, posé par le hook de création. Facultative dans le corps : la valeur
+    /// du client est ignorée, l'instant de création est celui du serveur (issue #128).
+    #[serde(default)]
     #[schema(value_type = String, format = DateTime)]
     #[ts(type = "string")]
     pub created_at: DateTimeUtc,
@@ -106,6 +115,16 @@ pub struct Model {
 pub enum Relation {}
 
 impl ActiveModelBehavior for ActiveModel {}
+
+/// Valeur de `script_grants` quand le corps omet la colonne (issue #128, amendement 2026-12-13
+/// de `./context_type.sdd`) : droits vides, la même forme que pose la migration — aucune porte de
+/// relecture de toolset n'est franchie.
+fn script_grants_vides() -> serde_json::Value {
+    let mut grants = serde_json::Map::new();
+    grants.insert("toolsets".to_string(), serde_json::Value::Array(Vec::new()));
+    grants.insert("modules".to_string(), serde_json::Value::Array(Vec::new()));
+    serde_json::Value::Object(grants)
+}
 
 impl Entity {
     /// Version réellement présente d'une colonne `Option<Json>` : posée (ou inchangée), non
@@ -321,8 +340,12 @@ impl Entity {
         }
         active.name = ActiveValue::Set(name);
         active.version = ActiveValue::Set(version);
-        if existing.is_none() && matches!(active.created_at, ActiveValue::NotSet) {
-            active.created_at = ActiveValue::Set(chrono::Utc::now());
+        // Issue #128 (./mod.sdd) : `created_at` appartient au serveur — instant courant à la
+        // création, valeur de la ligne existante à la mise à jour, quelle que soit la valeur
+        // reçue du client.
+        match existing {
+            Some(ligne) => active.created_at = ActiveValue::Set(ligne.created_at),
+            None => active.created_at = ActiveValue::Set(chrono::Utc::now()),
         }
         match existing {
             // Issue #73 : à la création la provenance reçue est ignorée (la ligne naît « non
@@ -1109,5 +1132,71 @@ mod tests {
             "colonne managed_by typée string | null dans la déclaration (issue #73)"
         );
         std::fs::remove_dir_all(&dir).expect("le répertoire de test se nettoie");
+    }
+
+    /// Issue #128 — Scenario « le corps minimal suffit et les dates sont celles du serveur »
+    /// (`./context_type.sdd`) : un corps sans `id`, `created_at`, `name`, `version` ni
+    /// `script_grants` (absent : listes vides) se désérialise en `Model` et crée ; le même corps
+    /// portant un `created_at` du passé met à jour sans que la date bouge — l'instant de création
+    /// est celui du hook, la valeur du client est ignorée, les colonnes dérivées `name` et
+    /// `version` sont remplies.
+    #[tokio::test]
+    async fn le_corps_minimal_suffit_et_les_dates_sont_celles_du_serveur() {
+        use sea_orm::IntoActiveModel as _;
+        let draft = type_json("G_cluster", "1.0.0", json!({"type": "object"}));
+        let corps = json!({ "allowed_agents": ["G_triage"], "draft": draft.clone() });
+        let modelee: Model = serde_json::from_value(corps.clone()).expect("le corps minimal se désérialise");
+        let rendu = Entity::before_create(&hook_db(), modelee.into_active_model(), &principal())
+            .await
+            .expect("le corps minimal crée");
+        let cree = match rendu.created_at {
+            Set(at) => at,
+            autre => panic!("`created_at` est posé par le serveur : {autre:?}"),
+        };
+        let maintenant = chrono::Utc::now();
+        assert!(
+            cree <= maintenant,
+            "`created_at` ne dépasse pas l'instant : {cree}"
+        );
+        assert!(
+            maintenant.signed_duration_since(cree).num_seconds() < 60,
+            "`created_at` est l'instant de création : {cree}"
+        );
+        assert_eq!(
+            rendu.name,
+            Set("G_cluster".to_string()),
+            "colonne dérivée remplie"
+        );
+        assert_eq!(rendu.version, Set("1.0.0".to_string()), "colonne dérivée remplie");
+        let mut corps_avec_date = corps;
+        corps_avec_date["created_at"] = json!("2020-01-01T00:00:00Z");
+        let modelee_avec_date: Model =
+            serde_json::from_value(corps_avec_date).expect("le corps avec une date du passé se désérialise");
+        let existing = Model {
+            id: 1,
+            name: "G_cluster".to_string(),
+            version: "1.0.0".to_string(),
+            allowed_agents: json!(["G_triage"]),
+            script_grants: grants_vide(),
+            active: None,
+            draft: Some(draft),
+            created_at: cree,
+            managed_by: None,
+            managed_version: None,
+            managed_digest: None,
+        };
+        let rendu_maj = Entity::before_update(
+            &hook_db(),
+            modelee_avec_date.into_active_model(),
+            &existing,
+            &principal(),
+        )
+        .await
+        .expect("la mise à jour avec le même corps réussit");
+        assert_eq!(
+            rendu_maj.created_at,
+            Set(cree),
+            "`created_at` reste l'instant de création, la valeur du client est ignorée"
+        );
     }
 }

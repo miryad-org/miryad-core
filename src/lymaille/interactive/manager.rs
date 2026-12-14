@@ -38,10 +38,6 @@ use ::lymaille::AgentStore as _;
 use ::lymaille::CancelHandle;
 use ::lymaille::ContextStore as _;
 use ::lymaille::ContextType;
-use ::lymaille::Event;
-use ::lymaille::EventKind;
-use ::lymaille::EventSink as _;
-use ::lymaille::Outcome;
 use ::lymaille::Redactor;
 use ::lymaille::SessionError;
 use ::lymaille::SessionFilter;
@@ -69,9 +65,9 @@ use crate::lymaille::store::LymailleStores;
 use super::assemble::AssembleDeps;
 #[cfg(feature = "workflow")]
 use super::assemble::AssembledSession;
-#[cfg(feature = "workflow")]
-use super::assemble::assemble_auto_session;
 use super::assemble::assemble_session;
+use super::assemble::assemble_turn;
+use super::assemble::complete_context_toolsets;
 use super::event::SessionEventKind;
 use super::hub::EventHub;
 use super::hub::RelayCommand;
@@ -90,8 +86,6 @@ const CATALOG_CONTEXT_TYPES_TABLE: &str = "miryad_lymaille_catalog_context_types
 /// Texte de `NotFound` des sessions : absent et invisible rendent le **même** texte, l'existence
 /// d'une session d'un autre n'est jamais révélée (`Must not` de `./manager.sdd`).
 const SESSION_NOT_FOUND: &str = "session not found";
-/// Réponse fixe du `TurnEnded` d'échec d'assemblage : le détail de l'erreur ne sort pas du serveur.
-const ASSEMBLY_FAILED_TEXT: &str = "session assembly failed";
 /// Texte de `NotFound` des contextes à l'ouverture — même indiscernabilité (absent ou invisible).
 const CONTEXT_NOT_FOUND: &str = "context not found";
 /// Texte de `Forbidden` d'un agent hors de l'ensemble autorisé du type (`MRD-LYMAILLE-002`,
@@ -99,11 +93,12 @@ const CONTEXT_NOT_FOUND: &str = "context not found";
 /// du type.
 const AGENT_NOT_ALLOWED: &str = "agent not allowed for this context type";
 
-/// Limites appliquées par le gestionnaire (`Must` de `./manager.sdd` : défauts 8 et 30 min).
+/// Limites appliquées par le gestionnaire (`Must` de `./manager.sdd` : déchargement mémoire après
+/// `idle_ttl`, défaut 30 min). Amendement du 2026-12-13 (issue #126, DSD `DEC-37`) : le plafond de
+/// sessions ouvertes (`max_open_per_user`) est retiré — aucune limite au nombre de sessions
+/// ouvertes par utilisateur.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Limits {
-    /// Plafond de sessions par utilisateur non admin (l'admin est exempté).
-    pub max_open_per_user: usize,
     /// Inactivité au-delà de laquelle la session est déchargée de la mémoire (jamais de l'état
     /// persisté). Verrou et déchargement **par processus** (limite mono-réplique de la spec).
     pub idle_ttl: Duration,
@@ -112,7 +107,6 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            max_open_per_user: 8,
             idle_ttl: Duration::from_mins(30),
         }
     }
@@ -132,7 +126,8 @@ pub struct ManagerDeps {
     /// `pg_turn_lock(..)` quand la base est PostgreSQL ; `send` prend alors un second permis,
     /// et le jeton de perte de bail de ce permis traverse l'assemblage (`./assemble.rs`).
     pub turn_lock: Option<Arc<dyn ::lymaille::TurnLock>>,
-    /// Plafond et déchargement mémoire.
+    /// Déchargement mémoire (`idle_ttl`). Amendement du 2026-12-13 (issue #126) : plus de plafond
+    /// de sessions ouvertes.
     pub limits: Limits,
 }
 
@@ -226,9 +221,10 @@ impl Drop for Inner {
 }
 
 /// Mémoire des sessions ouvertes de ce processus : entrées par session (annulation, dernier
-/// usage), plafond `max_open_per_user` — les sessions fermées ou déchargées ne comptent plus —
-/// et marques de fermeture : une session `close`ée rend le même `NotFound` qu'une session absente
-/// jusqu'à une `resume` (`Scenario` « fermer libère la session » de ./manager.sdd).
+/// usage) — les sessions fermées ou déchargées ne comptent plus — et marques de fermeture : une
+/// session `close`ée rend le même `NotFound` qu'une session absente jusqu'à une `resume`
+/// (`Scenario` « fermer libère la session » de ./manager.sdd). Amendement du 2026-12-13 (issue
+/// #126, DSD `DEC-37`) : aucun plafond de sessions ouvertes, la table ne compte plus par sujet.
 /// Mono-réplique : la table ne dit rien des autres processus (`session#DEC-1` de `lymaille`).
 #[derive(Default)]
 struct Table {
@@ -248,11 +244,6 @@ impl Table {
             .clone();
         entry.last_used.store(now_ms, Ordering::SeqCst);
         entry
-    }
-
-    /// Nombre de sessions ouvertes en mémoire par `subject` (source du plafond).
-    fn count(&self, subject: &str) -> usize {
-        self.by_id.values().filter(|entry| entry.0 == subject).count()
     }
 
     /// Décharge une session de la mémoire (fermeture) et la marque fermée : `send` rend dès lors
@@ -296,6 +287,18 @@ impl Table {
         });
         dechargees
     }
+}
+
+/// Une conversation listée avec son contexte et sa date de dernière activité
+/// (`./manager.sdd`, amendement du 2026-12-13, issue #114) — rendue par
+/// [`SessionManager::list_entries`], lue par `../http/routes.sdd`.
+pub(crate) struct ListedConversation {
+    /// Le résumé expurgé de la session.
+    pub summary: SessionSummary,
+    /// Le contexte de la session (vide sans contexte).
+    pub context: String,
+    /// La date de dernière activité (colonne `updated_at` de la ligne).
+    pub updated_at: chrono::DateTime<chrono::Utc>,
 }
 
 /// Gestionnaire des sessions interactives (`./manager.sdd`) — `Clone` : tous les clones partagent
@@ -343,10 +346,12 @@ impl SessionManager {
     ///
     /// # Errors
     ///
-    /// [`LymailleError::Forbidden`] (`agent not allowed for this context type`,
-    /// `too many open sessions`, principal inconnu), [`LymailleError::NotFound`] (contexte
-    /// invisible, agent insoluble — textes indiscernables), [`LymailleError::InvalidDefinition`]
-    /// (contexte hôte sans agent explicite, `Config` sur `H_…`, type inutilisable).
+    /// [`LymailleError::Forbidden`] (`agent not allowed for this context type`, principal
+    /// inconnu), [`LymailleError::NotFound`] (contexte invisible, agent insoluble — textes
+    /// indiscernables), [`LymailleError::InvalidDefinition`] (contexte hôte sans agent explicite,
+    /// `Config` sur `H_…`, type inutilisable). Amendement du 2026-12-13 (issue #126, DSD
+    /// `DEC-37`) : plus de `Forbidden("too many open sessions")` — aucune limite au nombre de
+    /// sessions ouvertes.
     pub async fn open(
         &self,
         subject: &str,
@@ -379,13 +384,11 @@ impl SessionManager {
                     .await?
             }
         };
-        // Plafond de sessions ouvertes en mémoire (l'admin est exemptée).
-        if !caller.is_admin
-            && lock(&self.inner.turns).count(subject) >= self.inner.deps.limits.max_open_per_user
-        {
-            return Err(LymailleError::Forbidden("too many open sessions".to_string()));
-        }
-        let versions = self.toolset_versions(&stores, &definition, context).await?;
+        // Amendement du 2026-12-13 (issue #126, DSD `DEC-37`) : aucun plafond de sessions
+        // ouvertes — l'ouverture ne compte plus les sessions déjà ouvertes du sujet.
+        let versions = self
+            .toolset_versions(&caller, &stores, &definition, context)
+            .await?;
         let id = SessionId::new(uuid::Uuid::new_v4().to_string())
             .ok_or_else(|| LymailleError::Store("generated session identifier was rejected".to_string()))?;
         let state = SessionState::new(
@@ -472,8 +475,8 @@ impl SessionManager {
     /// (`Must` (d) de ./manager.sdd) : seuls l'origine du jeton (`None` pour un tour automatique)
     /// et l'assemblage diffèrent. `watchers` à `Some` désigne un tour automatique : `AutoTurnStarted`
     /// est publié après les permis (porte locale, puis partagée) et **avant** la tâche détachée —
-    /// jamais après un `Conflict` — et la tâche est assemblée par
-    /// [`assemble_auto_session`](super::assemble::assemble_auto_session) (jeton `None`).
+    /// jamais après un `Conflict` — et la tâche est assemblée
+    /// en origine automatique, comme [`assemble_auto_session`](super::assemble::assemble_auto_session) (jeton `None`).
     ///
     /// # Errors
     ///
@@ -562,24 +565,10 @@ impl SessionManager {
             let permis_local = permit;
             let permis_partage = shared;
             let mut assembled = {
+                // L'assemblage d'un tour porte l'étape de l'échec (`assemble_turn`, issue #124) :
+                // en tour automatique le jeton est `None` et l'origine « automatique ».
                 #[cfg(feature = "workflow")]
-                let result = if auto {
-                    assemble_auto_session(&inner.deps.assemble, &caller, kind, &agent_id, &session, lease)
-                        .await
-                } else {
-                    assemble_session(
-                        &inner.deps.assemble,
-                        &caller,
-                        kind,
-                        &agent_id,
-                        &session,
-                        token,
-                        lease,
-                    )
-                    .await
-                };
-                #[cfg(not(feature = "workflow"))]
-                let result = assemble_session(
+                let result = assemble_turn(
                     &inner.deps.assemble,
                     &caller,
                     kind,
@@ -587,27 +576,38 @@ impl SessionManager {
                     &session,
                     token,
                     lease,
+                    auto,
+                )
+                .await;
+                #[cfg(not(feature = "workflow"))]
+                let result = assemble_turn(
+                    &inner.deps.assemble,
+                    &caller,
+                    kind,
+                    &agent_id,
+                    &session,
+                    token,
+                    lease,
+                    false,
                 )
                 .await;
                 match result {
                     Ok(assembled) => assembled,
                     Err(error) => {
-                        // Le détail reste dans la trace serveur ; le client ne voit que le texte fixe.
-                        tracing::warn!(error = %error, "lymaille manager: assembly failed, turn abandoned");
+                        // Le détail reste dans la trace serveur ; le client ne voit que le texte
+                        // fixe et le `code` de l'étape qui a échoué (issue #124).
+                        tracing::warn!(error = %error.source, "lymaille manager: assembly failed, turn abandoned");
                         // Le tour est fini : les permis sont rendus **avant** de l'annoncer, pour
                         // qu'un client qui répond à `TurnEnded` ne soit pas refusé « turn active ».
                         drop(permis_partage);
                         drop(permis_local);
                         let at = inner.deps.assemble.clock.now();
-                        inner.deps.assemble.hub.emit(Event::new(
-                            session.clone(),
+                        inner.deps.assemble.hub.publish_assembly_failure(
+                            &session,
+                            turn.get(),
                             at,
-                            EventKind::TurnEnded {
-                                turn,
-                                outcome: Outcome::Failed,
-                                response: ASSEMBLY_FAILED_TEXT.to_owned(),
-                            },
-                        ));
+                            error.step.code(),
+                        );
                         return;
                     }
                 }
@@ -790,6 +790,42 @@ impl SessionManager {
             }
         }
         Ok(summaries)
+    }
+
+    /// Les conversations de `subject` avec leur résumé, leur contexte et leur date de dernière
+    /// activité (`./manager.sdd`, amendement du 2026-12-13, issue #114) — le filtre `context`
+    /// (égalité exacte) s'applique **avant** la limite, avec les filtres d'agent et de revue.
+    /// [`list`](Self::list) (publique) est inchangée ; celle-ci est lue par `../http/routes.sdd`.
+    ///
+    /// # Errors
+    ///
+    /// [`LymailleError::Forbidden`] (principal inconnu), [`LymailleError::Store`] (panne d'index).
+    pub(crate) async fn list_entries(
+        &self,
+        subject: &str,
+        filter: &SessionFilter,
+        context: Option<&str>,
+    ) -> Result<Vec<ListedConversation>, LymailleError> {
+        self.principal(subject).await?;
+        let stores = self.stores(subject);
+        // Issue #123 : cloisonnée au `subject` **même pour un admin**, avant la limite.
+        let entries = stores
+            .session_index()
+            .own_only()
+            .list_entries(filter, context)
+            .await
+            .map_err(from_session)?;
+        let mut conversations = Vec::new();
+        for entry in entries {
+            if let Some(state) = stores.sessions().load(&entry.id).await.map_err(from_session)? {
+                conversations.push(ListedConversation {
+                    summary: SessionSummary::from_state(&state, &Redactor::new()),
+                    context: entry.context,
+                    updated_at: entry.updated_at,
+                });
+            }
+        }
+        Ok(conversations)
     }
 
     /// La session `id` est-elle épinglée dans la table des pilotes ? (`Must` (a) de
@@ -1092,24 +1128,42 @@ impl SessionManager {
     /// Versions effectives des toolsets **actifs** de la session — l'état initial posé à
     /// l'ouverture porte les mêmes versions que l'assemblage, la reprise du premier tour
     /// n'émet donc aucun avis fantôme. `DEC-32` : les toolsets sont la liste du contexte lié,
-    /// restreinte pour un sous-agent par `select_toolsets` (`lymaille` 0.4.0) — la définition de
-    /// `Work` ou `Config` n'en porte pas ; la sélection est celle de
-    /// `./assemble.rs::resolve_scope`, sans restriction étendue : les noms hors liste sont ignorés
-    /// ici comme à l'assemblage.
+    /// **complétée par les ajouts de l'hôte pour l'appelant** (issue #116, DSD `DEC-36` — la même
+    /// liste que l'assemblage), restreinte pour un sous-agent par `select_toolsets`
+    /// (`lymaille` 0.4.0) — la définition de `Work` ou `Config` n'en porte pas ; la sélection est
+    /// celle de `./assemble.rs::resolve_scope`, sans restriction étendue : les noms hors liste sont
+    /// ignorés ici comme à l'assemblage, et un nom ajouté par l'hôte introuvable en base n'entre
+    /// dans aucune version.
     async fn toolset_versions(
         &self,
+        caller: &CallerPrincipal,
         stores: &LymailleStores,
         definition: &AgentDefinition,
         context: &str,
     ) -> Result<BTreeMap<String, String>, LymailleError> {
+        let mut added: Vec<String> = Vec::new();
         let contexte = if context.is_empty() {
             None
         } else {
-            stores
+            match stores
                 .contexts()
                 .get_context(context)
                 .await
                 .map_err(from_toolsets)?
+            {
+                Some(contexte) => {
+                    let (completed, names_added, _names_refused) = complete_context_toolsets(
+                        contexte,
+                        context,
+                        caller,
+                        self.inner.deps.assemble.host.as_ref(),
+                    )
+                    .await?;
+                    added = names_added;
+                    Some(completed)
+                }
+                None => None,
+            }
         };
         let selection = if let Some(contexte) = &contexte {
             select_toolsets(contexte, definition)
@@ -1120,13 +1174,18 @@ impl SessionManager {
         };
         let mut versions = BTreeMap::new();
         for name in selection.names() {
-            let toolset = stores
-                .toolsets()
-                .get_active(name)
-                .await
-                .map_err(from_toolsets)?
-                .ok_or_else(|| LymailleError::NotFound(format!("unknown toolset: {name}")))?;
-            let _entered: Option<String> = versions.insert(name.to_owned(), toolset.version().to_string());
+            match stores.toolsets().get_active(name).await.map_err(from_toolsets)? {
+                Some(toolset) => {
+                    let _entered: Option<String> =
+                        versions.insert(name.to_owned(), toolset.version().to_string());
+                }
+                // Un nom ajouté par l'hôte et introuvable en base n'entre dans aucune version
+                // (l'assemblage le signale en avis) ; un nom du contexte introuvable échoue.
+                None if added.contains(name) => {}
+                None => {
+                    return Err(LymailleError::NotFound(format!("unknown toolset: {name}")));
+                }
+            }
         }
         Ok(versions)
     }

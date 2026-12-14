@@ -287,6 +287,37 @@ async fn inserer_contexte_de(db: &DatabaseConnection, owner_id: i32, context: To
     db.execute(&insert).await.expect("ligne de contexte inseree");
 }
 
+/// Ligne de contexte du catalogue (`miryad_lymaille_catalog_contexts`, nom `G_…`, lu de tous),
+/// listant `toolsets` — fixture des `Scenario` de l'issue #116 (un contexte catalogue dont
+/// l'hôte ajoute des toolsets selon l'appelant).
+async fn inserer_contexte_catalogue(db: &DatabaseConnection, name: &str, toolsets: &[&str]) {
+    let mut context = ToolsetContext::new(name.to_owned(), ContextLevel::Shared)
+        .expect("le contexte de fixture se construit");
+    for toolset in toolsets {
+        context = context
+            .with_toolset((*toolset).to_owned())
+            .expect("la liste du contexte accepte le toolset");
+    }
+    let value = serde_json::to_value(context).expect("le contexte se serialise");
+    let mut insert = sea_orm::sea_query::Query::insert();
+    insert
+        .into_table(sea_orm::sea_query::Alias::new("miryad_lymaille_catalog_contexts"))
+        .columns([
+            sea_orm::sea_query::Alias::new("name"),
+            sea_orm::sea_query::Alias::new("context"),
+            sea_orm::sea_query::Alias::new("created_at"),
+        ])
+        .values(vec![
+            sea_orm::sea_query::Expr::val(name),
+            sea_orm::sea_query::Expr::val(value),
+            sea_orm::sea_query::Expr::val(chrono::Utc::now()),
+        ])
+        .expect("les colonnes et valeurs de fixture correspondent");
+    db.execute(&insert)
+        .await
+        .expect("ligne de contexte catalogue inseree");
+}
+
 /// Toolset de test portant un skill.
 fn toolset_avec_skill(name: &str, skill: Skill) -> Toolset {
     toolset(name, "1.0.0", None)
@@ -552,6 +583,84 @@ impl crate::lymaille::host::LymailleHost for HoteEnPanne {
     }
 }
 
+/// Hôte fixture des `Scenario` de l'issue #116 (DSD `DEC-36`) : ajoute les noms `noms` au
+/// contexte `context` pour le sujet `sujet` seulement ; aucun ajout pour tout autre appelant ou
+/// tout autre contexte.
+struct HoteAjouts {
+    context: String,
+    sujet: String,
+    noms: Vec<String>,
+}
+
+impl HoteAjouts {
+    fn new(context: &str, sujet: &str, noms: &[&str]) -> Arc<Self> {
+        Arc::new(Self {
+            context: context.to_owned(),
+            sujet: sujet.to_owned(),
+            noms: noms.iter().map(|nom| (*nom).to_owned()).collect(),
+        })
+    }
+}
+
+#[::async_trait::async_trait]
+impl crate::lymaille::host::LymailleHost for HoteAjouts {
+    async fn context_toolsets(
+        &self,
+        context: &str,
+        caller: &CallerPrincipal,
+    ) -> Result<Vec<String>, crate::lymaille::host::HostError> {
+        if context == self.context && caller.subject == self.sujet {
+            Ok(self.noms.clone())
+        } else {
+            Ok(vec![])
+        }
+    }
+}
+
+/// Hôte fixture du `Scenario` « une session sans contexte lié » (issue #116, DSD `DEC-36`) :
+/// ajoute `noms` à **tout** contexte pour le sujet `sujet`, et compte chaque appel — un appel
+/// portant un contexte factice prouverait que la délégation a rendu autre chose que « pas de
+/// contexte stocké ». Un contexte utilisateur peut porter légitimement le nom `empty` : le test
+/// ne repose jamais sur ce nom.
+#[cfg(feature = "workflow")]
+struct HoteAjoutsTous {
+    sujet: String,
+    noms: Vec<String>,
+    appels: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(feature = "workflow")]
+impl HoteAjoutsTous {
+    fn new(sujet: &str, noms: &[&str]) -> Arc<Self> {
+        Arc::new(Self {
+            sujet: sujet.to_owned(),
+            noms: noms.iter().map(|nom| (*nom).to_owned()).collect(),
+            appels: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn appels(&self) -> usize {
+        self.appels.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[cfg(feature = "workflow")]
+#[::async_trait::async_trait]
+impl crate::lymaille::host::LymailleHost for HoteAjoutsTous {
+    async fn context_toolsets(
+        &self,
+        _context: &str,
+        caller: &CallerPrincipal,
+    ) -> Result<Vec<String>, crate::lymaille::host::HostError> {
+        let _ = self.appels.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if caller.subject == self.sujet {
+            Ok(self.noms.clone())
+        } else {
+            Ok(vec![])
+        }
+    }
+}
+
 /// Fabrique d'inférence des `Scenario` du profil par défaut : relaie le provider scripté et
 /// note l'adresse de chaque provider résolu — c'est par elle que le test distingue les
 /// profils (`qwen` → `local`, `autre` → le provider d'`http://autre.invalid/v1`).
@@ -625,6 +734,14 @@ fn agent_deleguant(id: &str, sous_agents: &[&str]) -> AgentDefinition {
 #[cfg(feature = "workflow")]
 fn sous_agent_avec_schema(id: &str, schema: serde_json::Value) -> AgentDefinition {
     agent_sous_agent(id, &[]).with_output_schema(schema)
+}
+
+/// Sous-agent de test **sans restriction** de toolsets (issue #116) : il voit la liste entière du
+/// contexte — c'est par lui qu'un run délégué montre la complétion du contexte stocké par l'hôte
+/// (une restriction vide, `Some([])`, monterait aucun toolset et masquerait l'ajout).
+#[cfg(feature = "workflow")]
+fn sous_agent_sans_restriction(id: &str, schema: serde_json::Value) -> AgentDefinition {
+    agent(id, AgentKind::Sub).with_output_schema(schema)
 }
 
 /// Inférence qui ne revient jamais : l'assemblage ne lance aucun run de sous-agent. Le trait
@@ -2022,6 +2139,30 @@ fn table_step_sur(db: DatabaseConnection, provider: Arc<ScriptedProvider>) -> Ar
     Arc::new(step)
 }
 
+/// Le step de la table des pilotes porté sur la base du test **et sur l'hôte** (issue #116,
+/// DSD `DEC-36`) : le contexte d'un run de sous-agent y est complété par le même hôte que la
+/// session parente.
+#[cfg(feature = "workflow")]
+fn table_step_sur_avec_hote(
+    db: DatabaseConnection,
+    provider: Arc<ScriptedProvider>,
+    hote: SharedHost,
+) -> Arc<SubagentStep> {
+    let step = SubagentStep::with_inference(
+        SubagentDeps {
+            db,
+            secrets: Arc::new(FixedSecret("cle-fixe")),
+            registry: Arc::new(ResourceRegistry::new()),
+            host: Some(hote),
+            upstream: Arc::default(),
+            #[cfg(feature = "embedding")]
+            embedding: None,
+        },
+        Arc::new(FabriqueScriptee(provider)),
+    );
+    Arc::new(step)
+}
+
 /// La table des pilotes portée sur un step donné (même patron que [`table_pilotes`]).
 #[cfg(feature = "workflow")]
 fn table_pilotes_avec(step: Arc<SubagentStep>) -> Arc<DelegationSessions> {
@@ -3270,8 +3411,68 @@ async fn un_module_reserve_refuse_assemblage() {
         panic!("un module reserve doit refuser lassemblage d'un non-admin");
     };
     assert!(
-        matches!(&refus, LymailleError::Forbidden(message) if message.contains("admin_only")),
+        matches!(
+            &refus.source,
+            LymailleError::Forbidden(message) if message.contains("admin_only")
+        ),
         "le refus nomme le module reserve : {refus:?}"
+    );
+    // Amendement du 2026-12-13 (issue #124) : le droit sur les dépendances d'un toolset est
+    // l'étape `toolset_failed`, portée par le type d'erreur interne de l'assemblage.
+    assert_eq!(
+        refus.step,
+        AssembleStep::ToolsetFailed,
+        "l'échec de droit nomme son étape : {refus:?}"
+    );
+}
+
+/// Issue #124 (`./assemble.sdd`, amendement du 2026-12-13) : un échec de chargement du store de
+/// sessions dans `resolve_scope` n'est **pas** une étape toolset — c'est `internal`. La table des
+/// sessions est déposée après la fixture : `SeaSessionStore::load` échoue en
+/// `SessionError::Store` (panne de requête), et l'assemblage échoue avec l'étape `internal` —
+/// l'étape est taguée au site d'échec, jamais déduite d'un texte.
+#[tokio::test(flavor = "multi_thread")]
+async fn le_chargement_de_session_en_panne_nomme_internal() {
+    let db = db_test().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
+    inserer_contexte(&db, alice.user_id, "moncontexte", &[], &[]).await;
+    let deps = deps_with(
+        db.clone(),
+        Arc::new(ScriptedProvider::new(Vec::new())),
+        SpyFactory::new(),
+    );
+    let session = SessionId::new("s-panne-session").expect("identifiant de session de test");
+    inserer_session(&deps, &alice, &session, "moncontexte", SessionKind::Work).await;
+    // La table des sessions disparaît : le `load` de `resolve_scope` échoue sur le store.
+    db.execute_unprepared("DROP TABLE miryad_lymaille_sessions")
+        .await
+        .expect("la table des sessions est déposée");
+
+    let Err(refus) = assemble_with(
+        &deps,
+        &alice,
+        SessionKind::Work,
+        "dev",
+        &session,
+        None,
+        None,
+        &[],
+        TurnOrigin::Human,
+    )
+    .await
+    else {
+        panic!("une panne du store de sessions doit faire échouer l'assemblage");
+    };
+    assert!(
+        matches!(refus.source, LymailleError::Store(_)),
+        "l'échec est bien une panne du store : {refus:?}"
+    );
+    assert_eq!(
+        refus.step,
+        AssembleStep::Internal,
+        "un LOAD du store de sessions n'est pas une étape toolset : {refus:?}"
     );
 }
 
@@ -3374,6 +3575,410 @@ async fn un_toolset_du_catalogue_garde_ses_dependances_brutes_pour_tous() {
         matches!(rendu.status(), RunStatus::Ok),
         "le toolset du catalogue est presente : {:?}",
         rendu.status()
+    );
+}
+
+/// `Scenario` « l'hôte ajoute un toolset privé à un contexte du catalogue » (issue #116, DSD
+/// `DEC-36`) : `G_home` liste `G_base`, l'hôte ajoute `perso` pour `alice` seulement — la session
+/// d'`alice` monte `G_base` et `perso`, celle de `bob` seulement `G_base`.
+#[tokio::test(flavor = "multi_thread")]
+async fn l_hote_ajoute_un_toolset_prive_a_un_contexte_du_catalogue() {
+    let db = db_test().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    let bob = compte(&db, "bob", false).await;
+    inserer_contexte_catalogue(&db, "G_home", &["G_base"]).await;
+    put_active_toolset(&db, &toolset("G_base", "1.0.0", None), None).await;
+    put_active_toolset_prive(&db, alice.user_id, &toolset("perso", "1.0.0", None)).await;
+    put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
+    put_agent(&db, &bob, &agent("dev", AgentKind::Work)).await;
+    let mut deps = deps_with(
+        db.clone(),
+        Arc::new(ScriptedProvider::new(Vec::new())),
+        SpyFactory::new(),
+    );
+    let hote: SharedHost = HoteAjouts::new("G_home", "alice", &["perso"]);
+    deps.host = Some(hote);
+    let session_alice = SessionId::new("s-116-alice").expect("identifiant de session de test");
+    inserer_session(&deps, &alice, &session_alice, "G_home", SessionKind::Work).await;
+    let session_bob = SessionId::new("s-116-bob").expect("identifiant de session de test");
+    inserer_session(&deps, &bob, &session_bob, "G_home", SessionKind::Work).await;
+
+    let alice_assembled = assemble_session(
+        &deps,
+        &alice,
+        SessionKind::Work,
+        "dev",
+        &session_alice,
+        None,
+        None,
+    )
+    .await
+    .expect("le tour d'alice s'assemble");
+    assert!(
+        alice_assembled.toolset_versions().contains_key("G_base"),
+        "alice monte G_base : {:?}",
+        alice_assembled.toolset_versions()
+    );
+    assert!(
+        alice_assembled.toolset_versions().contains_key("perso"),
+        "alice monte le toolset ajouté par l'hôte : {:?}",
+        alice_assembled.toolset_versions()
+    );
+
+    let bob_assembled = assemble_session(&deps, &bob, SessionKind::Work, "dev", &session_bob, None, None)
+        .await
+        .expect("le tour de bob s'assemble");
+    assert!(
+        bob_assembled.toolset_versions().contains_key("G_base"),
+        "bob monte G_base : {:?}",
+        bob_assembled.toolset_versions()
+    );
+    assert!(
+        !bob_assembled.toolset_versions().contains_key("perso"),
+        "bob ne monte pas le toolset qui ne lui a pas été ajouté : {:?}",
+        bob_assembled.toolset_versions()
+    );
+}
+
+/// `Scenario` « un nom ajouté introuvable est signalé sans échec » (issue #116, DSD `DEC-36`) :
+/// l'hôte ajoute `absent` (aucun toolset de ce nom) — l'assemblage réussit, `G_base` est monté et
+/// `absent` figure dans les noms ignorés (avis).
+#[tokio::test(flavor = "multi_thread")]
+async fn un_nom_ajoute_introuvable_est_signale_sans_echec() {
+    let db = db_test().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    inserer_contexte_catalogue(&db, "G_home", &["G_base"]).await;
+    put_active_toolset(&db, &toolset("G_base", "1.0.0", None), None).await;
+    put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
+    let mut deps = deps_with(
+        db.clone(),
+        Arc::new(ScriptedProvider::new(Vec::new())),
+        SpyFactory::new(),
+    );
+    let hote: SharedHost = HoteAjouts::new("G_home", "alice", &["absent"]);
+    deps.host = Some(hote);
+    let session = SessionId::new("s-116-absent").expect("identifiant de session de test");
+    inserer_session(&deps, &alice, &session, "G_home", SessionKind::Work).await;
+
+    let assembled = assemble_session(&deps, &alice, SessionKind::Work, "dev", &session, None, None)
+        .await
+        .expect("un nom ajouté introuvable ne fait pas échouer l'assemblage");
+    assert!(
+        assembled.toolset_versions().contains_key("G_base"),
+        "G_base est monté : {:?}",
+        assembled.toolset_versions()
+    );
+    assert!(
+        assembled.notices().iter().any(|avis| avis.contains("absent")),
+        "le nom introuvable figure dans les avis : {:?}",
+        assembled.notices()
+    );
+}
+
+/// `Scenario` « un toolset ajouté reste soumis aux droits » (issue #116, DSD `DEC-36`, `DEC-35`) :
+/// un toolset privé d'un non-admin dépendant de `host`, ajouté par l'hôte — il est refusé comme
+/// s'il était listé par le contexte (`Forbidden` nommant `host`).
+#[tokio::test(flavor = "multi_thread")]
+async fn un_toolset_ajoute_reste_soumis_aux_droits() {
+    let db = db_test().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    let dependant = toolset_depends("mon_env", "fn ping() { 1 }", &["host"]);
+    put_active_toolset_prive(&db, alice.user_id, &dependant).await;
+    put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
+    inserer_contexte(&db, alice.user_id, "moncontexte", &[], &[]).await;
+    let mut deps = deps_with(
+        db.clone(),
+        Arc::new(ScriptedProvider::new(Vec::new())),
+        SpyFactory::new(),
+    );
+    let hote: SharedHost = HoteAjouts::new("moncontexte", "alice", &["mon_env"]);
+    deps.host = Some(hote);
+    let session = SessionId::new("s-116-droits").expect("identifiant de session de test");
+    inserer_session(&deps, &alice, &session, "moncontexte", SessionKind::Work).await;
+
+    let refus = assemble_session(&deps, &alice, SessionKind::Work, "dev", &session, None, None)
+        .await
+        .expect_err("un toolset ajouté reste soumis aux droits");
+    match &refus {
+        LymailleError::Forbidden(message) => {
+            assert!(
+                message.contains("host"),
+                "le refus nomme le module brut : {message}"
+            );
+        }
+        autre => panic!("`Forbidden` attendue, obtenu : {autre:?}"),
+    }
+}
+
+/// Issue #116 (DSD `DEC-36`), volet délégation : une session liée à `G_home` dont l'hôte ajoute
+/// `absent` (aucun toolset de ce nom) — la session parente le signale en avis, et le run
+/// délégué du sous-agent reçoit le contexte **stocké**, le complète lui-même et conclut avec
+/// l'avis du nom introuvable. Le contexte complété du parent (porteur de `absent`) ne doit pas
+/// être remis au sous-agent : complété une seconde fois, il verrait `absent` déjà listé et
+/// échouerait sur « unknown toolset ».
+#[cfg(feature = "workflow")]
+#[tokio::test(flavor = "multi_thread")]
+async fn un_run_delegue_survient_quand_lhote_ajoute_un_nom_introuvable() {
+    let db = db_test().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    put_active_toolset(&db, &toolset("G_base", "1.0.0", None), None).await;
+    put_agent(&db, &alice, &agent_deleguant("dev", &["reviewer"])).await;
+    put_agent(
+        &db,
+        &alice,
+        &sous_agent_sans_restriction("reviewer", json!({"type": "object"})),
+    )
+    .await;
+    inserer_contexte_catalogue(&db, "G_home", &["G_base"]).await;
+    let provider = Arc::new(ScriptedProvider::new(vec![Ok(pad_call(
+        "result::submit(#{ verdict: \"ok\" })",
+    ))]));
+    let mut deps = deps_with(db.clone(), Arc::clone(&provider), SpyFactory::new());
+    let hote: SharedHost = HoteAjouts::new("G_home", "alice", &["absent"]);
+    deps.host = Some(Arc::clone(&hote));
+    deps.delegation = Some(table_pilotes_avec(table_step_sur_avec_hote(
+        db.clone(),
+        Arc::clone(&provider),
+        Arc::clone(&hote),
+    )));
+    let session = SessionId::new("s-116-delegue").expect("identifiant de session de test");
+    inserer_session(&deps, &alice, &session, "G_home", SessionKind::Work).await;
+
+    let assembled = assemble_session(&deps, &alice, SessionKind::Work, "dev", &session, None, None)
+        .await
+        .expect("la session parente s'assemble — `absent` est un avis");
+    assert!(
+        assembled.notices().iter().any(|avis| avis.contains("absent")),
+        "la session parente signale le nom ajouté introuvable : {:?}",
+        assembled.notices()
+    );
+    let pilote = assembled.delegation.as_ref().expect("le pilote est construit");
+    let lance = pilote
+        .driver
+        .registry()
+        .start("reviewer", "inspecter", &CancelHandle::new())
+        .expect("le run délégué démarre");
+    let outcome = pilote
+        .driver
+        .registry()
+        .wait(lance.run())
+        .await
+        .expect("le run se conclut");
+    assert!(
+        matches!(outcome.status(), SubagentStatus::Valid),
+        "le run délégué conclut valide — le step reçoit le contexte stocké et le complète \
+         lui-même : {outcome:?}"
+    );
+    // L'avis du nom introuvable ouvre la tâche du sous-agent.
+    assert!(
+        provider
+            .requests()
+            .iter()
+            .any(|request| request.messages().iter().any(|message| matches!(
+                message,
+                ::lymaille::Message::User { content, .. }
+                    if content.contains("restricted toolset not listed by the context: absent")
+            ))),
+        "l'avis du nom introuvable ouvre la tâche du sous-agent : {:?}",
+        provider.requests().len()
+    );
+}
+
+/// Issue #116 (DSD `DEC-36`), session **sans contexte lié** : la délégation ne doit pas rendre
+/// un contexte factice au sous-agent — l'hôte n'est pas questionné pour lui ajouter des
+/// toolsets (les ajouts ne s'appliquent qu'à une session liée à un contexte stocké). Le
+/// sous-agent ne reçoit rien que le parent n'ait : pas de toolset, pas d'appel à l'hôte.
+/// L'information « pas de contexte stocké » est portée par la délégation — un contexte
+/// utilisateur peut porter légitimement le nom `empty`, le test ne repose jamais sur ce nom.
+#[cfg(feature = "workflow")]
+#[tokio::test(flavor = "multi_thread")]
+async fn un_run_delegue_sans_contexte_ne_recoit_aucun_ajout_de_lhote() {
+    let db = db_test().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    put_active_toolset(&db, &toolset("G_extra", "1.0.0", None), None).await;
+    put_agent(&db, &alice, &agent_deleguant("dev", &["reviewer"])).await;
+    put_agent(
+        &db,
+        &alice,
+        &sous_agent_avec_schema("reviewer", json!({"type": "object"})),
+    )
+    .await;
+    let provider = Arc::new(ScriptedProvider::new(vec![Ok(pad_call(
+        "result::submit(#{ verdict: \"ok\" })",
+    ))]));
+    let mut deps = deps_with(db.clone(), Arc::clone(&provider), SpyFactory::new());
+    // L'hôte ajoute `G_extra` à **tout** contexte pour alice : si le sous-agent était
+    // questionné sur un contexte factice, il recevrait `G_extra` que le parent n'a pas.
+    let hote = HoteAjoutsTous::new("alice", &["G_extra"]);
+    deps.host = Some(Arc::clone(&hote) as SharedHost);
+    deps.delegation = Some(table_pilotes_avec(table_step_sur_avec_hote(
+        db.clone(),
+        Arc::clone(&provider),
+        Arc::clone(&hote) as SharedHost,
+    )));
+    // Session sans contexte lié.
+    let session = SessionId::new("s-116-sans-contexte").expect("identifiant de session de test");
+    inserer_session(&deps, &alice, &session, "", SessionKind::Work).await;
+
+    let assembled = assemble_session(&deps, &alice, SessionKind::Work, "dev", &session, None, None)
+        .await
+        .expect("la session sans contexte s'assemble");
+    assert_eq!(
+        hote.appels(),
+        0,
+        "la session parente ne questionne jamais l'hôte (pas de contexte stocké)"
+    );
+    let pilote = assembled.delegation.as_ref().expect("le pilote est construit");
+    let lance = pilote
+        .driver
+        .registry()
+        .start("reviewer", "inspecter", &CancelHandle::new())
+        .expect("le run délégué démarre");
+    let outcome = pilote
+        .driver
+        .registry()
+        .wait(lance.run())
+        .await
+        .expect("le run se conclut");
+    assert!(
+        matches!(outcome.status(), SubagentStatus::Valid),
+        "le run délégué conclut valide : {outcome:?}"
+    );
+    assert_eq!(
+        hote.appels(),
+        0,
+        "l'hôte n'est jamais questionné — pas de contexte stocké, donc aucun ajout"
+    );
+}
+
+/// Issue #116 (DSD `DEC-36`), volet délégation : l'hôte ajoute `G_extra` — un toolset
+/// existant — au contexte stocké d'`alice`. Le sous-agent `reviewer` restreint à `G_extra` est
+/// déclaré (sa restriction s'applique à la liste complète, ajouts de l'hôte compris) et son run
+/// délégué voit ce toolset : son pad l'appelle et se mène à son terme. Un nom ajouté introuvable
+/// n'est jamais ajouté au contrôle de compatibilité (il le ferait échouer) — seuls les noms dont
+/// le toolset est réellement monté le sont.
+#[cfg(feature = "workflow")]
+#[tokio::test(flavor = "multi_thread")]
+async fn un_sous_agent_restreint_a_un_toolset_ajoute_par_lhote_est_declare() {
+    let db = db_test().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    put_active_toolset(&db, &toolset("G_extra", "1.0.0", None), None).await;
+    put_agent(&db, &alice, &agent_deleguant("dev", &["reviewer"])).await;
+    put_agent(
+        &db,
+        &alice,
+        &agent_sous_agent("reviewer", &["G_extra"]).with_output_schema(json!({"type": "object"})),
+    )
+    .await;
+    // Contexte stocké : liste vide — `G_extra` ne vient que des ajouts de l'hôte.
+    inserer_contexte(&db, alice.user_id, "moncontexte", &[], &[]).await;
+    let provider = Arc::new(ScriptedProvider::new(vec![Ok(pad_call(
+        "G_extra::ping(); result::submit(#{ verdict: \"ok\" })",
+    ))]));
+    let mut deps = deps_with(db.clone(), Arc::clone(&provider), SpyFactory::new());
+    let hote: SharedHost = HoteAjouts::new("moncontexte", "alice", &["G_extra"]);
+    deps.host = Some(Arc::clone(&hote));
+    deps.delegation = Some(table_pilotes_avec(table_step_sur_avec_hote(
+        db.clone(),
+        Arc::clone(&provider),
+        Arc::clone(&hote),
+    )));
+    let session = SessionId::new("s-116-restriction").expect("identifiant de session de test");
+    inserer_session(&deps, &alice, &session, "moncontexte", SessionKind::Work).await;
+
+    let assembled = assemble_session(&deps, &alice, SessionKind::Work, "dev", &session, None, None)
+        .await
+        .expect("la session parente s'assemble");
+    let pilote = assembled.delegation.as_ref().expect("le pilote est construit");
+    // `reviewer` est déclaré : sa restriction au toolset ajouté par l'hôte s'applique à la liste
+    // complète (registre figé : la preuve passe par l'empreinte de l'ensemble déclaré).
+    let mut attendu = BTreeMap::new();
+    attendu.insert(
+        "reviewer".to_owned(),
+        (json!({"type": "object"}), ::lymaille::DEFAULT_CORRECTIONS),
+    );
+    assert_eq!(
+        pilote.fingerprint,
+        serde_json::to_string(&attendu).expect("la sérialisation attendue se construit"),
+        "le sous-agent restreint au toolset ajouté par l'hôte est déclaré"
+    );
+    assert!(
+        !assembled.notices().contains(&SOUS_AGENT_NON_DELEGABLE.to_owned()),
+        "aucun avis fixe de sous-agent non délégable : {:?}",
+        assembled.notices()
+    );
+    // Le run délégué voit le toolset : son pad l'appelle et se mène à son terme.
+    let registre = pilote.driver.registry();
+    let lance = registre
+        .start("reviewer", "inspecter", &CancelHandle::new())
+        .expect("le run délégué démarre");
+    let outcome = registre.wait(lance.run()).await.expect("le run se conclut");
+    assert!(
+        matches!(outcome.status(), SubagentStatus::Valid),
+        "le run voit le toolset ajouté par l'hôte : {outcome:?}"
+    );
+}
+
+/// Issue #116 (DSD `DEC-36`), volet délégation : l'hôte ajoute `G_extra` (trouvé) et `absent`
+/// (introuvable) au contexte stocké d'`alice` — la déclaration de `reviewer` (restreint à
+/// `G_extra`) fonctionne quand même : le nom ajouté introuvable n'est pas ajouté au contrôle de
+/// compatibilité (il le ferait échouer), il reste un avis de la portée de la session.
+#[cfg(feature = "workflow")]
+#[tokio::test(flavor = "multi_thread")]
+async fn un_nom_ajoute_introuvable_ne_casse_pas_la_declaration_des_sous_agents() {
+    let db = db_test().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    put_active_toolset(&db, &toolset("G_extra", "1.0.0", None), None).await;
+    put_agent(&db, &alice, &agent_deleguant("dev", &["reviewer"])).await;
+    put_agent(
+        &db,
+        &alice,
+        &agent_sous_agent("reviewer", &["G_extra"]).with_output_schema(json!({"type": "object"})),
+    )
+    .await;
+    inserer_contexte(&db, alice.user_id, "moncontexte", &[], &[]).await;
+    let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+    let mut deps = deps_with(db.clone(), Arc::clone(&provider), SpyFactory::new());
+    let hote: SharedHost = HoteAjouts::new("moncontexte", "alice", &["G_extra", "absent"]);
+    deps.host = Some(Arc::clone(&hote));
+    deps.delegation = Some(table_pilotes_avec(table_step_sur_avec_hote(
+        db.clone(),
+        Arc::clone(&provider),
+        Arc::clone(&hote),
+    )));
+    let session = SessionId::new("s-116-introuvable").expect("identifiant de session de test");
+    inserer_session(&deps, &alice, &session, "moncontexte", SessionKind::Work).await;
+
+    let assembled = assemble_session(&deps, &alice, SessionKind::Work, "dev", &session, None, None)
+        .await
+        .expect("la session s'assemble — `absent` est un avis, jamais un échec");
+    let pilote = assembled.delegation.as_ref().expect("le pilote est construit");
+    let mut attendu = BTreeMap::new();
+    attendu.insert(
+        "reviewer".to_owned(),
+        (json!({"type": "object"}), ::lymaille::DEFAULT_CORRECTIONS),
+    );
+    assert_eq!(
+        pilote.fingerprint,
+        serde_json::to_string(&attendu).expect("la sérialisation attendue se construit"),
+        "la déclaration n'est pas cassée par un nom ajouté introuvable"
+    );
+    assert!(
+        !assembled.notices().contains(&SOUS_AGENT_NON_DELEGABLE.to_owned()),
+        "aucun avis fixe de sous-agent non délégable : {:?}",
+        assembled.notices()
+    );
+    assert!(
+        assembled.notices().iter().any(|avis| avis.contains("absent")),
+        "le nom ajouté introuvable reste un avis de la portée de la session : {:?}",
+        assembled.notices()
     );
 }
 

@@ -73,12 +73,12 @@ Must:
     (a) **Épinglage** : à la fin de **chaque** tour (humain ou automatique, quelle qu'en soit l'issue), la tâche détachée appelle `AssembledSession::end_turn` (../interactive/assemble.sdd) puis rafraîchit l'épinglage : le pilote de la session est-il armé (`DelegationDriver::is_armed`) → `DelegationSessions::pin(id, maintenant)` (un refus de plafond ne fait **rien** de plus : la session reste déchargeable, `FR-4` la rattrape), sinon `unpin(id)`. `pub(crate) fn is_pinned(&self, id: &SessionId) -> bool` expose l'état.
     (b) **Déchargement** : `sweep` exempte, en plus d'un tour actif, une session **épinglée** ; toute session qu'il décharge est `forget` de la table des pilotes (le pilote part, l'état persisté à la dernière sauvegarde demeure). `close` fait de même (`forget`, épinglage compris). Une session dont le compte a été retiré (`UnknownSubject`) rencontrée par la boucle d'avance est `forget`.
     (c) **Boucle d'avance** : `SessionManager::new` lance, quand `delegation` est `Some` **et** qu'un runtime `tokio` est courant, **une seule** tâche par processus qui tient un `Weak` du gestionnaire, appelle `tick_once` toutes les `tick_interval` (5 s par défaut, `tokio::time::interval`, rattrapage `Skip`) et s'arrête quand le `Weak` ne se promeut plus ; son `JoinHandle` est interrompu quand le dernier clone du gestionnaire tombe. Sans runtime courant, aucune tâche (les tests pilotent `tick_once` à la main). `pub(crate) async fn tick_once(&self) -> usize` : (1) `maintenant` de l'horloge de `ManagerDeps` ; (2) `expire(maintenant)` : les sessions dont l'épinglage a expiré (`max_pin_duration`) sont désépinglées — leur pilote reste jusqu'au déchargement ; (3) pour chaque session épinglée : `DelegationDriver::tick(maintenant, TurnGate::is_active(id))` ; une erreur de `tick` → trace `warn` à message fixe, session suivante ; pour chaque watcher désarmé du rapport, `EventHub::publish_delegation(id, WatcherDisarmed { watcher })` ; pour un `auto_turn`, `send_auto` (ci-dessous) ; puis le pilote n'est plus armé → `unpin`. Rend le nombre de tours automatiques **démarrés**. Une session épinglée n'est jamais avancée deux fois en parallèle : `tick_once` est sérialisé par un verrou async du gestionnaire.
-    (d) **Tour automatique** : `pub(crate) async fn send_auto(&self, subject: &str, id: &SessionId, text: String, watchers: Vec<String>) -> Result<(), LymailleError>` — le chemin de `send` **sans jeton** (`token = None`) et sans client : mêmes permis (porte locale puis porte partagée), même cloisonnement (le `subject` de la **session**, le principal reconstruit : `UnknownSubject` → `Forbidden`, `CON-2`), même tâche détachée, mais l'assemblage est `assemble_auto_session` ; `EventHub::publish_delegation(id, AutoTurnStarted { watchers })` est publié **avant** le démarrage du tour ; `text` est le message fixe du watcher (jamais un contenu d'événement). Tour déjà actif (course avec un humain après le `turn_active` de la garde) → `Conflict("turn active")` : la demande est **abandonnée** avec une trace `warn` à message fixe (la source se redéclenchera) ; session fermée ou absente → `NotFound` et `forget`. Un tour automatique répond dans le flux de la session, nulle part ailleurs (le pont Matrix ne le relaie pas, ../chat/bridge.sdd).
+    (d) **Tour automatique** : `pub(crate) async fn send_auto(&self, subject: &str, id: &SessionId, text: String, watchers: Vec<String>) -> Result<(), LymailleError>` — le chemin de `send` **sans jeton** (`token = None`) et sans client : mêmes permis (porte locale puis porte partagée), même cloisonnement (le `subject` de la **session**, le principal reconstruit : `UnknownSubject` → `Forbidden`, `CON-2`), même tâche détachée, mais l'assemblage est d'origine automatique (celle d'`assemble_auto_session`) ; `EventHub::publish_delegation(id, AutoTurnStarted { watchers })` est publié **avant** le démarrage du tour ; `text` est le message fixe du watcher (jamais un contenu d'événement). Tour déjà actif (course avec un humain après le `turn_active` de la garde) → `Conflict("turn active")` : la demande est **abandonnée** avec une trace `warn` à message fixe (la source se redéclenchera) ; session fermée ou absente → `NotFound` et `forget`. Un tour automatique répond dans le flux de la session, nulle part ailleurs (le pont Matrix ne le relaie pas, ../chat/bridge.sdd).
     `send` et `send_auto` partagent un même chemin interne (`start_turn`) : seule l'origine du jeton et l'assemblage diffèrent.
   **Amendement 2026-12-12 (issue #123)** : `list` interroge l'index par `session_index().own_only()` : la liste de conversations d'un admin ne
     contient que les siennes et la limite s'applique à elles.
   **Amendement 2026-12-13** :
-    (#126, DSD `DEC-37`) aucun plafond de sessions ouvertes : `SessionLimits` n'a plus `max_open_per_user`.
+    (#126, DSD `DEC-37`) aucun plafond de sessions ouvertes : `Limits` n'a plus `max_open_per_user`.
     (#116) la reprise (contrôle des versions de toolsets) lit la même liste complétée que l'assemblage.
     (#124) un échec d'assemblage d'un tour publie, par ./hub.sdd, un `TurnEnded { outcome: failed, response: "session assembly failed", code }`
     où `code` désigne **l'étape** qui a échoué, jamais son détail : `agent_unavailable` (définition de l'agent), `profile_missing` (profil absent,
@@ -152,8 +152,8 @@ Tasks:
     Validé 2026-12-10 (`cargo test --all-features` 2502 verts, 0 échec ; clippy `complet`, `defaut`, `workflow,lymaille` et `lymaille` propres ; `specdd lint`). Aucun trou : ./manager.rs de production inchangé par cette case ; non-vacuité prouvée par mutation de `../driver/delegation.rs`, restaurée.
   [x] Issue #123 : test d'abord, puis ./manager.rs ; après ../store/session_index.sdd.
     Validé 2026-12-13 (validator Sonnet PASS : batterie complète et banc PostgreSQL de la bibliothèque).
-  [ ] Issue #126 : retirer le plafond et son `Scenario` (tests d'abord : une neuvième ouverture réussit).
-  [ ] Issues #124, #116, #114 : tests d'abord, puis ./manager.rs.
+  [x] Issue #126 : retirer le plafond et son `Scenario` (tests d'abord : une neuvième ouverture réussit). Validé 2026-12-14 (validator PASS, batterie complète et banc PostgreSQL).
+  [x] Issues #124, #116, #114 : tests d'abord, puis ./manager.rs. Validé 2026-12-14 (validator PASS, batterie complète et banc PostgreSQL).
 
 Done when:
   Les `Scenario` sont verts sous `lymaille` ; la spec est relue et approuvée avant ./manager.rs.
@@ -317,7 +317,7 @@ Scenario: un watcher désarmé est publié (2026-12-07)
 Scenario: un minuteur échu lance un tour sous le sujet de la session (2026-12-07)
   Given une session épinglée dont le minuteur est échu et un fournisseur scripté
   When `tick_once` est appelée
-  Then elle rend 1 ; l'abonné reçoit `auto_turn_started` (watchers du rapport) puis `turn_started`, `turn_ended` ; le tour s'est assemblé par `assemble_auto_session` (jeton `None`) sous le **sujet de la session** ; le texte du tour est le message fixe du watcher
+  Then elle rend 1 ; l'abonné reçoit `auto_turn_started` (watchers du rapport) puis `turn_started`, `turn_ended` ; le tour s'est assemblé en origine automatique, comme `assemble_auto_session` (jeton `None`) sous le **sujet de la session** ; le texte du tour est le message fixe du watcher
 
 Scenario: un tour actif diffère le tour automatique puis le démarre (2026-12-07)
   Given une session épinglée dont un tour humain est actif et dont un watcher `LaunchTurn` vient de se déclencher
@@ -337,7 +337,7 @@ Scenario: un compte retiré arrête l'automatisme (2026-12-07)
 Scenario: un watcher d'une session épinglée relance le tour de l'agent (2026-12-07)
   Given une session `Work` dont l'agent déclare un sous-agent, un watcher `LaunchTurn` armé au premier tour sur la fin d'un run, un fournisseur scripté
   When le run se termine puis `tick_once` est appelée
-  Then un tour automatique se déroule avec le texte fixe du watcher, `auto_turn_started` précède `turn_started`, ni la tâche du run ni son résultat n'apparaissent dans le flux, et la session reste épinglée si un autre watcher est armé
+  Then un tour automatique se déroule avec le texte fixe du watcher, `auto_turn_started` précède `turn_started`, ni la tâche du run ni son résultat n'apparaissent dans le flux hors du source des événements `script` (#125), et la session reste épinglée si un autre watcher est armé
 
 Scenario: la liste d'un admin n'est pas vidée par les sessions des autres
   Given un admin ayant une session, puis plus de 50 sessions plus récentes d'un autre utilisateur

@@ -32,8 +32,10 @@ use crate::workflow::subagent_step::{DelegatedRun, SubagentStep};
 /// jeton, jamais le contexte.
 #[derive(Clone)]
 pub(crate) struct TurnScope {
-    /// Le contexte de toolsets de la session, lu seul.
-    context: ToolsetContext,
+    /// Le contexte **stocké** de toolsets de la session, lu seul — `None` pour une session sans
+    /// contexte lié (issue #116 : aucun contexte factice n'est rendu au sous-agent, qui complète
+    /// lui-même un contexte stocké reçu).
+    context: Option<ToolsetContext>,
     /// Le jeton interactif du tour — `None` pour un tour automatique ou une session sans jeton.
     token: Option<Zeroizing<String>>,
 }
@@ -45,11 +47,11 @@ impl fmt::Debug for TurnScope {
 }
 
 impl TurnScope {
-    /// Construit la portée de tour : le contexte de toolsets de la session et le jeton
-    /// interactif du tour — posée par l'assemblage à chaque montage
+    /// Construit la portée de tour : le contexte **stocké** de toolsets de la session (ou `None`)
+    /// et le jeton interactif du tour — posée par l'assemblage à chaque montage
     /// (`./../interactive/assemble.sdd`, lot 9 run G-b).
     #[must_use]
-    pub(crate) const fn new(context: ToolsetContext, token: Option<Zeroizing<String>>) -> Self {
+    pub(crate) const fn new(context: Option<ToolsetContext>, token: Option<Zeroizing<String>>) -> Self {
         Self { context, token }
     }
 }
@@ -493,8 +495,10 @@ mod tests {
     /// La portée de tour des Scenario : le contexte de session donné, sans jeton.
     fn tour_sans_jeton() -> TurnScope {
         TurnScope {
-            context: ToolsetContext::new("session_deleguee".to_owned(), ContextLevel::Session)
-                .expect("le contexte de test se construit"),
+            context: Some(
+                ToolsetContext::new("session_deleguee".to_owned(), ContextLevel::Session)
+                    .expect("le contexte de test se construit"),
+            ),
             token: None,
         }
     }
@@ -610,12 +614,14 @@ mod tests {
             Some(&["resources"]),
         );
         let scope = LauncherScope::default();
-        let mut contexte = tour_sans_jeton().context;
+        let mut contexte = tour_sans_jeton()
+            .context
+            .expect("le contexte de test est présent");
         contexte = contexte
             .with_toolset("G_reserve".to_owned())
             .expect("lister un toolset de test est accepté");
         scope.set(TurnScope {
-            context: contexte,
+            context: Some(contexte),
             token: None,
         });
         let launcher = Arc::new(SessionSubagentLauncher::new(
@@ -708,8 +714,10 @@ mod tests {
         );
         let scope = LauncherScope::default();
         scope.set(TurnScope {
-            context: ToolsetContext::new("session_deleguee".to_owned(), ContextLevel::Session)
-                .expect("le contexte de test se construit"),
+            context: Some(
+                ToolsetContext::new("session_deleguee".to_owned(), ContextLevel::Session)
+                    .expect("le contexte de test se construit"),
+            ),
             token: Some(Zeroizing::new("JETON-TOUR".to_owned())),
         });
         let launcher = Arc::new(SessionSubagentLauncher::new(
@@ -767,8 +775,10 @@ mod tests {
         let provider = Arc::new(ScriptedProvider::new(Vec::new()));
         let step = build_step(db, Arc::new(ScriptFactory(Arc::clone(&provider))), None);
         let tour = TurnScope {
-            context: ToolsetContext::new("ctx_test".to_owned(), ContextLevel::Session)
-                .expect("le contexte de test se construit"),
+            context: Some(
+                ToolsetContext::new("ctx_test".to_owned(), ContextLevel::Session)
+                    .expect("le contexte de test se construit"),
+            ),
             token: Some(Zeroizing::new("s3cr3t-token".to_owned())),
         };
         let rendu_tour = format!("{:?}", tour.clone());

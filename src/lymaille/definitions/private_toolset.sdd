@@ -70,7 +70,7 @@ Tasks:
     Validé 2026-11-23 (validator PASS, cycle commun avec ../interactive/activation.sdd : la fonction partagée (désormais @toolset_json_dependencies) lit `dependencies` — clé confirmée en source `lymaille` 0.3.0 et 0.4.0, BTreeSet sérialisé sans `skip` ; le test `sauvegarde_controle_la_dependance_d_un_vrai_toolset` construit le `Toolset` par la crate (`with_dependency` + `serde_json`), create ET update × draft ET active, verrou « sans code, nomme le module » ; rouge d'abord démontré sur le code avant correctif ; batterie complète 17+17 + fmt + `cargo tree` verts, 35 OK, aucun FAIL ; fixtures anciennes `modules`→`dependencies` sans perte de Scenario).
   [x] #118 (2026-12-12) : les hooks lisent `raw_admin_only_modules()` ; `Scenario` « un non-admin ne sauvegarde pas … », test d'abord par la fonction publique du hook. Dépend de ../identity.sdd.
     Validé 2026-12-12 (synthèse validator PASS après un FAIL corrigé — forme tableau d'un toolset non contrôlée à la sauvegarde — : mutations discriminantes, `cargo test` sur les quatre profils, clippy quatre profils, `cargo hack`, `cargo tree`, `specdd lint`, banc PostgreSQL `lymaille::` et `workflow::`).
-  [ ] Issue #128 : défauts serde et `created_at` du serveur ; test d'abord.
+  [x] Issue #128 : défauts serde et `created_at` du serveur ; test d'abord. Validé 2026-12-14 (validator PASS, batterie complète et banc PostgreSQL).
 
 Done when:
   Les `Scenario` sont verts sous `lymaille` ; la spec est relue et approuvée avant ./private_toolset.rs.

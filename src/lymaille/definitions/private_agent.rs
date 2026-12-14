@@ -38,19 +38,28 @@ use crate::resource::MiryadResource;
 #[ts(rename = "PrivateAgentModel")]
 #[sea_orm(table_name = "miryad_lymaille_agents")]
 pub struct Model {
-    /// Clé primaire entière auto-incrémentée (convention `miryad_*` de la crate).
+    /// Clé primaire entière auto-incrémentée (convention `miryad_*` de la crate). Facultative
+    /// dans le corps (issue #128, ./mod.sdd).
     #[sea_orm(primary_key)]
+    #[serde(default)]
     pub id: i32,
     /// Propriétaire de la ligne (`miryad_users.id`), posé par l'injection du propriétaire du
     /// moteur d'accès — jamais par le hook. Unicité `(owner_id, agent_id)` par la migration.
+    /// Facultative dans le corps (issue #128) : aucun contrôle de droit ne la lit.
+    #[serde(default)]
     pub owner_id: i32,
     /// Identifiant de l'agent (privé, jamais `G_`/`g_`), copie dérivée de `definition.id` par les
     /// hooks — libellé de la ressource, unique par propriétaire (contrainte de la migration).
+    /// Facultative dans le corps (issue #128).
+    #[serde(default)]
     pub agent_id: String,
     /// Nature de l'agent (`work`, `config` ou `sub`), copie dérivée de `definition` par les
-    /// hooks — colonne de filtre de la ressource.
+    /// hooks — colonne de filtre de la ressource. Facultative dans le corps (issue #128).
+    #[serde(default)]
     pub kind: String,
-    /// Nom du profil de modèle désigné, copie dérivée de `definition` par les hooks.
+    /// Nom du profil de modèle désigné, copie dérivée de `definition` par les hooks. Facultative
+    /// dans le corps (issue #128).
+    #[serde(default)]
     pub profile: String,
     /// L'`lymaille::AgentDefinition` complète, colonne JSON : la source de vérité (DSD
     /// `DEC-17`), validée par `before_create` et `before_update`.
@@ -58,7 +67,9 @@ pub struct Model {
     #[ts(as = "::lymaille::AgentDefinition")]
     pub definition: serde_json::Value,
     /// Horodatage de création, posé par le hook de création (aucune entité de la crate ne porte
-    /// d'`updated_at`).
+    /// d'`updated_at`). Facultative dans le corps : la valeur du client est ignorée, l'instant de
+    /// création est celui du serveur (issue #128).
+    #[serde(default)]
     #[schema(value_type = String, format = DateTime)]
     #[ts(type = "string")]
     pub created_at: DateTimeUtc,
@@ -149,10 +160,9 @@ impl Entity {
         active.profile = ActiveValue::Set(definition.profile().unwrap_or_default().to_owned());
         match existing {
             Some(ligne) => active.created_at = ActiveValue::Set(ligne.created_at),
-            None if matches!(active.created_at, ActiveValue::NotSet) => {
-                active.created_at = ActiveValue::Set(chrono::Utc::now());
-            }
-            None => {}
+            // Issue #128 (./mod.sdd) : `created_at` appartient au serveur — instant courant à la
+            // création, quelle que soit la valeur reçue du client.
+            None => active.created_at = ActiveValue::Set(chrono::Utc::now()),
         }
         // DEC-32 (2026-11-22) : la colonne est resérialisée depuis la définition chargée — forme
         // canonique amont, d'où toute clé héritée inconnue (`modules`) est absente. Une définition
@@ -886,5 +896,68 @@ mod tests {
             "colonne owner_id typée number dans la déclaration"
         );
         std::fs::remove_dir_all(&dir).expect("le répertoire de test se nettoie");
+    }
+
+    /// Issue #128 — Scenario « le corps minimal suffit et les dates sont celles du serveur »
+    /// (`./private_agent.sdd`) : un corps sans `id`, `created_at`, `owner_id` ni colonnes dérivées
+    /// (`agent_id`, `kind`, `profile`) se désérialise en `Model` et crée ; le même corps portant un
+    /// `created_at` du passé met à jour sans que la date bouge — l'instant de création est celui
+    /// du hook, la valeur du client est ignorée, les colonnes dérivées sont remplies. Aucun
+    /// contrôle de droit ne lit `owner_id` dans le corps.
+    #[tokio::test]
+    async fn le_corps_minimal_suffit_et_les_dates_sont_celles_du_serveur() {
+        use sea_orm::IntoActiveModel as _;
+        let definition = definition("triage", AgentKind::Sub, "trie", "qwen");
+        let corps = json!({ "definition": definition.clone() });
+        let modelee: Model = serde_json::from_value(corps.clone()).expect("le corps minimal se désérialise");
+        let rendu = Entity::before_create(&hook_db(), modelee.into_active_model(), &principal())
+            .await
+            .expect("le corps minimal crée");
+        let cree = match rendu.created_at {
+            Set(at) => at,
+            autre => panic!("`created_at` est posé par le serveur : {autre:?}"),
+        };
+        let maintenant = Utc::now();
+        assert!(
+            cree <= maintenant,
+            "`created_at` ne dépasse pas l'instant : {cree}"
+        );
+        assert!(
+            maintenant.signed_duration_since(cree).num_seconds() < 60,
+            "`created_at` est l'instant de création : {cree}"
+        );
+        assert_eq!(
+            rendu.agent_id,
+            Set("triage".to_string()),
+            "colonne dérivée remplie"
+        );
+        assert_eq!(rendu.kind, Set("sub".to_string()), "colonne dérivée remplie");
+        assert_eq!(rendu.profile, Set("qwen".to_string()), "colonne dérivée remplie");
+        let mut corps_avec_date = corps;
+        corps_avec_date["created_at"] = json!("2020-01-01T00:00:00Z");
+        let modelee_avec_date: Model =
+            serde_json::from_value(corps_avec_date).expect("le corps avec une date du passé se désérialise");
+        let existing = Model {
+            id: 1,
+            owner_id: 7,
+            agent_id: "triage".to_string(),
+            kind: "sub".to_string(),
+            profile: "qwen".to_string(),
+            definition,
+            created_at: cree,
+        };
+        let rendu_maj = Entity::before_update(
+            &hook_db(),
+            modelee_avec_date.into_active_model(),
+            &existing,
+            &principal(),
+        )
+        .await
+        .expect("la mise à jour avec le même corps réussit");
+        assert_eq!(
+            rendu_maj.created_at,
+            Set(cree),
+            "`created_at` reste l'instant de création, la valeur du client est ignorée"
+        );
     }
 }

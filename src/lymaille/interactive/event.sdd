@@ -48,7 +48,8 @@ Must:
     `RunInterrupted { run: String, session: String }` — miroir de `EventKind::RunInterrupted` de `lymaille` 0.6.0 (un run non terminé relu à la restauration, `agent-sessions/delegation#FR-14`) ; `run` et `session` sont des **identifiants** (jamais la tâche ni un résultat) ; produite par `From<&Event>`, elle ne tombe donc plus dans `Other` ;
     `AutoTurnStarted { watchers: Vec<String> }` — **propre à miryad** : aucune conversion `From<&Event>` ne la produit, seul le gestionnaire la publie (`EventHub::publish_delegation`, ./hub.sdd) juste avant un tour lancé par des watchers (`DEC-5` (c)) ; identifiants des watchers demandeurs, jamais leur texte ;
     `WatcherDisarmed { watcher: String }` — **propre à miryad** : le plafond horaire a désarmé ce watcher (`DEC-5` (d)), publié par le gestionnaire.
-    `RunEnded` existe déjà (miroir) et ne change pas. `lymaille` 0.6.0 n'émet aucun événement de démarrage de run ni de déclenchement de watcher : l'hôte n'en invente pas (DSD `OI-5`, écart assumé avec la lettre de `FR-7`). Ni la tâche confiée à un sous-agent, ni son résultat, ni le texte d'un watcher, ni le contenu d'une notification n'entrent dans un événement (`CON-4`). L'export TypeScript (`SessionEventKind.ts`) porte les trois variantes ; aucun fichier de plus dans la liste d'`export_typescript`.
+    `RunEnded` existe déjà (miroir) et ne change pas. `lymaille` 0.6.0 n'émet aucun événement de démarrage de run ni de déclenchement de watcher : l'hôte n'en invente pas (DSD `OI-5`, écart assumé avec la lettre de `FR-7`). Ni la tâche confiée à un sous-agent, ni son résultat, ni le texte d'un watcher, ni le contenu d'une notification n'entrent dans un événement (`CON-4`) — seule exception : le source d'un événement `script` (#125, arbitré le
+    2026-12-14), rendu au propriétaire de la session, peut contenir la tâche que l'agent y a écrite. L'export TypeScript (`SessionEventKind.ts`) porte les trois variantes ; aucun fichier de plus dans la liste d'`export_typescript`.
   **Amendement 2026-12-13 (issues #124, #125)** : `TurnEnded::code` n'est présent que pour un échec d'assemblage (absent du JSON sinon, et à la
     relecture d'un événement journalisé sans ce champ). `Script::script` est le source exécuté, **déjà masqué** par `lymaille`, borné ici à
     16 384 caractères (`script_truncated` dit s'il a été coupé, à une frontière de caractère) ; un événement journalisé sans ces deux champs se
@@ -98,7 +99,7 @@ Tasks:
     Validé 2026-12-07 (synthèse validator PASS, aucun écart bloquant ; fmt ; 20 tests `lymaille::interactive::event` sur `complet` et `lymaille`, clippy `-D warnings` rc 0 sur `complet`, `defaut`, `lymaille` ; `specdd lint` 0/0). `kind_of` produit `RunInterrupted` et jamais `AutoTurnStarted` ni `WatcherDisarmed` ; mutation (`session` ↔ `run`) rouge sur deux tests. La table des miroirs est scindée en `cas_miroites_tour` et `cas_miroites_delegation` pour `clippy::too_many_lines` (convention du dépôt, aucun `#[allow]`).
   [x] Export TypeScript des variantes de délégation (lot 9, run F-a) : test d'abord (`SessionEventKind.ts` contient les trois variantes, `watchers` typé `Array<string>`, aucun fichier nouveau ; la liste `EXPECTED_EXPORTS` est inchangée), puis ./event.rs si une annotation `#[ts(...)]` manque. Après la case précédente.
     Validé 2026-12-07 (même synthèse validator) : verte d'emblée après la case précédente — `ts-rs` exporte les trois variantes dès leur déclaration, aucune annotation `#[ts(...)]` n'a manqué ; le test sert de verrou (noms, `watchers: Array<string>`, liste de fichiers inchangée).
-  [ ] Issues #124, #125 : les champs et leur export TypeScript ; tests d'abord (le `Scenario` du résumé de script suit).
+  [x] Issues #124, #125 : les champs et leur export TypeScript ; tests d'abord (le `Scenario` du résumé de script suit). Validé 2026-12-14 (validator PASS, batterie complète et banc PostgreSQL).
 
 Done when:
   Les `Scenario` sont verts sous `lymaille` ; la spec est relue et approuvée avant ./event.rs.
@@ -108,10 +109,10 @@ Scenario: un événement de tour est typé
   When `SessionEvent::from(&event)` est sérialisé en JSON
   Then le JSON est `{"session":"s1","at":"…","kind":{"type":"text_delta","turn":3,"text":"bon"}}` et `turn` est un nombre
 
-Scenario: un script est résumé sans son texte
-  Given un `Event` amont `Script` dont le `ScriptRecord` a un texte `secret_looking_script()`, un résultat tronqué et une erreur
+Scenario: un script est résumé avec son source
+  Given un `Event` amont `Script` dont le `ScriptRecord` a un script masqué, un résultat tronqué et une erreur
   When il est converti puis sérialisé
-  Then le JSON contient `agent`, `duration_ms`, `result`, `truncated`, `error` et **ne contient pas** le texte du script
+  Then le JSON contient `agent`, `duration_ms`, `result`, `truncated`, `error`, `script` (le source masqué) et `script_truncated` à `false`
 
 Scenario: un appel MCP est résumé sans ses arguments
   Given un `Event` amont `McpCall` aux arguments `{"token_like":"x"}`
@@ -137,7 +138,7 @@ Scenario: l'export TypeScript est produit par l'outillage de la crate
   Given un répertoire temporaire inexistant
   When `export_typescript(dir)` est appelé, puis une seconde fois
   Then trois fichiers `.ts` sont écrits (`SessionEvent`, `SessionEventKind`, `SessionOutcome`), le second appel rend les mêmes chemins et les mêmes contenus ; `turn`, `duration_ms` et `delay_ms`
-    y sont typés `number` (jamais `bigint`), `payload` est `unknown`, et aucun texte de script ni d'arguments n'y apparaît
+    y sont typés `number` (jamais `bigint`), `payload` est `unknown`, et aucun champ d'arguments n'y apparaît
 
 Scenario: un répertoire d'export inutilisable est une erreur
   Given un `dir` qui est un fichier existant

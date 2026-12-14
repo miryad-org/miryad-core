@@ -113,7 +113,7 @@ Tasks:
     Validé 2026-12-07 (synthèse validator PASS, aucun écart bloquant ; fmt ; suite `lymaille::` entière sur `complet` 708, `vanyline` 692, `workflow,lymaille` 633, `lymaille` 616 ; `workflow::` 309 ; `defaut` 623 et `socle` 183 ; clippy `-D warnings` rc 0 sur `complet`, `vanyline`, `workflow,lymaille`, `lymaille`, `defaut`, `socle` ; `specdd lint` 0/0). Mécanique : `delegation: None` sous `cfg(workflow)`, suite existante verte.
   [x] Indicateur `armed` (lot 9, run H-c, case H7) : tests d'abord (`Scenario` ci-dessous ; `EXPECTED_EXPORTS` de ../interactive/event.rs inchangé, le contenu de `SessionItem.ts` change), puis ./routes.rs. Après ../interactive/manager.sdd (`is_pinned`, run H-a).
     Validé 2026-12-10 (`cargo test --all-features` 2502 verts, 0 échec ; clippy `complet`, `defaut`, `workflow,lymaille` et `lymaille` propres ; `specdd lint`). L'`#[allow(dead_code)]` de `SessionManager::is_pinned` disparaît.
-  [ ] Issues #114, #122 : tests d'abord, puis ./routes.rs ; après ../interactive/manager.sdd.
+  [x] Issues #114, #122 : tests d'abord, puis ./routes.rs ; après ../interactive/manager.sdd. Validé 2026-12-14 (validator PASS, batterie complète et banc PostgreSQL).
 
 Done when:
   Les `Scenario` sont verts sous `lymaille` ; la spec est relue et approuvée avant ./routes.rs.

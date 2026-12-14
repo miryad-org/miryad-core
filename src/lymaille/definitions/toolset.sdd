@@ -80,7 +80,7 @@ Tasks:
     refusé à l'écriture »), puis le contrôle dans `check_toolset` de ./toolset.rs. `put_draft` (../store/toolset.sdd) le reçoit par le partage existant :
     un test de ce chemin-là aussi. Après M0a.
     Validé le 2026-12-02 (validator, PASS : contrôle dans check_toolset, forme identique à failure() d'assemble et à with_skill de lymaille 0.5.1, RESERVED_SKILL_NAME confirmée pub(crate) d'où la constante locale ; Scenario couvert sur before_create et put_draft avec toolsets désérialisés (deploy + rhai-pad), zéro ligne écrite au refus, témoins deploy + rhai-pad2 acceptés ; tous les chemins d'écriture de production passent par check_toolset (hooks catalogue et privé, put_draft, activation, ensure_toolset) ; mutation « contrôle neutralisé » tuée par les deux refus, mutation « préfixe rhai » tuée par les deux témoins ; fmt, test --all-features 2151/0 (lib), clippy --all-features --all-targets et --features lymaille -D warnings verts).
-  [ ] Issue #128 : défauts serde et `created_at` du serveur ; test d'abord.
+  [x] Issue #128 : défauts serde et `created_at` du serveur ; test d'abord. Validé 2026-12-14 (validator PASS, batterie complète et banc PostgreSQL).
 
 Done when:
   Les `Scenario` sont verts sous `lymaille` ; la spec est relue et approuvée avant ./toolset.rs.

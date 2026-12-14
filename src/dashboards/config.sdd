@@ -39,7 +39,7 @@ Raises:
   `DashboardsError::AlreadyConfigured` (`013`), `NotConfigured` (`012`).
 
 Depends on:
-  ./registry.sdd, ./model.sdd, ./error.sdd, @std::sync::OnceLock.
+  ./registry.sdd, ./model.sdd, ./error.sdd, `crate::auth::AuthPrincipal`, @async_trait, @std::sync::OnceLock.
 
 Tasks:
   [x] Tests d'abord, **dans un processus de test dédié** (la cellule n'est posable qu'une fois par processus ; mécanisme de `tests/workflow_policy.rs`, `./../workflow/definition.sdd`), puis ./config.rs. Un fichier
@@ -49,7 +49,7 @@ Tasks:
 
 Can modify:
   /tests/dashboards_config.rs
-  [ ] Issue #115 : le trait et `with_write_check` ; test d'abord.
+  [x] Issue #115 : le trait et `with_write_check` ; test d'abord. Validé 2026-12-14 (validator PASS, batterie complète et banc PostgreSQL).
 
 Done when:
   Les `Scenario` sont verts sur `dashboards` et `--all-features` ; la spec est relue et approuvée avant ./config.rs.
