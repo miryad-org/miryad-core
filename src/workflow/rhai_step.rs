@@ -1678,7 +1678,7 @@ import_template("zz_module_absent", #{});
         let grand = "x".repeat(10_000);
         let script = format!(r#"print("salut"); debug(42); print("{grand}");"#);
 
-        tracing::subscriber::with_default(
+        crate::test_trace::with_default(
             tracing_subscriber::registry::Registry::default().with(CoucheJournal(journal.clone())),
             || {
                 let mut moteur = super::build_script(Vec::new(), &run);

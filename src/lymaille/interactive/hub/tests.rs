@@ -1786,22 +1786,14 @@ impl tracing::field::Visit for MessageVisitor {
     }
 }
 
-/// Répartiteur permanent du processus de test (`hub.sdd`, Q5 amendement a) : `tracing-core` fige pour tout le
-/// processus l'intérêt d'un point de trace tant qu'un seul répartiteur a jamais vécu. Ce `Dispatch` est
-/// enregistré auprès de `tracing-core` (`Dispatch::new`) et gardé vivant dans un `OnceLock` ; il ne devient pas
-/// le défaut global (aucun `set_global_default`, qui entrerait en conflit avec les autres tests du crate).
-fn garder_repartiteur_permanent() {
-    static PERMANENT: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
-    PERMANENT.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
-}
-
+/// Pose la capture par `crate::test_trace::set_default`, dont le gardien d'intérêt tient les répartiteurs
+/// permanents que `hub.sdd` (Q5, amendement a) exige : enregistrés, jamais posés en défaut.
 pub(crate) fn capture_traces() -> (tracing::subscriber::DefaultGuard, CapturedTraces) {
     use tracing_subscriber::layer::SubscriberExt as _;
-    garder_repartiteur_permanent();
     let captured = CapturedTraces::default();
     let subscriber =
         tracing_subscriber::registry::Registry::default().with(CaptureLayer(Arc::clone(&captured.0)));
-    let guard = tracing::subscriber::set_default(subscriber);
+    let guard = crate::test_trace::set_default(subscriber);
     (guard, captured)
 }
 

@@ -261,6 +261,12 @@ pub mod embedding;
 #[cfg(all(test, feature = "db"))]
 pub(crate) mod test_pg;
 
+/// Pose des abonnés `tracing` de test, sans cache d'intérêt empoisonné (`./test_trace.sdd`,
+/// issue #117) : `set_default` et `with_default` posent le gardien d'intérêt puis délèguent.
+/// Code de test seulement.
+#[cfg(test)]
+pub(crate) mod test_trace;
+
 #[cfg(test)]
 mod tests {
     /// Scénario verrouillé : « workflow gated par la feature workflow » (`./lib.sdd`, amendement

@@ -1139,7 +1139,7 @@ mod tests {
         let subscriber = tracing_subscriber::registry::Registry::default()
             .with(CaptureLayer(std::sync::Arc::clone(&captured)))
             .with(CaptureTousTargets(std::sync::Arc::clone(&captured_tout)));
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = crate::test_trace::set_default(subscriber);
 
         let jeton = forward_token(Some(&*hote), &alice, "G_prod", "fwd", None)
             .await

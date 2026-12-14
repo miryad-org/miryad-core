@@ -408,7 +408,7 @@ mod tests {
         let captured = std::sync::Arc::new(CapturedTraces::default());
         let subscriber = tracing_subscriber::registry::Registry::default()
             .with(CaptureLayer(std::sync::Arc::clone(&captured)));
-        let _garde = tracing::subscriber::set_default(subscriber);
+        let _garde = crate::test_trace::set_default(subscriber);
 
         let request = McpRequest {
             context: "G_prod",

@@ -1557,7 +1557,7 @@ mod tests {
             let captured = TracesCapturees::default();
             let subscriber = tracing_subscriber::registry::Registry::default()
                 .with(CoucheCapture(std::sync::Arc::clone(&captured.0)));
-            let garde = tracing::subscriber::set_default(subscriber);
+            let garde = crate::test_trace::set_default(subscriber);
             (garde, captured)
         }
     }

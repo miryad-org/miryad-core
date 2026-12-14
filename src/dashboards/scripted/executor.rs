@@ -167,7 +167,7 @@ mod tests {
         let captured = CapturedTraces::default();
         let subscriber =
             tracing_subscriber::registry::Registry::default().with(CaptureLayer(Arc::clone(&captured.0)));
-        let guard = tracing::subscriber::set_default(subscriber);
+        let guard = crate::test_trace::set_default(subscriber);
         (guard, captured)
     }
 

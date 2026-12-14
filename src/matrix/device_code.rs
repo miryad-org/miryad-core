@@ -831,7 +831,7 @@ mod tests {
             .with_ansi(false)
             .with_writer(move || writer.clone())
             .finish();
-        let guard = tracing::subscriber::set_default(subscriber);
+        let guard = crate::test_trace::set_default(subscriber);
 
         let result = run(&fake, None, &new_prompts()).await;
         drop(guard);

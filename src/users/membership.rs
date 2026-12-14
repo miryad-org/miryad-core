@@ -160,8 +160,7 @@ async fn reconcile_group_memberships<C: ConnectionTrait>(
 }
 
 /// Capture des traces `tracing` émises par cette crate (`target` préfixé `miryad_core`), pattern
-/// de `auth/oidc.rs` dupliqué en ligne dans `./user.rs` et `./group.rs` — le garde d'intérêt
-/// global anti-flakiness posé en 70d5b3f y est inclus. La tâche B2a étant bornée en `Owns` à
+/// de `auth/oidc.rs` dupliqué en ligne dans `./user.rs` et `./group.rs`. La tâche B2a étant bornée en `Owns` à
 /// `membership.rs` + `service_account.rs` (un auxiliaire partagé ne peut pas vivre dans
 /// `./mod.rs`), le pattern est centralisé ici et réutilisé par les tests de
 /// `./service_account.rs` plutôt que dupliqué une quatrième fois.
@@ -219,68 +218,13 @@ pub(crate) mod trace_capture {
         }
     }
 
-    /// Garde d'intérêt globale contre le flakiness de la capture (fix tâche F, 70d5b3f) — miroir
-    /// exact de celles de `./user.rs` et `./group.rs` : le `Interest` d'un callsite est un
-    /// atomique GLOBAL dans `tracing-core` 0.1.36, recalculé à chaque enregistrement de
-    /// `Dispatch`, avec un raccourci `has_just_one` : quand un seul dispatcher est vivant, le
-    /// premier déclenchement d'un callsite évalue son intérêt avec le défaut du thread émetteur —
-    /// sans notre `set_default`, le `NoSubscriber` global répond `Interest::never()`, ce `never`
-    /// est mémorisé sur le callsite et le macro `debug!` court-circuite avant même de consulter
-    /// notre souscripteur thread-local : la capture reste vide (`[]`). L'émetteur empoisonneur
-    /// est tout test déclenchant ces traces SANS capture (les syncs des tests voisins de ce
-    /// fichier, les provisionnements de `./service_account.rs`). Deux `Dispatch` fuités à vie
-    /// (deux pour que `has_just_one` retombe définitivement à `false` après le `retain` des
-    /// entrées mortes) sur un souscripteur qui répond toujours `sometimes` garantissent que tout
-    /// recalcul croise au moins un dispatcher vivant non-`never` ; la création du gardien
-    /// reconstruit aussi l'intérêt des callsites déjà empoisonnés. Jamais posé comme défaut, il
-    /// ne reçoit aucun événement et ne change le contrat d'aucun autre test.
-    #[derive(Debug)]
-    struct InterestGuard;
-
-    impl tracing::Subscriber for InterestGuard {
-        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
-            false
-        }
-
-        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
-        }
-
-        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
-
-        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
-
-        fn event(&self, _event: &tracing::Event<'_>) {}
-
-        fn enter(&self, _span: &tracing::span::Id) {}
-
-        fn exit(&self, _span: &tracing::span::Id) {}
-
-        fn register_callsite(&self, _metadata: &tracing::Metadata<'_>) -> tracing::subscriber::Interest {
-            tracing::subscriber::Interest::sometimes()
-        }
-    }
-
-    /// Pose le gardien d'intérêt (idempotent, une seule création par processus) ;
-    /// statique jamais droppée, sans effet hors le cache d'intérêt global.
-    fn install_interest_guard() {
-        static GUARD: std::sync::OnceLock<[tracing::dispatcher::Dispatch; 2]> = std::sync::OnceLock::new();
-        GUARD.get_or_init(|| {
-            [
-                tracing::dispatcher::Dispatch::new(InterestGuard),
-                tracing::dispatcher::Dispatch::new(InterestGuard),
-            ]
-        });
-    }
-
     pub(crate) fn capture_traces() -> (tracing::subscriber::DefaultGuard, CapturedTraces) {
         use tracing_subscriber::layer::SubscriberExt as _;
 
-        install_interest_guard();
         let captured = CapturedTraces::default();
         let subscriber =
             tracing_subscriber::registry::Registry::default().with(CaptureLayer(Arc::clone(&captured.0)));
-        let guard = tracing::subscriber::set_default(subscriber);
+        let guard = crate::test_trace::set_default(subscriber);
         (guard, captured)
     }
 }

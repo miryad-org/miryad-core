@@ -373,7 +373,7 @@ mod tests {
         use tracing_subscriber::layer::SubscriberExt as _;
         let traces = TracesCapturees::default();
         let abonne = tracing_subscriber::registry::Registry::default().with(CoucheCapture(traces.clone()));
-        (tracing::subscriber::set_default(abonne), traces)
+        (crate::test_trace::set_default(abonne), traces)
     }
     use sea_orm::{ConnectionTrait, Database, DatabaseConnection, DbBackend, DbErr, Statement};
     use std::sync::atomic::Ordering;
