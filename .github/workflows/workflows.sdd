@@ -268,10 +268,10 @@ Tasks:
     --test feeds_mcp --test events_dispatch` ; un échec fait échouer le job. Preuve : les mêmes commandes jouées sur le banc local, vertes ;
     la preuve en CI vient au premier push. Fichier : ./ci.yml.
     Validé 2026-12-05 (validator PASS : ./ci.yml seul touché ; job `banc-pg` : boucle `--ignored` inchangée (10 filtres), courses sans `--ignored` `--lib lymaille::` conservée + `--lib feeds::`, `--lib notifications::`, `--lib embedding::`, `--lib triggers::`, `--no-fail-fast --test notifications_rest --test notifications_mcp --test feeds_mcp --test events_dispatch` (`--no-fail-fast` ajouté par le primary pour un diagnostic complet), comptées dans le total, échec bloquant, garde total 0 conservée ; `MIRYAD_TEST_PG_URL` au seul job, checkout/toolchain/cache inchangés, aucun test Restate/podman/Matrix sélectionné ; YAML valide, `bash -n` OK ; rejeu du script complet contre le banc local : boucle 104, courses 614+101+40+52+64+14, total 989, rc 0. La preuve en CI vient au premier push.)
-  [ ] E1 — `../../e2e/pg-tests.sh` et `banc-pg` qui l'appelle ; preuve : verte sur le banc local, en `--all-features` et sous les features de chaque profil.
-  [ ] E2 — Image Restate épinglée dans `../../tests/workflow_restate.rs` et `../../tests/workflow_periodic.rs` (constante `IMAGE` et textes qui la citent, rien d'autre).
-  [ ] E3 — `matrix_live` sous PostgreSQL (`../../src/matrix/client.sdd`, amendement 2026-12-14) ; après E1.
-  [ ] E4 — `./e2e.yml`, `../../e2e/matrix-up.sh` et la dépendance dans `./publish.yml` ; preuve : un lancement complet vert sur GitHub avant tout tag.
+  [x] E1 — `../../e2e/pg-tests.sh` et `banc-pg` qui l'appelle ; preuve : verte sur le banc local, en `--all-features` et sous les features de chaque profil. Validé 2026-12-14 (validator PASS ; CI complète et E2E verts sur GitHub, runs 49309606532 et 49309606186).
+  [x] E2 — Image Restate épinglée dans `../../tests/workflow_restate.rs` et `../../tests/workflow_periodic.rs` (constante `IMAGE` et textes qui la citent, rien d'autre). Validé 2026-12-14 (validator PASS ; CI complète et E2E verts sur GitHub, runs 49309606532 et 49309606186).
+  [x] E3 — `matrix_live` sous PostgreSQL (`../../src/matrix/client.sdd`, amendement 2026-12-14) ; après E1. Validé 2026-12-14 (validator PASS ; CI complète et E2E verts sur GitHub, runs 49309606532 et 49309606186).
+  [x] E4 — `./e2e.yml`, `../../e2e/matrix-up.sh` et la dépendance dans `./publish.yml` ; preuve : un lancement complet vert sur GitHub avant tout tag. Validé 2026-12-14 (validator PASS ; CI complète et E2E verts sur GitHub, runs 49309606532 et 49309606186).
 
 Done when:
   La CI prouve les tests, le harnais et le formatage sur chaque combinaison de features, et un
