@@ -156,6 +156,35 @@ Must:
   Compiler sous `#[cfg(feature = "matrix")]`.
   **Amendement 2026-12-12 (issue #132)** : l'analyse d'un `room_id` passe par la même règle que `config::validate_room_id` (`!` seul →
     `InvalidId`).
+  **Amendement 2026-12-14 (issue #130, `matrix#DEC-5`)** :
+    - `send` et `edit` : une erreur de jonction `SessionRejected` est conservée, comme une erreur retryable ; elle ne devient plus
+      `RoomUnavailable`.
+    - Salle connue du client à l'état **invité** (`Room::state() == Invited`) : `send`, `edit` et `recent_messages` rendent
+      @MatrixError::InvitePending(salle) sans aucune requête ; l'invitation n'est **jamais** acceptée par ces appels — l'hôte
+      appelle `join_room`. Une salle **inconnue** du client (réplica qui ne synchronise pas) garde la jonction à la demande :
+      le client ne peut pas savoir qu'elle est une invitation sans la demander.
+    - La tâche de persistance, sur `SessionChange::UnknownToken`, journalise le code `MRD-MATRIX-011` ; aucun chemin n'émet
+      `MRD-MATRIX-002` tant qu'une session est enregistrée.
+  **Amendement 2026-12-14 (issue #131, `matrix#DEC-6`)** :
+    - `build_client` traduit `StoreError::Cipher` de `SeaOrmCryptoStore::open` en @MatrixError::StorePassphrase.
+    - La restauration d'une session d'un autre compte ou appareil rend @MatrixError::StoreMismatch (./error.sdd). La session
+      importée reste enregistrée, comme pour tout échec de restauration.
+    - `Client::subscribe_to_duplicate_key_upload_errors` est souscrit **avant** la restauration ; le signal est mémorisé dans
+      `Inner` pour ./sync.sdd, et journalisé (`tracing::error!`, code `MRD-MATRIX-014`, sans clé).
+    - `pub async fn reset_store(db: &DatabaseConnection, account_key: &str) -> Result<(), MatrixError>`, fonction associée de
+      @MatrixClient : efface tout ce que le store porte pour ce compte (./store/crypto.sdd), session comprise. Les anciennes clés
+      de déchiffrement sont perdues. Appelée par l'hôte seulement, jamais par la crate ; aucun client de ce compte ne doit être
+      vivant (rustdoc). Ensuite : `import_session` ou `login_with_device_code`.
+  **Amendement 2026-12-14 (issue #133, `matrix#DEC-7`, mesuré au banc Palpo 0.4.0 + MAS 1.26.0)** — une session importée **avec**
+    un `refresh_token` issu de `/login` (`"refresh_token": true`) est rafraîchie et la rotation persistée : envoi réussi après
+    expiration, puis `connect` et envoi après une seconde expiration. La rustdoc de `import_session` et de @SessionImport le dit,
+    à la place de « le jeton d'accès importé n'est jamais rafraîchi » (tâche K), avec les conditions : le `refresh_token` doit
+    venir de l'API Matrix (un jeton OAuth, par exemple de device code, n'est pas utilisable ainsi) ; `/_matrix/client/v3/refresh`
+    du `homeserver_url` doit atteindre MAS. **Sans** `refresh_token` (session personnelle ou jeton de compatibilité), la session
+    vit la durée fixée à l'émission, puis les appels rendent `SessionRejected`.
+    ../../tests/matrix_live.rs gagne `imported_session_is_refreshed` (`#[ignore]`) : il ouvre une session par mot de passe auprès
+    de MAS, l'importe en pointant sur un relais local au test (`/login`, `/logout`, `/refresh` vers `MIRYAD_MATRIX_MAS_URL`, le
+    reste vers `MIRYAD_MATRIX_HOMESERVER`), envoie, attend l'expiration, envoie, reconstruit par `connect`, attend, envoie.
 
 Must not:
   Exposer `matrix_sdk::Client` ; émettre une requête réseau à la construction du `Client` hors restauration ;
@@ -309,6 +338,12 @@ Tasks:
     Validé 2026-12-13 (validator Sonnet PASS : batterie complète et banc PostgreSQL de la bibliothèque).
   [x] Amendement 2026-12-14 (E2E, `../../.github/workflows/workflows.sdd` E3, DSD `miryad-core` `DEC-4`, `DEC-6`) : `../../tests/matrix_live.rs` n'emploie plus SQLite ; chaque test
     ouvre un schéma PostgreSQL neuf sur `MIRYAD_TEST_PG_URL` (variable absente → échec explicite, comme les `MIRYAD_MATRIX_*`), migrations du store appliquées. Assertions et noms de tests inchangés. Validé 2026-12-14 (validator PASS ; CI complète et E2E verts sur GitHub, runs 49309606532 et 49309606186).
+  [ ] Amendement 2026-12-14 (#130) : tests d'abord (salle invitée et jeton refusé contre le faux homeserver local), puis
+    ./client.rs. Après ./error.sdd.
+  [ ] Amendement 2026-12-14 (#131) : tests d'abord (`StorePassphrase`, `reset_store`), puis ./client.rs ; cas `StoreMismatch` et
+    `StoreKeysConflict` ajoutés à ../../tests/matrix_live.rs (`#[ignore]`, banc E2E). Après ./store/crypto.sdd et ./sync.sdd.
+  [ ] Amendement 2026-12-14 (#133) : test `imported_session_is_refreshed` puis rustdoc. Avec la tâche E5 de
+    ../../.github/workflows/workflows.sdd.
 
 Done when:
   Les `Scenario` unitaires sont verts ; `../../tests/matrix_live.rs` est écrit et a été exécuté au moins
@@ -364,3 +399,23 @@ Scenario: envoi idempotent (test live)
   Given une session importée valide et une salle de test
   When `send` est appelé deux fois avec le même `txn_id`
   Then les deux appels rendent le même `event_id` et la salle ne contient qu'un seul message
+
+Scenario: envoyer dans une salle seulement invitée ne la rejoint pas (2026-12-14)
+  Given un client dont la synchronisation a rapporté une invitation
+  When `send`, `edit` puis `recent_messages` visent cette salle
+  Then chacun rend `InvitePending` avec son identifiant, et aucune requête `join` ni `send` n'est émise
+
+Scenario: un jeton refusé à la jonction reste une session rejetée (2026-12-14)
+  Given un homeserver qui répond `401 M_UNKNOWN_TOKEN` à la jonction
+  When `send` vise une salle inconnue
+  Then le résultat est `SessionRejected`
+
+Scenario: une phrase changée est nommée, et reset_store répare (2026-12-14)
+  Given un store créé avec une passphrase
+  When `connect` est appelé avec une autre, puis `reset_store`, puis `connect`
+  Then les résultats sont `StorePassphrase`, `Ok`, `NotLoggedIn`
+
+Scenario: une session importée avec refresh_token survit à l'expiration (test live, 2026-12-14)
+  Given une session de mot de passe à durée courte, avec son `refresh_token`
+  When on envoie, on attend l'expiration, on envoie, on reconstruit par `connect`, on attend et on envoie encore
+  Then les trois envois réussissent

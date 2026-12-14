@@ -195,6 +195,9 @@ S'appliquent `miryad-core#CON-1` (bibliothèque, pas déployable), `miryad-core#
     - **Source:** issue #26 (point « propagation d'échec », reporté le 2026-10-04) ; user instruction, 2026-11-23 (arbitrage : champ sur tout step, sortie `{"error": {"message"}}`, aval exécuté, tous les échecs terminaux)
     - **Realized by:** SpecDD /src/workflow/definition.sdd, SpecDD /src/workflow/interpreter.sdd, SpecDD /src/workflow/mod.sdd
     - **Verified by:** `AC-18`
+- **FR-23 - MUST:** Un script ne sort pas de son step : `print` et `debug` deviennent des traces bornées, et un `import` ne
+  résout que des fichiers réellement situés sous une entrée de `resolver_path` (issue #137).
+    - **Realized by:** `SpecDD /src/workflow/rhai_step.sdd`
 
 ## Constraints
 
@@ -440,6 +443,13 @@ S'appliquent `miryad-core#CON-1` (bibliothèque, pas déployable), `miryad-core#
       est ré-exporté à plat ; l'interpréteur absorbe l'`Err` d'un step `continue` sans interrompre la couche ; le kind `subworkflow` ne change pas (l'échec de l'enfant est déjà une
       erreur terminale du step parent) ; aucune migration, un DAG sans le champ se relit et se réécrit à l'identique. **Annulation (précisé le 2026-12-05, constat du validator du lot `on_failure`)** : annuler ou tuer l'invocation d'un step isolé, ou le run enfant d'un `subworkflow`, le fait échouer (le `409` revient comme `Err` terminal du step) — sous `continue`, cet échec est absorbé comme les autres et le run se poursuit. Pour arrêter tout le run, on annule le run parent : cette annulation-là n'atteint jamais le règlement du step (`settle`). Aucun code dédié.
     - **Source:** user instruction, 2026-11-23 ; précision sur l'annulation, user instruction, 2026-12-05
+- **DEC-17 - Sorties et imports des scripts bornés (2026-12-14)**
+    - **Context:** `FileModuleResolver` accepte les chemins absolus, `../` et les liens sortants ; `print`/`debug` écrivent sur
+      la sortie standard de l'hôte.
+    - **Decision:** résolveur propre à la crate, qui vérifie le **chemin réel** (liens suivis) sous la racine ; `print`/`debug`
+      vers `tracing::debug!`, bornés. Conséquence assumée : dépendance `rhai` directe (optionnelle, feature `workflow`).
+    - **Alternatives:** refuser seulement `..` et l'absolu (un lien sortant passait) ; jeter les sorties (perte de débogage).
+    - **Source:** user instruction, 2026-12-14
 
 ## Operations and Resilience
 

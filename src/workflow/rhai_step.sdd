@@ -187,8 +187,31 @@ Must:
     ni aux autres steps ni au run.
   Compiler uniquement sous la combinaison de features `workflow` **et** `vynil-core/rhai` (`Depends
     on` — jamais l'un sans l'autre).
+  **Amendement 2026-12-14 (issue #137, `dsd/miryad-core/workflow.md` `DEC-17`) — sorties du script** : `build_script` pose
+    `engine.on_print` et `engine.on_debug` : chaque appel devient un événement `tracing::debug!` portant les champs structurés
+    `run_key` et `step_id`, et le texte borné à `MAX_SCRIPT_OUTPUT = 4096` octets (coupé sur une frontière de caractère, suivi de
+    `…`). `on_debug` ajoute au message la position rendue par rhai. Rien n'est écrit sur la sortie standard du processus.
+  **Amendement 2026-12-14 (issue #137, `DEC-17`) — résolveur de modules borné** : `FileModuleResolver` accepte un chemin absolu
+    ou `../`, et suit les liens symboliques hors de sa base. `build_script` installe à sa place un type privé `BoundedResolver`
+    (implémentation de `rhai::module_resolvers` / `ModuleResolver`), qui porte les entrées de `resolver_path` dans l'ordre.
+    Pour un `import "<p>"` :
+    1. `<p>` absolu ou contenant un composant `..` ⇒ erreur, sans accès disque ;
+    2. pour chaque racine, dans l'ordre : candidat = racine + `<p>`, extension forcée à `rhai` (comme `FileModuleResolver`) ;
+      candidat absent ⇒ racine suivante ;
+    3. candidat et racine sont canonicalisés (liens suivis) ; si le candidat réel n'est pas sous la racine réelle ⇒ erreur,
+      **sans** essayer les racines suivantes ;
+    4. sinon, résolution déléguée à `FileModuleResolver::new_with_path(racine)` ;
+    aucune racine ne porte le module (dont `resolver_path` vide) ⇒ `ErrorModuleNotFound`. Le refus (cas 1 et 3) est une erreur
+    d'exécution `import refusé hors du resolver_path: <p>` : le message cite `<p>` tel qu'écrit par le script, jamais un chemin
+    du serveur. Les liens **internes** à la racine passent (montage d'une ConfigMap Kubernetes : `fichier → ..data/fichier`).
+    Les `import` écrits dans un module importé passent par le même résolveur.
+  Dépendance (amende « aucune dépendance `rhai` directe ») : implémenter `ModuleResolver` exige de nommer ses types, que
+    `vynil_core::engine` ne ré-exporte pas. `/Cargo.toml` déclare `rhai = { version = "1", optional = true }`, activée par la
+    feature `workflow` ; cargo unifie avec la version et les features de `vynil-core`.
 
 Must not:
+  Écrire sur `stdout` depuis un script (`print`, `debug`) ; résoudre un module dont le fichier réel est hors de toute entrée
+    de `resolver_path` ; citer un chemin du système de fichiers du serveur dans un message d'erreur d'import.
   Appeler `Script::eval_map_json` (ou toute méthode de `Script`) directement dans le corps `async` de
     `run`, hors `spawn_blocking` : l'évaluation Rhai est synchrone et potentiellement longue (script
     fourni par un admin, boucle ou récursion possible côté Rhai) — l'exécuter directement bloquerait
@@ -328,6 +351,8 @@ Tasks:
     processus de test avorte, ne corriger aucun plafond : rapport et STOP (c'est un arbitrage). Un fichier : ./rhai_step.rs.
   [x] B6 (2026-10-30, `FR-14`, `CON-8`) : variable `vars` (« Variables de run ») ; `Scenario` « vars ». Après B1 (./step.sdd)
     et A4. Un fichier : ./rhai_step.rs.
+  [ ] Issue #137 (amendement 2026-12-14) : tests d'abord (les quatre `Scenario` de 2026-12-14), puis ./rhai_step.rs et la seule
+    ligne de dépendance `rhai` de /Cargo.toml.
 
 Done when:
   Les `Scenario` (ceux de #27 compris) ont chacun un test nommé distinct et vert, sur la combinaison de features
@@ -524,3 +549,24 @@ Scenario: vars est lisible, modifiable localement et sans panique (2026-10-30, l
   Given `RunInfo.vars = {"project": "p1"}`
   When `run` exécute `#{ a: vars.project }` puis `vars.project = "x"; #{ b: vars.project }`
   Then le premier rend `{"a": "p1"}`, le second `{"b": "x"}` sans panique, et un `run` suivant avec les mêmes `vars` relit `p1`
+
+Scenario: print et debug partent dans les traces, bornés (2026-12-14)
+  Given un abonné de capture et un moteur de `build_script`
+  When le script exécute `print("salut")`, `debug(42)` puis `print` d'une chaîne de 10000 caractères
+  Then trois événements `debug` portent `run_key` et `step_id` ; le dernier texte fait au plus 4096 octets plus `…`
+
+Scenario: un import absolu ou remontant est refusé (2026-12-14)
+  Given un `resolver_path` d'un répertoire, et un module existant dans son répertoire parent
+  When le script exécute `import "../m" as m;`, puis `import "<chemin absolu du module>" as m;`
+  Then chaque exécution échoue avec `import refusé hors du resolver_path`, et le message ne contient pas le chemin du répertoire
+
+Scenario: un lien symbolique sortant est refusé, un lien interne passe (2026-12-14)
+  Given dans la racine `dehors.rhai`, lien vers un fichier hors de la racine, et la disposition d'une ConfigMap
+    (`..2026/m.rhai`, `..data → ..2026`, `m.rhai → ..data/m.rhai`)
+  When le script importe `dehors`, puis `m`
+  Then le premier échoue avec le refus, le second rend la valeur exportée par `m`
+
+Scenario: l'ordre des racines et les imports imbriqués sont conservés (2026-12-14)
+  Given deux racines portant chacune `commun.rhai`, et un module de la seconde qui importe `"../x"`
+  When le script importe `commun`, puis ce module
+  Then `commun` est celui de la première racine, et l'import imbriqué est refusé

@@ -1,0 +1,55 @@
+Spec: test_trace — pose des abonnés `tracing` de test, sans cache d'intérêt empoisonné
+
+Platform: Rust/miryad-core/lib et tests d'intégration — code de test seulement
+
+Purpose:
+  `tracing` mémorise l'intérêt d'un callsite pour tout le processus. Un test qui émet une trace sans abonné de capture peut
+    faire mémoriser `never`, et la capture thread-local d'un test voisin reste alors vide : échec intermittent (issue #117).
+    La parade (gardien d'intérêt) était copiée dans quatre fichiers et absente d'une vingtaine d'autres qui posent un abonné.
+    Un seul point de pose. Fichier neuf.
+
+Owns:
+  ./test_trace.rs
+
+Can modify:
+  ./lib.rs — la seule déclaration `#[cfg(test)] pub(crate) mod test_trace;`.
+  Tout fichier de test (bloc `#[cfg(test)]`, `tests.rs` voisin, ../tests/*.rs) qui appelle `tracing::subscriber::set_default` ou
+    `with_default`, et seulement ces appels et les copies du gardien (`InterestGuard`, `install_interest_guard`), supprimées.
+    Les couches et structures de capture propres à chaque fichier restent où elles sont.
+
+Must:
+  `pub(crate) fn set_default<S>(subscriber: S) -> tracing::subscriber::DefaultGuard` et
+    `pub(crate) fn with_default<S, T>(subscriber: S, f: impl FnOnce() -> T) -> T`, mêmes bornes que les fonctions de `tracing`
+    qu'elles enveloppent : posent le gardien, puis délèguent.
+  Gardien : deux `Dispatch` créés une seule fois par processus et jamais libérés, sur un abonné privé dont `register_callsite`
+    rend `Interest::sometimes()` et qui ne reçoit jamais d'événement (comportement des copies actuelles).
+  Le fichier ne dépend que de `std` et de `tracing` (aucun `crate::`) : les tests d'intégration le compilent par
+    `#[path = "../src/test_trace.rs"] mod test_trace;` (crates séparées, mêmes tests parallèles).
+  Un test de ce fichier parcourt `src/` et `tests/` et échoue en nommant tout fichier, autre que celui-ci, qui contient
+    `subscriber::set_default(` ou `subscriber::with_default(`.
+
+Must not:
+  Poser un abonné global (`set_global_default`) ; changer l'assertion d'un test existant.
+
+Depends on:
+  @std, @tracing
+
+Exposes:
+  `set_default`, `with_default`.
+
+Tasks:
+  [ ] Issue #117 : le test de parcours d'abord (rouge : appels directs existants), puis ./test_trace.rs, puis le remplacement
+    dans les fichiers, par groupes de modules.
+
+Done when:
+  Les `Scenario` sont verts sur les cinq profils ; plus aucune copie du gardien.
+
+Scenario: une trace émise avant la capture est quand même capturée
+  Given un callsite déjà exécuté sur un autre fil sans abonné
+  When un abonné de capture est posé par `set_default` puis le callsite est rejoué
+  Then l'événement est capturé
+
+Scenario: aucun appel direct ne subsiste
+  Given les fichiers de `src/` et `tests/`
+  When le test de parcours s'exécute
+  Then aucun fichier autre que ./test_trace.rs ne contient un appel direct

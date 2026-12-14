@@ -158,6 +158,11 @@ Must:
     Chaque étape de tests échoue si **aucun** test n'a été exécuté (jamais de succès à vide). Les journaux de Palpo et MAS sont affichés sur échec seulement.
     Toutes les images (PostgreSQL, Palpo, MAS, Restate) sont épinglées par un tag de version explicite, vérifié publié à l'implémentation ; jamais `latest`.
     Aucun de ces fichiers n'est livré aux hôtes ni inclus dans la crate publiée.
+  **Amendement 2026-12-14 (issue #133, `matrix#DEC-7`)** : `../../e2e/matrix-up.sh` active les mots de passe de MAS, raccourcit
+    la durée des jetons de compatibilité rafraîchissables (`experimental.compat_token_ttl: 60`, sans effet sur le jeton du bot,
+    qui n'expire pas), crée un second compte à mot de passe tiré au hasard et écrit dans `$WORK/env` `MIRYAD_MATRIX_MAS_URL`,
+    `MIRYAD_MATRIX_PASSWORD_USER` et `MIRYAD_MATRIX_PASSWORD`. Le job `profil` ne change pas : le nouveau banc est un
+    `#[ignore]` de `matrix_live`.
 
 Must not:
   Publier alors que les tests ou le harnais ont échoué.
@@ -272,6 +277,8 @@ Tasks:
   [x] E2 — Image Restate épinglée dans `../../tests/workflow_restate.rs` et `../../tests/workflow_periodic.rs` (constante `IMAGE` et textes qui la citent, rien d'autre). Validé 2026-12-14 (validator PASS ; CI complète et E2E verts sur GitHub, runs 49309606532 et 49309606186).
   [x] E3 — `matrix_live` sous PostgreSQL (`../../src/matrix/client.sdd`, amendement 2026-12-14) ; après E1. Validé 2026-12-14 (validator PASS ; CI complète et E2E verts sur GitHub, runs 49309606532 et 49309606186).
   [x] E4 — `./e2e.yml`, `../../e2e/matrix-up.sh` et la dépendance dans `./publish.yml` ; preuve : un lancement complet vert sur GitHub avant tout tag. Validé 2026-12-14 (validator PASS ; CI complète et E2E verts sur GitHub, runs 49309606532 et 49309606186).
+  [ ] E5 — banc de renouvellement de session (#133) : `../../e2e/matrix-up.sh` ; preuve : verte sur le banc local, puis lancement
+    `workflow_dispatch` de `./e2e.yml`.
 
 Done when:
   La CI prouve les tests, le harnais et le formatage sur chaque combinaison de features, et un

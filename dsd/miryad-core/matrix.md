@@ -126,6 +126,13 @@ dont la remontée de code et de spec n'est pas prête) consommera `MatrixEventHa
     - **Source:** user instruction, 2026-12-06
     - **Realized by:** TBD (`SpecDD /src/matrix/events.sdd`)
     - **Verified by:** `AC-13`
+- **FR-17 - MUST:** Un hôte distingue par la variante d'erreur : une session refusée par le serveur, une salle inaccessible,
+  une invitation à accepter, et les trois désaccords entre magasin de chiffrement et session (autre appareil, clés déjà
+  publiées, passphrase changée) (issues #130, #131).
+    - **Realized by:** `SpecDD /src/matrix/error.sdd`, `/src/matrix/client.sdd`, `/src/matrix/sync.sdd`
+- **FR-18 - MUST:** L'hôte peut remettre à zéro le magasin d'un compte, par un appel explicite ; la crate ne le fait jamais
+  d'elle-même.
+    - **Realized by:** `SpecDD /src/matrix/store/crypto.sdd`
 
 ## Constraints
 
@@ -210,6 +217,24 @@ Source : `arch@c62a184`, « Client Matrix de bot ».
       `matrix` → `dep:rustls`), l'hôte n'a rien à faire ; même politique `ring` que `lymaille` `DEC-4`. Les sessions persistées par une 0.18 (pickles `vodozemac` 0.10) doivent se relire en 0.11.
     - **Verified by:** banc live Matrix rejoué 7/7 sous `matrix-sdk` 0.19 (Palpo 0.1.4 / MAS, 2026-11-18) ; suite de conformité du store verte ; batterie complète de `tooling.sdd`.
     - **Source:** user instruction, 2026-11-18 (arbitrage de #94, essai jetable puis cycles spécifiés)
+- **DEC-5 - Erreurs de session et d'invitation (2026-12-14)**
+    - **Decision:** variante propre pour le jeton refusé ; variante « invitation à accepter » — `send` n'accepte jamais une
+      invitation connue du client, l'hôte appelle `join_room`. `run_sync` rend la session refusée, plus `NotLoggedIn`.
+    - **Alternatives:** jonction automatique sur invitation (option) : écartée.
+    - **Source:** user instruction, 2026-12-14
+- **DEC-6 - Magasin désaccordé : erreurs typées et `reset_store` explicite (2026-12-14)**
+    - **Decision:** trois variantes non retryables, et une remise à zéro appelée par l'hôte seul.
+    - **Consequences:** `reset_store` perd les clés de déchiffrement du compte.
+    - **Alternatives:** remise à zéro automatique (perte de clés silencieuse) ; erreurs seules (contournement à la charge de
+      chaque hôte).
+    - **Source:** user instruction, 2026-12-14
+- **DEC-7 - Session importée : renouvelée si elle porte un jeton de rafraîchissement (2026-12-14)**
+    - **Context:** issue #133 ; la doc annonçait qu'un jeton importé n'est jamais rafraîchi.
+    - **Decision:** mesuré au banc (Palpo + MAS) : une session de `/login` avec `refresh_token` est rafraîchie et persistée par
+      le code existant. Aucune ligne de production ; documentation corrigée et banc E2E. Sans jeton de rafraîchissement (session
+      personnelle MAS), la session expire et rend `SessionRejected`.
+    - **Consequences:** `/_matrix/client/v3/refresh` doit être routé vers MAS. Ne solde pas `OI-1` (rotation OAuth).
+    - **Source:** user instruction, 2026-12-14 ; mesure du 2026-12-14
 
 ## SpecDD Realization
 
