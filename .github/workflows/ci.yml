@@ -23,6 +23,8 @@ jobs:
             args: ""
           - name: vanyline
             args: "--no-default-features --features swagger-ui,workflow,mcp,lymaille,matrix,dashboards,events,triggers,notifications,feeds,embedding,lymaille-feeds"
+          - name: monitoring-bot
+            args: "--no-default-features --features static-frontend,db,workflow,mcp,matrix"
           - name: complet
             args: "--all-features"
     steps:
@@ -65,6 +67,8 @@ jobs:
             args: ""
           - name: vanyline
             args: "--no-default-features --features swagger-ui,workflow,mcp,lymaille,matrix,dashboards,events,triggers,notifications,feeds,embedding,lymaille-feeds"
+          - name: monitoring-bot
+            args: "--no-default-features --features static-frontend,db,workflow,mcp,matrix"
           - name: complet
             args: "--all-features"
     steps:
