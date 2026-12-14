@@ -25,7 +25,8 @@ for course in \
   "--lib notifications::" \
   "--lib embedding::" \
   "--lib triggers::" \
-  "--no-fail-fast --test notifications_rest --test notifications_mcp --test feeds_mcp --test events_dispatch"
+  "--no-fail-fast --test notifications_rest --test notifications_mcp --test feeds_mcp --test events_dispatch" \
+  "--test events_dispatch -- --ignored"
 do
   echo "=== course : $course (sans --ignored) ==="
   # shellcheck disable=SC2086 # découpage voulu des arguments de la course

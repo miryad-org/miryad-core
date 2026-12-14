@@ -11,7 +11,7 @@ keywords = ["axum", "sea-orm", "rbac", "oidc", "crud"]
 categories = ["web-programming", "authentication"]
 # Les specs `.sdd` vivent à côté de leur source et ne sont pas embarquées dans le paquet publié ;
 # le bootstrap SpecDD et les définitions d'agents ne regardent pas les consommateurs.
-exclude = ["e2e/*", ".specdd/*", ".opencode/*", "**/*.sdd", "src/workflow/fixtures_rhai/*"]
+exclude = ["e2e/*", ".github/*", ".specdd/*", ".opencode/*", "**/*.sdd", "src/workflow/fixtures_rhai/*"]
 
 [[bin]]
 name = "miryad"

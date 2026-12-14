@@ -56,7 +56,8 @@ chmod -R a+rX "$WORK/palpo"
 
 $ENGINE run -d --name miryad-e2e-pg --network host -e POSTGRES_USER=miryad -e POSTGRES_PASSWORD="$PG_PASSWORD" -e POSTGRES_DB=miryad \
   $PG_IMAGE -c "port=$PG_PORT" -c listen_addresses=127.0.0.1 >/dev/null
-until $ENGINE exec miryad-e2e-pg pg_isready -h 127.0.0.1 -p $PG_PORT -U miryad -d miryad >/dev/null 2>&1; do sleep 1; done
+for i in $(seq 90); do $ENGINE exec miryad-e2e-pg pg_isready -h 127.0.0.1 -p $PG_PORT -U miryad -d miryad >/dev/null 2>&1 && break; sleep 1; done
+$ENGINE exec miryad-e2e-pg pg_isready -h 127.0.0.1 -p $PG_PORT -U miryad -d miryad >/dev/null
 sleep 2
 $ENGINE exec miryad-e2e-pg psql -h 127.0.0.1 -p $PG_PORT -U miryad -d miryad -qc "CREATE EXTENSION IF NOT EXISTS vector"
 for db in palpo mas; do $ENGINE exec miryad-e2e-pg psql -h 127.0.0.1 -p $PG_PORT -U miryad -d miryad -qc "CREATE DATABASE $db"; done
@@ -76,10 +77,10 @@ sleep 3
 TOKEN=$(mas manage issue-compatibility-token e2ebot "$DEVICE" | grep -oE 'mct_[A-Za-z0-9_]+' | head -1)
 [ -n "$TOKEN" ] || { echo "pas de jeton émis" >&2; exit 1; }
 for i in $(seq 30); do curl -fs -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:$PALPO_PORT/_matrix/client/v3/account/whoami" >/dev/null && break; sleep 1; done
-curl -sS -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:$PALPO_PORT/_matrix/client/v3/account/whoami"; echo
+curl -fsS -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:$PALPO_PORT/_matrix/client/v3/account/whoami"; echo
 ROOM=$(curl -fsS -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"preset":"private_chat","name":"e2e","initial_state":[{"type":"m.room.encryption","state_key":"","content":{"algorithm":"m.megolm.v1.aes-sha2"}}]}' \
-  "http://127.0.0.1:$PALPO_PORT/_matrix/client/v3/createRoom" | jq -r .room_id)
+  "http://127.0.0.1:$PALPO_PORT/_matrix/client/v3/createRoom" | jq -er .room_id)
 {
   echo "export MIRYAD_MATRIX_HOMESERVER=http://127.0.0.1:$PALPO_PORT"
   echo "export MIRYAD_MATRIX_PASSPHRASE=$(rand)"

@@ -9,6 +9,7 @@ jobs:
   profil:
     name: E2E (${{ matrix.name }})
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -43,10 +44,13 @@ jobs:
         run: |
           . "$RUNNER_TEMP/e2e/env"
           set -o pipefail
-          # shellcheck disable=SC2086
-          cargo test $FEATURES --test workflow_restate --test workflow_periodic -- --ignored --test-threads=1 \
-            --skip un_step_de_40_minutes_survit_aux_bornes_relevees_du_handler 2>&1 | tee restate.log
-          grep -qE "test result: ok\. [1-9]" restate.log
+          # Un journal et une garde par crate de test : aucune ne peut se taire derrière l'autre.
+          for banc in workflow_restate workflow_periodic; do
+            # shellcheck disable=SC2086
+            cargo test $FEATURES --test "$banc" -- --ignored --test-threads=1 \
+              --skip un_step_de_40_minutes_survit_aux_bornes_relevees_du_handler 2>&1 | tee "$banc.log"
+            grep -qE "test result: ok\. [1-9]" "$banc.log"
+          done
 
       - name: Tests live Matrix (sauf les bancs qui exigent un humain)
         shell: bash
@@ -67,6 +71,7 @@ jobs:
   restate-long:
     name: E2E (Restate, step de 40 minutes)
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
 
