@@ -29,6 +29,8 @@ Must:
     de `ts-rs`. Les dérives n'ajoutent aucun attribut `serde` et ne changent **aucune** sérialisation. Le `Model` n'est exporté que par l'export TypeScript de ../interactive/event.sdd (aucun `#[ts(export)]`).
   **Amendement du 2026-11-22 (DEC-32, `OI-14` (b)(c))** — le droit d'accord porte sur les **dépendances** d'un toolset (`lymaille::Toolset::dependencies`, sérialisées sous la clé `dependencies`, tableau de chaînes : les capacités brutes qu'il consomme), seul chemin par lequel un LLM atteint un module d'hôte. Un toolset qui dépend d'un module réservé à l'admin est donc réservé à l'admin, sans attribut en plus. **Défaut constaté le 2026-11-22 :** la fonction d'extraction partagée lisait une clé `modules` que `lymaille::Toolset` n'a jamais sérialisée (la clé est `dependencies` en 0.3.0 comme en 0.4.0) : le contrôle ne se déclenchait que sur un JSON écrit à la main ; elle lit désormais `dependencies` (voir ../interactive/activation.sdd).
   Compiler sous `#[cfg(feature = "lymaille")]`.
+  **Amendement 2026-12-13 (issue #128, ./mod.sdd)** : facultatifs dans le corps : `id`, `created_at`, et `owner_id`, `toolset_id`, `version`. `created_at` posé par le serveur à
+    la création, repris de la ligne existante à la mise à jour, quelle que soit la valeur reçue.
 
 Must not:
   Contrôler `check_grants` avant `check_toolset` ; mettre en cache un `CallerPrincipal` ; citer le source d'un module dans une erreur ; coder un `MRD-*`.
@@ -45,9 +47,7 @@ Tasks:
     six contrôles `cargo tree` ; les colonnes et l'unicité `(owner_id, toolset_id)` sont celles de `../migration.rs:160-172` et `:238-242`,
     migration non touchée ; le @check_toolset partagé de `./toolset.rs` est importé, non dupliqué ; les trois `Scenario` ont leur test distinct,
     cloisonnement exercé par `rest::core::list` ; zéro warning sur ./private_toolset.rs).
-    `before_update` ne repose pas `created_at` depuis `existing` : c'est le précédent de `./toolset.rs:121` (l'étape 4 de `toolset.sdd` qualifie
-    la pose de la date « création »), et sur le chemin réel la date traverse en @Unchanged par `mark_all_set` du moteur — asymétrie assumée avec
-    `./private_agent.rs`, dictée par les specs respectives.
+    Constat de ce jour, remplacé le 2026-12-13 (#128) : `before_update` reprend `created_at` de `existing`.
   [x] Arbitré le 2026-11-06 : messages `host prefix` et `invalid … id` nommés au `Must`.
   [x] Arbitré le 2026-11-06 : `created_at` d'un update reste porté par `rest::core` (@mark_all_set) et verrouillé par le test moteur ; pas de `Scenario` de plus.
   [x] Alignement sur le préfixe (arbitrage du 2026-11-06) : `H_`/`h_` rend « toolset id cannot use the host prefix » (aujourd'hui `h_` rend « catalog prefix ») ; tests d'abord (nouveau `Scenario`), puis ./private_toolset.rs.
@@ -70,6 +70,7 @@ Tasks:
     Validé 2026-11-23 (validator PASS, cycle commun avec ../interactive/activation.sdd : la fonction partagée (désormais @toolset_json_dependencies) lit `dependencies` — clé confirmée en source `lymaille` 0.3.0 et 0.4.0, BTreeSet sérialisé sans `skip` ; le test `sauvegarde_controle_la_dependance_d_un_vrai_toolset` construit le `Toolset` par la crate (`with_dependency` + `serde_json`), create ET update × draft ET active, verrou « sans code, nomme le module » ; rouge d'abord démontré sur le code avant correctif ; batterie complète 17+17 + fmt + `cargo tree` verts, 35 OK, aucun FAIL ; fixtures anciennes `modules`→`dependencies` sans perte de Scenario).
   [x] #118 (2026-12-12) : les hooks lisent `raw_admin_only_modules()` ; `Scenario` « un non-admin ne sauvegarde pas … », test d'abord par la fonction publique du hook. Dépend de ../identity.sdd.
     Validé 2026-12-12 (synthèse validator PASS après un FAIL corrigé — forme tableau d'un toolset non contrôlée à la sauvegarde — : mutations discriminantes, `cargo test` sur les quatre profils, clippy quatre profils, `cargo hack`, `cargo tree`, `specdd lint`, banc PostgreSQL `lymaille::` et `workflow::`).
+  [x] Issue #128 : défauts serde et `created_at` du serveur ; test d'abord. Validé 2026-12-14 (validator PASS, batterie complète et banc PostgreSQL).
 
 Done when:
   Les `Scenario` sont verts sous `lymaille` ; la spec est relue et approuvée avant ./private_toolset.rs.
@@ -128,3 +129,8 @@ Scenario: l'export TypeScript du Model correspond à la sérialisation
   Given un `Model` construit avec toutes ses colonnes, sérialisé en JSON, et l'export TypeScript de ../interactive/event.sdd écrit dans un répertoire temporaire
   When la déclaration `PrivateToolsetModel.ts` est lue
   Then chaque clé du JSON est une propriété de la déclaration avec le type attendu (`string` pour les dates, `number` pour les entiers), sans propriété en plus ; la sérialisation du `Model` n'a pas changé
+
+Scenario: le corps minimal suffit et les dates sont celles du serveur
+  Given un corps sans les champs facultatifs, puis le même avec un `created_at` du passé
+  When la ressource est créée, puis mise à jour
+  Then les deux écritures réussissent, `created_at` est l'instant de création et ne change plus, les colonnes dérivées sont remplies

@@ -12,6 +12,7 @@ use std::sync::OnceLock;
 use super::error::DashboardsError;
 use super::model::DashboardDef;
 use super::registry::WidgetRegistry;
+use crate::auth::AuthPrincipal;
 
 /// Bornes d'une définition de tableau de bord (DSD `miryad-core/dashboards`, `FR-1`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,11 +39,23 @@ pub trait DashboardDefaults: Send + Sync + 'static {
     fn default_for(&self, screen: &str) -> Option<DashboardDef>;
 }
 
+/// Contrôle d'écriture de l'hôte sur l'écran, avec l'identité de l'appelant (amendement
+/// 2026-12-13, issue #115, DSD `miryad-core/dashboards` `DEC-6`) : joué par `./entity.sdd` à la
+/// création d'un tableau (`screen` et `kind` sont immuables ensuite), un refus est une erreur 4xx
+/// à message fixe (`WriteRefused`, `MRD-DASHBOARDS-029`). Sans contrôle posé, rien ne change.
+#[async_trait::async_trait]
+pub trait DashboardWriteCheck: Send + Sync + 'static {
+    /// L'hôte accepte ou refuse la création d'un tableau de `principal` sur `screen`, de genre
+    /// `kind` ; la forme de `screen` reste opaque à la crate (DSD `DEC-1`).
+    async fn check_create(&self, principal: &AuthPrincipal, screen: &str, kind: &str) -> Result<(), ()>;
+}
+
 /// La configuration posée une fois par processus : registre, source de défauts, bornes.
 #[derive(Clone)]
 pub struct DashboardsConfig {
     registry: WidgetRegistry,
     defaults: Arc<dyn DashboardDefaults>,
+    write_check: Option<Arc<dyn DashboardWriteCheck>>,
     bounds: DashboardBounds,
 }
 
@@ -54,6 +67,7 @@ impl DashboardsConfig {
         Self {
             registry,
             defaults,
+            write_check: None,
             bounds: DashboardBounds::default(),
         }
     }
@@ -65,6 +79,14 @@ impl DashboardsConfig {
         self
     }
 
+    /// Pose le contrôle d'écriture de l'hôte (issue #115, DSD `dashboards#DEC-6`) ; sans appel,
+    /// aucun contrôle n'est posé et la création n'est pas contrôlée.
+    #[must_use]
+    pub fn with_write_check(mut self, write_check: Arc<dyn DashboardWriteCheck>) -> Self {
+        self.write_check = Some(write_check);
+        self
+    }
+
     /// Le registre de widgets configuré.
     pub(crate) fn registry(&self) -> &WidgetRegistry {
         &self.registry
@@ -73,6 +95,11 @@ impl DashboardsConfig {
     /// La source des tableaux par défaut.
     pub(crate) fn defaults(&self) -> &Arc<dyn DashboardDefaults> {
         &self.defaults
+    }
+
+    /// Le contrôle d'écriture de l'hôte, s'il a été posé par [`DashboardsConfig::with_write_check`].
+    pub(crate) fn write_check(&self) -> Option<&Arc<dyn DashboardWriteCheck>> {
+        self.write_check.as_ref()
     }
 
     /// Les bornes effectives d'une définition.
@@ -88,6 +115,7 @@ impl fmt::Debug for DashboardsConfig {
         f.debug_struct("DashboardsConfig")
             .field("registry", &"WidgetRegistry")
             .field("defaults", &"dyn DashboardDefaults")
+            .field("write_check", &self.write_check.is_some())
             .field("bounds", &self.bounds)
             .finish()
     }
@@ -121,9 +149,11 @@ mod tests {
 
     use super::DashboardBounds;
     use super::DashboardDefaults;
+    use super::DashboardWriteCheck;
     use super::DashboardsConfig;
     use super::WidgetRegistry;
     use super::current;
+    use crate::auth::AuthPrincipal;
     use crate::dashboards::error::DashboardsError;
     use crate::dashboards::model::DashboardDef;
 
@@ -188,6 +218,41 @@ mod tests {
                 max_bytes: 1024
             },
             "`with_bounds` remplace les bornes"
+        );
+    }
+
+    /// Amendement 2026-12-13 (issue #115, `./config.sdd`, DSD `dashboards#DEC-6`) : `new` ne pose
+    /// aucun contrôle d'écriture ; `with_write_check` le pose ; sans appel, aucun contrôle — la
+    /// configuration rendue reste une `DashboardsConfig` complète.
+    #[test]
+    fn scenario_with_write_check_pose_un_controle_et_sans_appel_aucun() {
+        struct ToutRefuse;
+
+        #[async_trait::async_trait]
+        impl DashboardWriteCheck for ToutRefuse {
+            async fn check_create(
+                &self,
+                _principal: &AuthPrincipal,
+                _screen: &str,
+                _kind: &str,
+            ) -> Result<(), ()> {
+                Err(())
+            }
+        }
+
+        let sans = test_config();
+        assert!(
+            sans.write_check().is_none(),
+            "`new` ne pose aucun contrôle d'écriture"
+        );
+        let avec = sans.clone().with_write_check(Arc::new(ToutRefuse));
+        assert!(
+            avec.write_check().is_some(),
+            "`with_write_check` pose le contrôle de l'hôte"
+        );
+        assert!(
+            sans.write_check().is_none(),
+            "`with_write_check` laisse la configuration d'origine sans contrôle"
         );
     }
 

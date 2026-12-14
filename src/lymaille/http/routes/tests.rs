@@ -580,8 +580,18 @@ async fn liste_filtres_suppression_et_annulation() {
         keys.sort();
         assert_eq!(
             keys,
-            vec!["agent", "armed", "id", "kind", "review", "title", "turns"],
-            "sept clés expurgées (`armed` : amendement du 2026-12-07)"
+            vec![
+                "agent",
+                "armed",
+                "context",
+                "id",
+                "kind",
+                "review",
+                "title",
+                "turns",
+                "updated_at"
+            ],
+            "neuf clés expurgées (`armed` : 2026-12-07 ; `context`/`updated_at` : issue #114)"
         );
     }
     let (status, _) = serve_json(
@@ -640,6 +650,43 @@ async fn liste_filtres_suppression_et_annulation() {
         status,
         StatusCode::NO_CONTENT,
         "le re-DELETE par la propriétaire est idempotent"
+    );
+}
+
+/// Scenario « la liste porte le contexte et la date, et se filtre » (amendement du 2026-12-13,
+/// issue #114, `./routes.sdd`) : deux conversations de l'appelante sur deux contextes — `GET
+/// /conversations?context=c2` ne rend que celle de `c2`, avec sa clé `context` et un `updated_at`
+/// RFC 3339.
+#[tokio::test(flavor = "multi_thread")]
+async fn la_liste_porte_le_contexte_et_la_date_et_se_filtre() {
+    let (db, _hub, manager) = setup().await;
+    let alice_id = user_id(&db, "alice").await;
+    inserer_contexte_prive(&db, alice_id, "c2", Some("t")).await;
+    let alice = token_for(&db, "alice").await;
+    manager.open("alice", "c1", None).await.expect("session sur c1");
+    manager.open("alice", "c2", None).await.expect("session sur c2");
+
+    let (status, body) = serve_json(
+        app(manager.clone(), db.clone()),
+        get_json("/api/v1/lymaille/conversations?context=c2", &alice),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "la liste se relit");
+    let items = body["items"].as_array().expect("items en tableau");
+    assert_eq!(items.len(), 1, "seule la session de c2 est rendue : {items:?}");
+    assert_eq!(
+        items[0]["context"],
+        json!("c2"),
+        "la ligne porte son contexte : {}",
+        items[0]
+    );
+    let updated_at = items[0]["updated_at"]
+        .as_str()
+        .expect("updated_at est une chaîne")
+        .to_owned();
+    assert!(
+        chrono::DateTime::parse_from_rfc3339(&updated_at).is_ok(),
+        "updated_at est du RFC 3339 : {updated_at}"
     );
 }
 
@@ -869,6 +916,159 @@ fn l_historique_rend_les_trois_variantes_dans_l_ordre_persiste() {
             }
         ]),
         "l'historique rend l'etat persiste dans son ordre, sous les trois variantes"
+    );
+}
+
+/// Scenario « un tour texte, outil, texte n'a qu'une fin » (issue #122) : dans un tour, les
+/// textes d'assistant non vides qui précèdent la dernière réponse sont rendus en `text_delta`,
+/// à leur place et expurgés comme le flux ; un seul `turn_ended` par tour, pour le dernier
+/// texte non vide.
+#[test]
+fn un_tour_texte_outil_texte_na_qu_une_fin() {
+    let state = state_history_fixture(
+        "s-une-fin",
+        json!([
+            { "role": "user", "content": "bonjour" },
+            {
+                "role": "assistant",
+                "content": "texte un",
+                "reasoning": null,
+                "tool_calls": []
+            },
+            {
+                "role": "assistant",
+                "content": "",
+                "reasoning": null,
+                "tool_calls": [
+                    { "id": "call-1", "name": "lookup", "arguments": {} }
+                ]
+            },
+            {
+                "role": "tool_result",
+                "call_id": "call-1",
+                "tool": "lookup",
+                "content": "contenu",
+                "original_chars": null
+            },
+            {
+                "role": "assistant",
+                "content": "texte deux",
+                "reasoning": null,
+                "tool_calls": []
+            }
+        ]),
+    );
+    let json = serde_json::to_value(history_events(&state)).expect("le rendu serialise");
+    assert_eq!(
+        json,
+        json!([
+            {
+                "session": "s-une-fin",
+                "at": state_at_rfc3339(),
+                "kind": { "type": "user_message", "turn": 1, "text": "bonjour" }
+            },
+            {
+                "session": "s-une-fin",
+                "at": state_at_rfc3339(),
+                "kind": { "type": "text_delta", "turn": 1, "text": "texte un" }
+            },
+            {
+                "session": "s-une-fin",
+                "at": state_at_rfc3339(),
+                "kind": {
+                    "type": "tool_call_summary",
+                    "turn": 1,
+                    "tool": "lookup",
+                    "call_id": "call-1",
+                    "has_result": true
+                }
+            },
+            {
+                "session": "s-une-fin",
+                "at": state_at_rfc3339(),
+                "kind": {
+                    "type": "turn_ended",
+                    "turn": 1,
+                    "outcome": "valid",
+                    "response": "texte deux"
+                }
+            }
+        ]),
+        "un tour texte, outil, texte n'a qu'une fin : le dernier texte, les précédents en text_delta"
+    );
+}
+
+/// Issue #122 (amendement du 2026-12-13) : dans un `Message::Assistant` portant à la fois un
+/// texte et un appel d'outil, le texte est rendu **avant** les `tool_call_summary` de son
+/// message — c'est l'ordre du streaming en direct. La règle « seul le dernier texte non vide
+/// d'un tour rend `turn_ended`, les textes précédents rendent `text_delta` » est inchangée : le
+/// texte du message mixte n'est pas le dernier du tour, il rend donc `text_delta`.
+#[test]
+fn un_message_texte_et_appel_dans_le_meme_message_rend_le_texte_avant_l_appel() {
+    let state = state_history_fixture(
+        "s-meme-message",
+        json!([
+            { "role": "user", "content": "bonjour" },
+            {
+                "role": "assistant",
+                "content": "je regarde",
+                "reasoning": null,
+                "tool_calls": [
+                    { "id": "call-1", "name": "lookup", "arguments": {} }
+                ]
+            },
+            {
+                "role": "tool_result",
+                "call_id": "call-1",
+                "tool": "lookup",
+                "content": "contenu",
+                "original_chars": null
+            },
+            {
+                "role": "assistant",
+                "content": "voila",
+                "reasoning": null,
+                "tool_calls": []
+            }
+        ]),
+    );
+    let json = serde_json::to_value(history_events(&state)).expect("le rendu serialise");
+    assert_eq!(
+        json,
+        json!([
+            {
+                "session": "s-meme-message",
+                "at": state_at_rfc3339(),
+                "kind": { "type": "user_message", "turn": 1, "text": "bonjour" }
+            },
+            {
+                "session": "s-meme-message",
+                "at": state_at_rfc3339(),
+                "kind": { "type": "text_delta", "turn": 1, "text": "je regarde" }
+            },
+            {
+                "session": "s-meme-message",
+                "at": state_at_rfc3339(),
+                "kind": {
+                    "type": "tool_call_summary",
+                    "turn": 1,
+                    "tool": "lookup",
+                    "call_id": "call-1",
+                    "has_result": true
+                }
+            },
+            {
+                "session": "s-meme-message",
+                "at": state_at_rfc3339(),
+                "kind": {
+                    "type": "turn_ended",
+                    "turn": 1,
+                    "outcome": "valid",
+                    "response": "voila"
+                }
+            }
+        ]),
+        "le texte d'un message portant aussi un appel d'outil précède ses tool_call_summary"
     );
 }
 
@@ -1351,7 +1551,8 @@ where
 }
 
 /// Ligne de liste d'exemple (mêmes valeurs que la route `GET /conversations`) : la revue
-/// rendue `done`, trois tours, épinglée dans ce processus.
+/// rendue `done`, trois tours, épinglée dans ce processus, contexte `c1` et date RFC 3339 UTC
+/// (issue #114).
 fn session_item_exemple() -> super::SessionItem {
     super::SessionItem {
         id: "s1".to_owned(),
@@ -1361,5 +1562,7 @@ fn session_item_exemple() -> super::SessionItem {
         turns: 3,
         review: Some("done".to_owned()),
         armed: true,
+        context: "c1".to_owned(),
+        updated_at: "2026-11-01T00:00:03.000Z".to_owned(),
     }
 }

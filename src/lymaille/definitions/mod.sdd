@@ -28,6 +28,10 @@ Must:
     `user_context`, `mcp_server` (DSD `DEC-19`, `DEC-20`). `Exposes` devient : modules `agent`, `toolset`, `profile`, `provider`, `private_agent`,
     `private_toolset`, `context_type`, `catalog_context`, `user_context`, `mcp_server`. L'application enregistre ces ressources dans son registre
     REST/MCP comme celles du lot 1 ; aucune n'est enregistrée par défaut.
+  **Amendement 2026-12-13 (issue #128)** — règle commune aux dix ressources : un corps de création ou de mise à jour peut **omettre** `id`,
+    `created_at`, `owner_id` et toute colonne que le hook recalcule (`#[serde(default)]` sur le `Model`, donc facultatives dans OpenAPI et MCP).
+    `created_at` appartient au serveur : instant courant à la création, valeur de la ligne existante à la mise à jour ; une valeur fournie par le
+    client est ignorée. Aucun contrôle de droit ne lit `owner_id` dans le corps. La crate qui publie (./../store/publish.sdd) n'est pas touchée.
 
 Must not:
   Déclarer d'entité pour les sessions ou les mémoires (DSD `DEC-14`) — types de contexte et contextes sont des ressources depuis le lot 2 (`DEC-20`).
@@ -61,6 +65,7 @@ Tasks:
     - Arbitré par le développeur principal le 2026-11-22 : les 10 warnings résiduels sont soldés par des cycles I8 dans ./../workflow/client.sdd, ./../workflow/durable.sdd et ./turn_lock.sdd ; la clause « sans warning » se prouve quand les trois sont `[x]`. Constat d'origine : « `cargo doc --all-features --no-deps` sans warning » n'est pas atteignable par cette seule case — 10 warnings
       résiduels hors périmètre : ./../workflow/client.rs ×5 (lien `../../tests/workflow_restate.rs`), ./../workflow/durable.rs ×2
       (`AWAKEABLE_TIMEOUT_MESSAGE`) + un lien `EventRelay`, ./../turn_lock.rs ×2 (`HEARTBEAT_MIN`/`MAX`). `[!]` ouverts chez ces specs.
+  [x] Issue #128 : les dix specs filles ; un test moteur par ressource crée et met à jour avec le corps minimal. Validé 2026-12-14 (validator PASS, batterie complète et banc PostgreSQL).
 
 Done when:
   Les `Scenario` sont verts ; la spec est relue et approuvée avant ./mod.rs.

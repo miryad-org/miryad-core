@@ -16,6 +16,7 @@ use super::lock;
 use crate::lymaille::LymailleError;
 use crate::lymaille::interactive::event::SessionEvent;
 use crate::lymaille::interactive::event::SessionEventKind;
+use crate::lymaille::interactive::event::SessionOutcome;
 use crate::lymaille::store::audit::AuditWriter;
 use ::lymaille::Event;
 use ::lymaille::EventKind;
@@ -59,14 +60,18 @@ fn text_delta(id: &str, turn: u64, text: &str) -> Event {
 }
 
 /// Événement `Script` dont le record porte `error` (texte masqué en amont) et le script
-/// `SCRIPT_MARKER`.
+/// `SCRIPT_MARKER`. Amendement du 2026-12-13 (issue #125) : le résumé porte désormais le source
+/// du script, **déjà masqué** par `lymaille` ; le fixture déclare `SCRIPT_MARKER` comme secret
+/// pour que le source porté soit masqué — la preuve « le résumé diffusé ne porte pas le texte
+/// du script » (le secret brut) reste vraie.
 fn script_error(id: &str, error: &str) -> Event {
     let script = format!("let cle = \"{SCRIPT_MARKER}\";");
     let input = ScriptInput::new("agent-a", &script, "42", Duration::from_millis(5)).with_error(error);
-    event(
-        id,
-        EventKind::Script(ScriptRecord::new(&Redactor::default(), 2000, input)),
-    )
+    let mut redactor = Redactor::new();
+    redactor
+        .add_secret(SCRIPT_MARKER)
+        .expect("le marqueur de fixture est assez long pour être un secret");
+    event(id, EventKind::Script(ScriptRecord::new(&redactor, 2000, input)))
 }
 
 /// Lit les lignes d'audit `(session_id, class)` de la base de test.
@@ -374,6 +379,73 @@ async fn publish_delegation_diffuse_un_evenement_typed() {
             watcher: "w1".to_owned()
         },
         "le désarmement est diffusé tel que publié"
+    );
+}
+
+/// Amendement du 2026-12-13 (issue #124) : `publish_assembly_failure` diffuse le `TurnEnded`
+/// d'échec d'assemblage **sans journal** par le chemin amont — l'abonné le reçoit avec le `code`
+/// de l'étape, le texte fixe `session assembly failed`, l'issue `failed` et l'horodatage RFC 3339
+/// de l'instant fourni ; sans journal, aucun curseur.
+#[tokio::test(start_paused = true)]
+async fn publish_assembly_failure_diffuse_sans_journal() {
+    let hub = EventHub::new(None, 16);
+    hub.register(&session("s1"), "alice");
+    let mut subscriber = hub.subscribe("alice", &session("s1"));
+    hub.publish_assembly_failure(
+        &session("s1"),
+        3,
+        Timestamp::from_millis(1_000),
+        "profile_missing",
+    );
+    let received = recv_of(&mut subscriber).await.expect("l'abonné reçoit");
+    assert_eq!(received.session, "s1", "la session est celle de l'abonné");
+    chrono::DateTime::parse_from_rfc3339(&received.at).expect("l'horodatage est en RFC 3339");
+    assert_eq!(
+        received.kind,
+        SessionEventKind::TurnEnded {
+            turn: 3,
+            outcome: SessionOutcome::Failed,
+            response: "session assembly failed".to_owned(),
+            code: Some("profile_missing".to_owned()),
+        },
+        "le TurnEnded d'échec porte l'étape, le texte fixe et l'issue failed"
+    );
+}
+
+/// Amendement du 2026-12-13 (issue #124) : `publish_assembly_failure` traverse le **journal**
+/// comme un événement amont — l'événement porte un curseur, est rejoué à la reprise sans trou ni
+/// doublon, et le `code` de l'étape est conservé à la persistance comme à la relecture. Horloge
+/// réelle : la base de test est connectée (leçon de `laudit_lit_levenement_amont_complet`).
+#[tokio::test]
+async fn publish_assembly_failure_traverse_le_journal() {
+    let db = crate::lymaille::store::test_support::test_db().await;
+    let hub = EventHub::new(None, 256).with_log(SeaEventLog::new(db), journal_config());
+    hub.register(&session("s1"), "alice");
+    let mut subscriber = hub.subscribe("alice", &session("s1"));
+    hub.publish_assembly_failure(&session("s1"), 1, Timestamp::from_millis(2_000), "toolset_failed");
+    let (cursor, event) = recv_cursor_of(&mut subscriber).await.expect("l'abonné reçoit");
+    assert_eq!(cursor, Some(1), "l'événement journalisé porte son curseur");
+    assert_eq!(
+        event.kind,
+        SessionEventKind::TurnEnded {
+            turn: 1,
+            outcome: SessionOutcome::Failed,
+            response: "session assembly failed".to_owned(),
+            code: Some("toolset_failed".to_owned()),
+        },
+        "le TurnEnded journalisé porte l'étape"
+    );
+    let mut reprise = hub
+        .subscribe_from("alice", &session("s1"), Some(0))
+        .await
+        .expect("la reprise depuis l'origine réussit");
+    let (cursor_r, event_r) = recv_cursor_of(&mut reprise)
+        .await
+        .expect("la reprise rejoue l'événement");
+    assert_eq!(cursor_r, Some(1), "la reprise porte le même curseur");
+    assert_eq!(
+        event_r.kind, event.kind,
+        "l'événement est rejoué tel que publié, code compris"
     );
 }
 

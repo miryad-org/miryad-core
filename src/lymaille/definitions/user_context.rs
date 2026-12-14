@@ -32,15 +32,21 @@ use crate::resource::MiryadResource;
 #[ts(rename = "UserContextModel")]
 #[sea_orm(table_name = "miryad_lymaille_user_contexts")]
 pub struct Model {
-    /// Clé primaire entière auto-incrémentée (convention `miryad_*` de la crate).
+    /// Clé primaire entière auto-incrémentée (convention `miryad_*` de la crate). Facultative
+    /// dans le corps (issue #128, ./mod.sdd).
     #[sea_orm(primary_key)]
+    #[serde(default)]
     pub id: i32,
     /// Propriétaire de la ligne (`miryad_users.id`), posé par l'injection du propriétaire du
     /// moteur d'accès — jamais par le hook. Unicité `(owner_id, name)` par la migration.
+    /// Facultative dans le corps (issue #128) : aucun contrôle de droit ne la lit.
+    #[serde(default)]
     pub owner_id: i32,
     /// Identifiant du contexte, copie dérivée du `name` du contexte par les hooks — libellé de
     /// la ressource, unique par propriétaire (contrainte de la migration). Jamais un préfixe
     /// `G_`/`g_` du catalogue, jamais un `H_…` résolu par l'hôte (DSD `DEC-9`, `DEC-27`).
+    /// Facultative dans le corps (issue #128).
+    #[serde(default)]
     pub name: String,
     /// Le `lymaille::ToolsetContext`, colonne JSON : la source de vérité, validée par
     /// `before_create` et `before_update`. Ne contient aucun secret (le constructeur de
@@ -55,7 +61,9 @@ pub struct Model {
     /// est vérifiée à l'ouverture, pas au hook (hook synchrone sans connexion) ; le hook ne
     /// contrôle que la **forme** de la référence, comme `./catalog_context.rs`.
     pub context_type: Option<String>,
-    /// Horodatage de création, posé par le hook de création.
+    /// Horodatage de création, posé par le hook de création. Facultative dans le corps : la valeur
+    /// du client est ignorée, l'instant de création est celui du serveur (issue #128).
+    #[serde(default)]
     #[schema(value_type = String, format = DateTime)]
     #[ts(type = "string")]
     pub created_at: DateTimeUtc,
@@ -189,9 +197,9 @@ impl Entity {
     /// présent, désérialisable en `lymaille::ToolsetContext` (le constructeur refuse un secret,
     /// sans jamais le citer), `level` du contexte égal à `User`, `name` privé via `classify`,
     /// et sur une mise à jour `name` ne change pas. `name` est toujours réécrit depuis le
-    /// contexte ; `created_at` est posé à la création s'il manque, et reste celui de la ligne
-    /// existante à la mise à jour. `owner_id` n'est pas touché : il est posé par l'injection du
-    /// propriétaire du moteur d'accès.
+    /// contexte ; `created_at` appartient au serveur (issue #128) : instant courant à la création,
+    /// valeur de la ligne existante à la mise à jour, quelle que soit la valeur reçue. `owner_id`
+    /// n'est pas touché : il est posé par l'injection du propriétaire du moteur d'accès.
     fn valider_et_deriver(
         mut active: ActiveModel,
         existing: Option<&Model>,
@@ -228,13 +236,12 @@ impl Entity {
             return Err(HookError::new("user context type reference is not a valid name"));
         }
         active.name = ActiveValue::Set(name);
+        // Issue #128 (./mod.sdd) : `created_at` appartient au serveur — instant courant à la
+        // création, valeur de la ligne existante à la mise à jour, quelle que soit la valeur
+        // reçue du client.
         match existing {
-            None => {
-                if matches!(active.created_at, ActiveValue::NotSet) {
-                    active.created_at = ActiveValue::Set(chrono::Utc::now());
-                }
-            }
             Some(ligne) => active.created_at = ActiveValue::Set(ligne.created_at),
+            None => active.created_at = ActiveValue::Set(chrono::Utc::now()),
         }
         Ok(active)
     }
@@ -998,5 +1005,61 @@ mod tests {
             "colonne context_type typée string | null dans la déclaration"
         );
         std::fs::remove_dir_all(&dir).expect("le répertoire de test se nettoie");
+    }
+
+    /// Issue #128 — Scenario « le corps minimal suffit et les dates sont celles du serveur »
+    /// (`./user_context.sdd`) : un corps sans `id`, `created_at`, `owner_id` ni `name` se désérialise
+    /// en `Model` et crée ; le même corps portant un `created_at` du passé met à jour sans que la
+    /// date bouge — l'instant de création est celui du hook, la valeur du client est ignorée, la
+    /// colonne dérivée `name` est remplie. Aucun contrôle de droit ne lit `owner_id` dans le corps.
+    #[tokio::test]
+    async fn le_corps_minimal_suffit_et_les_dates_sont_celles_du_serveur() {
+        use sea_orm::IntoActiveModel as _;
+        let db = db_avec_compte("sujet-de-test").await;
+        let context = contexte("dev", ContextLevel::User, json!({"namespace": "dev"}));
+        let corps = json!({ "context": context.clone() });
+        let modelee: Model = serde_json::from_value(corps.clone()).expect("le corps minimal se désérialise");
+        let rendu = Entity::before_create(&db, modelee.into_active_model(), &principal())
+            .await
+            .expect("le corps minimal crée");
+        let cree = match rendu.created_at {
+            Set(at) => at,
+            autre => panic!("`created_at` est posé par le serveur : {autre:?}"),
+        };
+        let maintenant = Utc::now();
+        assert!(
+            cree <= maintenant,
+            "`created_at` ne dépasse pas l'instant : {cree}"
+        );
+        assert!(
+            maintenant.signed_duration_since(cree).num_seconds() < 60,
+            "`created_at` est l'instant de création : {cree}"
+        );
+        assert_eq!(rendu.name, Set("dev".to_string()), "colonne dérivée remplie");
+        let mut corps_avec_date = corps;
+        corps_avec_date["created_at"] = json!("2020-01-01T00:00:00Z");
+        let modelee_avec_date: Model =
+            serde_json::from_value(corps_avec_date).expect("le corps avec une date du passé se désérialise");
+        let existing = Model {
+            id: 1,
+            owner_id: 7,
+            name: "dev".to_string(),
+            context,
+            context_type: None,
+            created_at: cree,
+        };
+        let rendu_maj = Entity::before_update(
+            &db,
+            modelee_avec_date.into_active_model(),
+            &existing,
+            &principal(),
+        )
+        .await
+        .expect("la mise à jour avec le même corps réussit");
+        assert_eq!(
+            rendu_maj.created_at,
+            Set(cree),
+            "`created_at` reste l'instant de création, la valeur du client est ignorée"
+        );
     }
 }

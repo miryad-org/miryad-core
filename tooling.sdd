@@ -109,6 +109,8 @@ Must:
     Les contrôles `cargo tree` en vigueur sont inchangés. Prévaut sur la ligne de feature `feeds` de l'amendement 2026-11-27.
   **Amendement 2026-11-30 (manifest)** : `./Cargo.toml` ne déclare plus `package.homepage`, redondant avec `repository` (seul avertissement cargo du harnais) ; le commentaire de la ligne de feature `embedding` dit aussi qu'elle contracte `lymaille?/embedder`.
 
+  **Amendement 2026-12-14 (profil `monitoring-bot`, issue #136, arbitrage du développeur principal)** — la batterie passe à **cinq profils** : s'ajoute `monitoring-bot` (`--no-default-features --features static-frontend,db,workflow,mcp,matrix`), les features qu'active cet hôte (features par défaut comprises), en `cargo test` et en `cargo clippy --all-targets -- -D warnings`. Partout où ce fichier ou une spec écrit « quatre profils », lire les cinq. Le profil suit l'hôte ; le changer est un amendement de ce fichier. Aucun autre outillage de test n'est fourni aux hôtes.
+
 Must not:
   Accepter un `#[allow(...)]` d'un lint du harnais dans du code de production sans commentaire
     de justification d'une ligne citant la spec concernée.

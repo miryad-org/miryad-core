@@ -33,6 +33,9 @@ Must:
     de `existing` ; `updated_at` est l'instant courant. `before_delete` : défaut du trait.
   Ne jamais stocker de ligne `default` ni `ephemeral` : `kind` hors `custom`/`complementary` est refusé.
   Rendre `NotConfigured` (`012`, via `validate_definition`) tant que ./config.sdd n'est pas posée : une écriture avant configuration est refusée, jamais acceptée sans validation.
+  **Amendement 2026-12-13 (issue #115)** : `before_create` appelle, **après** ses contrôles et avant de poser les dates, le `DashboardWriteCheck`
+    de la configuration s'il existe, avec le principal, `screen` et `kind` ; un refus → `WriteRefused` (`029`). `before_update` ne l'appelle pas
+    (`screen` et `kind` sont immuables).
 
 Must not:
   Contenir une seconde copie des règles de ./validate.sdd. Poser une clé étrangère ou lire une table d'application. Rendre une ligne d'un autre utilisateur (`OwnerOnly` est celui de la crate, non contournable). Fournir une route :
@@ -49,6 +52,7 @@ Tasks:
     Validé 2026-11-24 (implementer + validator GO : hooks lus au source dans l'ordre kind→titre→@validate_definition→horodatages, injection d'owner après les hooks vérifiée dans @rest::core ; 8 tests un par `Scenario` ; batterie ciblée `dashboards`/défaut/`--all-features` et `fmt` verts).
     Ratifié 2026-11-26 (développeur principal) : Then « l'`ActiveModel` n'est pas modifié » du Scenario « une définition invalide est refusée » : indécidable par assertion (le trait déplace le modèle dans le `Err`), prouvé structurellement — chemin `Err` sans restitution, file `MockDatabase` vide, mutation du modèle uniquement après le dernier `?`. Qualifié couverture maximale par le validator. Choix provisoire : preuve structurelle.
     Arbitré 2026-11-26 (développeur principal), traité par la retouche du lot 1 (./mod.sdd, `Tasks`) : Le titre de 200 octets n'est prouvé accepté que jusqu'au passage `012` en unitaire (contrôle titre avant @validate_definition), pas de bout en bout sous configuration posée. Choix provisoire : suffisant. Recommandation : une ligne de plus dans « une définition valide s'écrit » si un passage futur sur le binaire le permet sans surcoût.
+  [x] Issue #115 : appel du contrôle d'écriture ; tests d'abord ; après ./config.sdd et ./error.sdd. Validé 2026-12-14 (validator PASS, batterie complète et banc PostgreSQL).
 
 Done when:
   Les `Scenario` sont verts sur `dashboards` et `--all-features` ; la spec est relue et approuvée avant ./entity.rs.
@@ -92,3 +96,13 @@ Scenario: la clé de la ressource est dashboards
   Given `Entity`
   When `resource_name()` est lu
   Then il vaut `"dashboards"`
+
+Scenario: l'hôte refuse un écran que l'appelant n'a pas le droit d'utiliser
+  Given un contrôle d'écriture qui refuse `project/b` à `alice`
+  When `alice` crée un tableau sur `project/b`, puis sur `project/a`
+  Then la première création échoue avec `MRD-DASHBOARDS-029` sans écrire, la seconde réussit
+
+Scenario: un tableau vide sur un écran refusé est refusé aussi
+  Given un contrôle qui refuse `complementary` hors des écrans `project/…`
+  When un tableau `complementary` sans widget est créé sur `home`
+  Then @Err `029`

@@ -108,6 +108,28 @@ pub trait LymailleHost: Send + Sync {
     ) -> Result<Option<Zeroizing<String>>, HostError> {
         Ok(None)
     }
+
+    /// Noms de toolsets que l'hôte **ajoute** à la liste d'un contexte **stocké** (`context` :
+    /// `G_…` du catalogue ou nom privé, jamais `H_…`) pour `caller` (issue #116, DSD `DEC-36`).
+    /// Les noms rendus sont ajoutés à la liste du contexte sans doublon, **avant** la restriction
+    /// d'un sous-agent ; les droits (`FR-9`, `DEC-35`) s'appliquent aux toolsets ajoutés comme aux
+    /// autres, et un nom introuvable est ignoré avec un avis par le consommateur. Défaut :
+    /// `Ok(vec![])` — aucun ajout, comportement actuel.
+    ///
+    /// # Errors
+    ///
+    /// `HostError` si la résolution d'hôte échoue — erreur sans contenu, cf.
+    /// [`LymailleHost::resolve_mcp`]. Le consommateur (issue #116) en fait un **échec** du
+    /// contexte — `LymailleError::Store` à message fixe dans l'assemblage, une [`StepError`] dans le
+    /// step — jamais un échec ouvert ni un silence ; la crate ne propage ni ne trace le contenu de
+    /// l'erreur.
+    async fn context_toolsets(
+        &self,
+        _context: &str,
+        _caller: &CallerPrincipal,
+    ) -> Result<Vec<String>, HostError> {
+        Ok(vec![])
+    }
 }
 
 /// Requête de [`LymailleHost::resolve_mcp`] : l'identifiant du contexte de la session et le rôle
@@ -509,7 +531,72 @@ mod tests {
         );
     }
 
-    /// Scenario « l'expiration est exclusive » : faux avant `t`, vrai à `t` et après ; sans
+    /// `Scenario` de la tâche « Issue #116 » de ./host.sdd (moitié « défaut ») : un hôte qui
+    /// n'implémente que les méthodes d'origine rend `Ok(vec![])` pour `context_toolsets` — aucun
+    /// nom ajouté, comportement actuel ; la méthode est bien la sixième à défaut du trait.
+    #[tokio::test]
+    async fn context_toolsets_a_un_defaut_vide() {
+        struct EmptyHost;
+        #[async_trait]
+        impl LymailleHost for EmptyHost {}
+
+        let host: SharedHost = std::sync::Arc::new(EmptyHost);
+        let rendus = host
+            .context_toolsets("G_home", &caller())
+            .await
+            .expect("le défaut de context_toolsets ne peut pas échouer");
+        assert!(
+            rendus.is_empty(),
+            "aucun nom ajouté par défaut, obtenu : {rendus:?}"
+        );
+    }
+
+    /// `Scenario` de la tâche « Issue #116 » de ./host.sdd (moitié « hôte qui ajoute ») : l'hôte
+    /// qui implémente `context_toolsets` rend les noms ajoutés au contexte stocké pour l'appelant.
+    #[tokio::test]
+    async fn un_hote_ajoute_des_toolsets_a_un_contexte_stocke() {
+        struct HoteAjout;
+        #[async_trait]
+        impl LymailleHost for HoteAjout {
+            async fn context_toolsets(
+                &self,
+                context: &str,
+                caller: &CallerPrincipal,
+            ) -> Result<Vec<String>, HostError> {
+                if context == "G_home" && caller.subject == "alice" {
+                    Ok(vec!["perso".to_owned()])
+                } else {
+                    Ok(vec![])
+                }
+            }
+        }
+
+        let host: SharedHost = std::sync::Arc::new(HoteAjout);
+        let rendus = host
+            .context_toolsets("G_home", &caller())
+            .await
+            .expect("l'hôte répond sans panne");
+        assert!(
+            rendus.is_empty(),
+            "un autre appelant n'a aucun ajout : {rendus:?}"
+        );
+        let alice = CallerPrincipal {
+            user_id: 1,
+            subject: "alice".to_string(),
+            is_admin: false,
+        };
+        let rendus = host
+            .context_toolsets("G_home", &alice)
+            .await
+            .expect("l'hôte répond sans panne");
+        assert_eq!(
+            rendus,
+            vec!["perso".to_owned()],
+            "les noms ajoutés traversent pour l'appelant désigné"
+        );
+    }
+
+    /// `Scenario` « l'expiration est exclusive » : faux avant `t`, vrai à `t` et après ; sans
     /// `expires_at`, toujours faux.
     #[tokio::test]
     async fn lexpiration_est_exclusive() {

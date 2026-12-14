@@ -112,6 +112,7 @@ use crate::lymaille::identity::{
     CallerPrincipal, IdKind, Identity, check_grants, classify, raw_admin_only_modules,
 };
 use crate::lymaille::install_crypto_provider;
+use crate::lymaille::interactive::assemble::complete_context_toolsets;
 use crate::lymaille::mcp_mount::{McpConnectorFactory, MountDeps, RmcpConnectorFactory, mount_role};
 use crate::lymaille::natives::{
     MEMORY_MODULE_NAMES, MemoryEnv, SessionSkills, memory_modules, register_modules,
@@ -1281,20 +1282,55 @@ async fn prepare_run(
             .get_context(SUBAGENT_CONTEXT_TYPE)
             .await
             .map_err(from_toolsets)?,
-        ContextSource::Given(context) => Some(context.clone()),
+        ContextSource::Given(context) => context.clone(),
+    };
+    // Issue #116 (DSD `DEC-36`) : la liste du contexte stocké est complétée par les ajouts de
+    // l'hôte pour le sujet du run, **avant** la restriction — mêmes règles que l'assemblage
+    // (`../lymaille/interactive/assemble.sdd`) : un nom ajouté introuvable est ignoré avec un avis,
+    // un nom refusé par l'hôte est signalé, et une panne de l'hôte échoue le run. Aucun contexte
+    // stocké (session sans lien) : aucun appel à l'hôte.
+    let mut added: Vec<String> = Vec::new();
+    let mut refused: Vec<String> = Vec::new();
+    let context = match context {
+        Some(context) => {
+            let context_name = context.name().to_owned();
+            let (completed, names_added, names_refused) =
+                complete_context_toolsets(context, &context_name, &resolved.caller, step.deps.host.as_ref())
+                    .await
+                    .map_err(|error| from_lymaille(&error))?;
+            added = names_added;
+            refused = names_refused;
+            Some(completed)
+        }
+        None => None,
     };
     let empty = empty_context()?;
     let selection = select_toolsets(context.as_ref().unwrap_or(&empty), &resolved.definition);
     let mut toolsets: Vec<Toolset> = Vec::new();
+    // Défense en profondeur (issue #116) : un nom refusé par l'hôte (vide/blank) est signalé comme
+    // un nom ajouté introuvable, jamais abandonné en silence.
+    let mut added_avis: Vec<String> = refused
+        .into_iter()
+        .map(|name| format!("restricted toolset not listed by the context: {name}"))
+        .collect();
     for name in selection.names() {
-        let toolset = resolved
+        match resolved
             .stores
             .toolsets()
             .get_active(name)
             .await
             .map_err(from_toolsets)?
-            .ok_or_else(|| permanent(format!("unknown toolset: {name}")))?;
-        toolsets.push(toolset);
+        {
+            Some(toolset) => toolsets.push(toolset),
+            // Un nom ajouté par l'hôte et introuvable en base est ignoré avec un avis, jamais un
+            // échec (issue #116, DSD `DEC-36`) ; un nom du contexte introuvable échoue.
+            None if added.contains(name) => {
+                added_avis.push(format!("restricted toolset not listed by the context: {name}"));
+            }
+            None => {
+                return Err(permanent(format!("unknown toolset: {name}")));
+            }
+        }
     }
     // Les noms de la restriction que la liste du contexte ne porte pas : un avis, jamais un
     // ajout ni un échec (`Selection::ignored()`, DEC-16).
@@ -1357,6 +1393,7 @@ async fn prepare_run(
         request,
     )?;
     let mut avis = restriction_avis;
+    avis.extend(added_avis);
     avis.append(&mut parts.avis);
     Ok(PreparedRun { parts, avis })
 }
@@ -1368,8 +1405,10 @@ enum ContextSource {
     /// Lecture du contexte lié `SUBAGENT_CONTEXT_TYPE` sous le sujet du déclencheur — le
     /// comportement du step de workflow, inchangé par l'extraction.
     SubagentType,
-    /// Contexte de toolsets donné par la requête de délégation (`run_delegated`, case 2/4).
-    Given(ToolsetContext),
+    /// Contexte **stocké** donné par la requête de délégation (`run_delegated`, case 2/4) —
+    /// `None` pour une session parente sans contexte lié (issue #116) : le step ne complète
+    /// jamais un contexte absent et ne questionne pas l'hôte.
+    Given(Option<ToolsetContext>),
 }
 
 /// Entrées propres à un run d'agent, partagées par [`prepare_run`] et [`assemble_and_engine`]
@@ -1443,8 +1482,10 @@ pub(crate) struct DelegatedRun {
     pub(crate) session_id: SessionId,
     /// Session parente (celle de l'agent principal) — `run_key` du journal d'écritures.
     pub(crate) parent: SessionId,
-    /// Contexte de toolsets donné de la session.
-    pub(crate) context: ToolsetContext,
+    /// Contexte **stocké** donné de la session — `None` pour une session sans contexte lié
+    /// (issue #116 : le step complète lui-même un contexte stocké reçu pour le sujet du run, et
+    /// ne questionne jamais l'hôte sans contexte stocké).
+    pub(crate) context: Option<ToolsetContext>,
     /// Jeton interactif optionnel du tour — passé en `interactive_token` au montage des rôles MCP
     /// en auth `forward` (case 3/4), jamais dans une trace.
     pub(crate) token: Option<Zeroizing<String>>,

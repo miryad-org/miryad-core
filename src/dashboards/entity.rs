@@ -165,30 +165,42 @@ impl MiryadResource for Entity {
     }
 
     /// Garde d'écriture de la création, dans l'ordre du `Must` de ./entity.sdd : (1) genre,
-    /// (2) titre, (3) `validate_definition` sur le corps et l'écran — premier échec interrompu,
+    /// (2) titre, (3) `validate_definition` sur le corps et l'écran, (4) le contrôle d'écriture de
+    /// l'hôte s'il est posé (issue #115, DSD `dashboards#DEC-6`) — premier échec interrompu,
     /// erreur convertie par `to_hook_error` ; puis pose de `created_at` et `updated_at` à l'instant
     /// courant. Ne pose jamais `owner_id` : l'injection de la crate le fait **après** les hooks. Ne
     /// touche jamais la base.
     fn before_create<C>(
         db: &C,
         mut active: Self::ActiveModel,
-        _principal: &AuthPrincipal,
+        principal: &AuthPrincipal,
     ) -> impl std::future::Future<Output = Result<Self::ActiveModel, HookError>> + Send
     where
         C: sea_orm::ConnectionTrait,
     {
         let _ = db;
         async move {
-            refuser_genre_et_titre(chaine_posee(&active.kind, ""), chaine_posee(&active.title, ""))?;
+            let kind = chaine_posee(&active.kind, "");
+            let title = chaine_posee(&active.title, "");
+            let screen = chaine_posee(&active.screen, "");
+            refuser_genre_et_titre(kind, title)?;
             let corps_vide = DashboardBody {
                 layout: Layout::default(),
                 widgets: Vec::new(),
             };
-            refuser_definition_invalide(
-                chaine_posee(&active.title, ""),
-                corps_pose(&active.body, &corps_vide),
-                chaine_posee(&active.screen, ""),
-            )?;
+            refuser_definition_invalide(title, corps_pose(&active.body, &corps_vide), screen)?;
+            // Issue #115 (DSD `dashboards#DEC-6`) : après les contrôles et avant de poser les
+            // dates, le contrôle d'écriture de la configuration s'il existe — un refus est
+            // `WriteRefused` (`029`), message fixe, jamais l'écran ni l'identité. Sans contrôle
+            // posé, rien ne change. `before_update` ne l'appelle pas : `screen` et `kind` sont
+            // immuables après création.
+            if let Some(write_check) = super::config::current()
+                .ok()
+                .and_then(|config| config.write_check())
+                && write_check.check_create(principal, screen, kind).await.is_err()
+            {
+                return Err(to_hook_error(&DashboardsError::WriteRefused));
+            }
             let now = Utc::now();
             active.created_at = Set(now);
             active.updated_at = Set(now);

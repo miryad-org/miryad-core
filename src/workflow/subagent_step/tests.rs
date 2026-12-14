@@ -3415,7 +3415,7 @@ async fn un_run_delegue_conclut_le_collecteur_de_la_requete() {
         subject: "alice".to_owned(),
         session_id: SessionId::new("delegue-1").expect("un identifiant non vide est valide"),
         parent: SessionId::new("session-parente").expect("un identifiant non vide est valide"),
-        context: contexte,
+        context: Some(contexte),
         token: None,
         cancel: CancelHandle::new(),
         collector: Arc::clone(&collector),
@@ -3484,7 +3484,7 @@ async fn l_echec_d_assemblage_d_un_run_delegue_est_une_erreur_sans_contenu() {
         subject: "alice".to_owned(),
         session_id: SessionId::new("delegue-2").expect("un identifiant non vide est valide"),
         parent: SessionId::new("session-parente").expect("un identifiant non vide est valide"),
-        context: contexte,
+        context: Some(contexte),
         token: Some(Zeroizing::new("JETON-SENSIBLE".to_owned())),
         cancel: CancelHandle::new(),
         collector,
@@ -3625,7 +3625,7 @@ async fn un_run_delegue_refuse_un_module_reserve_admin_pour_un_non_admin() {
         subject: "alice".to_owned(),
         session_id: SessionId::new("delegue-droits").expect("un identifiant non vide est valide"),
         parent: SessionId::new("session-parente").expect("un identifiant non vide est valide"),
-        context: contexte,
+        context: Some(contexte),
         token: None,
         cancel: CancelHandle::new(),
         collector: Arc::clone(&collector),
@@ -3658,7 +3658,7 @@ async fn un_run_delegue_refuse_un_module_reserve_admin_pour_un_non_admin() {
         subject: "alice".to_owned(),
         session_id: SessionId::new("delegue-droits").expect("un identifiant non vide est valide"),
         parent: SessionId::new("session-parente").expect("un identifiant non vide est valide"),
-        context: contexte_admin,
+        context: Some(contexte_admin),
         token: None,
         cancel: CancelHandle::new(),
         collector: Arc::clone(&collector),
@@ -3709,7 +3709,7 @@ async fn un_run_delegue_lit_les_toolsets_du_contexte_donnes() {
         subject: "alice".to_owned(),
         session_id: SessionId::new("delegue-outils").expect("un identifiant non vide est valide"),
         parent: SessionId::new("session-parente").expect("un identifiant non vide est valide"),
-        context: contexte,
+        context: Some(contexte),
         token: None,
         cancel: CancelHandle::new(),
         collector: Arc::clone(&collector),
@@ -3776,7 +3776,7 @@ async fn un_run_delegue_monte_un_role_forward_avec_le_jeton_donnes() {
         subject: "alice".to_owned(),
         session_id: SessionId::new("delegue-jeton-donne").expect("un identifiant non vide est valide"),
         parent: SessionId::new("session-parente").expect("un identifiant non vide est valide"),
-        context: contexte,
+        context: Some(contexte),
         token: Some(Zeroizing::new("JETON-DONNE-DELEGUE".to_owned())),
         cancel: CancelHandle::new(),
         collector: Arc::clone(&collector),
@@ -3843,7 +3843,7 @@ async fn un_run_delegue_monte_un_role_forward_avec_le_jeton_de_l_hote() {
         subject: "alice".to_owned(),
         session_id: SessionId::new("delegue-jeton-hote").expect("un identifiant non vide est valide"),
         parent: SessionId::new("session-parente").expect("un identifiant non vide est valide"),
-        context: contexte,
+        context: Some(contexte),
         token: None,
         cancel: CancelHandle::new(),
         collector: Arc::clone(&collector),
@@ -3911,7 +3911,7 @@ fn un_run_delegue_retire_un_role_forward_sans_jeton() {
                 subject: "alice".to_owned(),
                 session_id: SessionId::new("delegue-sans-jeton").expect("un identifiant non vide est valide"),
                 parent: SessionId::new("session-parente").expect("un identifiant non vide est valide"),
-                context: contexte,
+                context: Some(contexte),
                 token: None,
                 cancel: CancelHandle::new(),
                 collector: Arc::clone(&collector),
@@ -3978,8 +3978,10 @@ async fn un_run_delegue_reprend_la_session_sauvegardee() {
         subject: "alice".to_owned(),
         session_id: session_id.clone(),
         parent: SessionId::new("session-parente").expect("un identifiant non vide est valide"),
-        context: ToolsetContext::new("session_deleguee".to_owned(), ContextLevel::Session)
-            .expect("le contexte de test se construit"),
+        context: Some(
+            ToolsetContext::new("session_deleguee".to_owned(), ContextLevel::Session)
+                .expect("le contexte de test se construit"),
+        ),
         token: None,
         cancel: CancelHandle::new(),
         collector: collecteur_un,
@@ -4010,8 +4012,10 @@ async fn un_run_delegue_reprend_la_session_sauvegardee() {
         subject: "alice".to_owned(),
         session_id,
         parent: SessionId::new("session-parente").expect("un identifiant non vide est valide"),
-        context: ToolsetContext::new("session_deleguee".to_owned(), ContextLevel::Session)
-            .expect("le contexte de test se construit"),
+        context: Some(
+            ToolsetContext::new("session_deleguee".to_owned(), ContextLevel::Session)
+                .expect("le contexte de test se construit"),
+        ),
         token: None,
         cancel: CancelHandle::new(),
         collector: Arc::clone(&collecteur_deux),
@@ -4081,8 +4085,10 @@ async fn l_annulation_de_la_requete_interrompt_un_run_delegue() {
         subject: "alice".to_owned(),
         session_id: SessionId::new("delegue-annule").expect("un identifiant non vide est valide"),
         parent: SessionId::new("session-parente").expect("un identifiant non vide est valide"),
-        context: ToolsetContext::new("session_deleguee".to_owned(), ContextLevel::Session)
-            .expect("le contexte de test se construit"),
+        context: Some(
+            ToolsetContext::new("session_deleguee".to_owned(), ContextLevel::Session)
+                .expect("le contexte de test se construit"),
+        ),
         token: None,
         cancel,
         collector: Arc::clone(&collector),
@@ -4183,7 +4189,7 @@ async fn les_roles_mcp_se_montent_sous_le_nom_du_contexte_donne() {
         subject: "alice".to_owned(),
         session_id: SessionId::new("delegue-ctx-nom").expect("un identifiant non vide est valide"),
         parent: SessionId::new("session-parente").expect("un identifiant non vide est valide"),
-        context: contexte,
+        context: Some(contexte),
         token: None,
         cancel: CancelHandle::new(),
         collector: Arc::clone(&collector),
@@ -4212,5 +4218,147 @@ async fn les_roles_mcp_se_montent_sous_le_nom_du_contexte_donne() {
         hote.contextes(),
         vec!["ctx_delegue".to_owned(), SUBAGENT_CONTEXT_TYPE.to_owned()],
         "les rôles se montent sous le nom du contexte donné, puis sous le type du workflow"
+    );
+}
+
+// ── Scenario: un step de workflow voit les toolsets ajoutés pour son propriétaire (issue #116) ──
+
+/// Hôte fixture du `Scenario` de l'issue #116 côté workflow (DSD `DEC-36`) : ajoute `G_extra`
+/// au contexte des sous-agents (`SUBAGENT_CONTEXT_TYPE`) pour `alice` seulement.
+struct HoteAjouteExtra;
+
+#[async_trait::async_trait]
+impl LymailleHost for HoteAjouteExtra {
+    async fn context_toolsets(
+        &self,
+        context: &str,
+        caller: &CallerPrincipal,
+    ) -> Result<Vec<String>, HostError> {
+        if context == SUBAGENT_CONTEXT_TYPE && caller.subject == "alice" {
+            Ok(vec!["G_extra".to_owned()])
+        } else {
+            Ok(vec![])
+        }
+    }
+}
+
+/// `Scenario` « un step de workflow voit les toolsets ajoutés pour son propriétaire » (issue
+/// #116, DSD `DEC-36`) : l'hôte ajoute `G_extra` au contexte des sous-agents pour `alice` ; seul
+/// le sous-agent d'`alice` monte `G_extra`, celui de `bob` non (rien ajouté pour lui).
+#[tokio::test(flavor = "multi_thread")]
+async fn un_step_de_workflow_voit_les_toolsets_ajoutes_pour_son_proprietaire() {
+    let db = test_db().await;
+    user(&db, "alice", false).await;
+    user(&db, "bob", false).await;
+    user(&db, "root", true).await;
+    wire_catalog(&db).await;
+    put_catalog_agent(&db, &sub_agent("G_sub", "tu rends un verdict")).await;
+    put_active_toolset(&db, &toolset_depends("G_extra", "fn ping() { 1 }", &[])).await;
+    // Les contextes des sous-agents d'`alice` et de `bob` sont vides : c'est l'hôte qui ajoute
+    // `G_extra`, pour `alice` seulement.
+    lier_contexte_avec_toolsets(&db, "alice", &[], &[]).await;
+    lier_contexte_avec_toolsets(&db, "bob", &[], &[]).await;
+    let hote: SharedHost = Arc::new(HoteAjouteExtra);
+    let mcp: Arc<dyn McpConnectorFactory> = Arc::new(SpyMcp::default());
+
+    // Run d'`alice` : le sous-agent monte `G_extra` ajouté par l'hôte.
+    let alice_provider = Arc::new(ScriptedProvider::new(vec![Ok(pad_call(SUBMIT_OK))]));
+    let alice_step = step_with_host(
+        db.clone(),
+        Arc::new(ScriptFactory(Arc::clone(&alice_provider))),
+        Arc::clone(&hote),
+        Arc::clone(&mcp),
+    );
+    let alice_run = run_info("t-116-alice", "s1", Some("alice"));
+    let output = alice_step
+        .run(&alice_run, config("G_sub", "rends ton verdict"), HashMap::new())
+        .await
+        .expect("le run d'alice aboutit");
+    assert_eq!(output, json!({ "verdict": "ok" }));
+    let alice_saved = session_of(&db, "alice", &alice_run)
+        .await
+        .expect("la session d'alice est sauvegardée");
+    assert!(
+        alice_saved.toolset_versions().contains_key("G_extra"),
+        "le sous-agent d'alice monte G_extra ajouté par l'hôte : {:?}",
+        alice_saved.toolset_versions()
+    );
+
+    // Run de `bob` : l'hôte n'ajoute rien pour lui, il ne monte pas `G_extra`.
+    let bob_provider = Arc::new(ScriptedProvider::new(vec![Ok(pad_call(SUBMIT_OK))]));
+    let bob_step = step_with_host(
+        db.clone(),
+        Arc::new(ScriptFactory(Arc::clone(&bob_provider))),
+        Arc::clone(&hote),
+        Arc::clone(&mcp),
+    );
+    let bob_run = run_info("t-116-bob", "s1", Some("bob"));
+    let output = bob_step
+        .run(&bob_run, config("G_sub", "rends ton verdict"), HashMap::new())
+        .await
+        .expect("le run de bob aboutit");
+    assert_eq!(output, json!({ "verdict": "ok" }));
+    let bob_saved = session_of(&db, "bob", &bob_run)
+        .await
+        .expect("la session de bob est sauvegardée");
+    assert!(
+        !bob_saved.toolset_versions().contains_key("G_extra"),
+        "le sous-agent de bob ne monte pas G_extra (rien ajouté pour lui) : {:?}",
+        bob_saved.toolset_versions()
+    );
+}
+
+// ── Issue #116 (DSD `DEC-36`) : une panne de l'hôte échoue le step ─────────────────────────
+
+/// Hôte fixture de la panne de l'hôte (issue #116) : `context_toolsets` échoue d'un
+/// `HostError` — erreur sans contenu, dont rien ne doit traverser.
+struct HoteEnPanneToolsets;
+
+#[async_trait::async_trait]
+impl LymailleHost for HoteEnPanneToolsets {
+    async fn context_toolsets(
+        &self,
+        _context: &str,
+        _caller: &CallerPrincipal,
+    ) -> Result<Vec<String>, HostError> {
+        Err(HostError)
+    }
+}
+
+/// Issue #116 (DSD `DEC-36`) : une panne de l'hôte échoue le step — le contexte lié existe,
+/// l'hôte échoue sur `context_toolsets` pour le sujet du run ; le step rend une `StepError`
+/// avant tout tour, aucune requête d'inférence ne part. Le texte est la phrase fixe de la
+/// crate, jamais un texte d'hôte (`HostError` est sans contenu).
+#[tokio::test(flavor = "multi_thread")]
+async fn une_panne_de_lhote_echoue_le_step() {
+    let db = test_db().await;
+    user(&db, "alice", false).await;
+    user(&db, "root", true).await;
+    wire_catalog(&db).await;
+    put_catalog_agent(&db, &sub_agent("G_sub", "tu rends un verdict")).await;
+    // Le contexte lié existe (liste vide) : l'hôte est consulté (issue #116) et échoue.
+    lier_contexte_avec_toolsets(&db, "alice", &[], &[]).await;
+    let hote: SharedHost = Arc::new(HoteEnPanneToolsets);
+    let mcp: Arc<dyn McpConnectorFactory> = Arc::new(SpyMcp::default());
+    let provider = Arc::new(ScriptedProvider::new(vec![Ok(pad_call(SUBMIT_OK))]));
+    let step = step_with_host(
+        db.clone(),
+        Arc::new(ScriptFactory(Arc::clone(&provider))),
+        Arc::clone(&hote),
+        Arc::clone(&mcp),
+    );
+    let run = run_info("t-116-panne", "s1", Some("alice"));
+    let error = step
+        .run(&run, config("G_sub", "rends ton verdict"), HashMap::new())
+        .await
+        .expect_err("une panne de l'hôte échoue le step");
+    assert!(
+        error.message.contains("host context toolsets failed"),
+        "l'échec nomme la cause fixe de la crate, sans texte d'hôte : {}",
+        error.message
+    );
+    assert!(
+        provider.requests().is_empty(),
+        "aucune inférence : le step échoue avant tout tour"
     );
 }

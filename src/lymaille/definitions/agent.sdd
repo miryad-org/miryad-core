@@ -47,6 +47,8 @@ Must:
   Compiler sous `#[cfg(feature = "lymaille")]`.
 
   Un identifiant hors `[A-Za-z0-9_]` est rejeté sous le message unique « agent id must start with G_ (catalog) » (arbitrage du développeur principal, 2026-11-05 : pas de message distinct).
+  **Amendement 2026-12-13 (issue #128, ./mod.sdd)** : facultatifs dans le corps : `id`, `created_at`, et `agent_id`, `kind`, `profile`. `created_at` posé par le serveur à
+    la création, repris de la ligne existante à la mise à jour, quelle que soit la valeur reçue.
 
 Must not:
   Accepter une ligne dont le `definition.id` diffère de `agent_id` après le hook (les colonnes dérivées sont toujours réécrites).
@@ -85,6 +87,7 @@ Tasks:
     Nommage TS arbitré par Sébastien le 2026-11-16 : suffixe `Model` conservé ; le `Model` est exporté sous `<PascalCase(entité)>Model` (déjà livré : `#[ts(rename = "…Model")]` dans ./agent.rs).
     version amont qui dérive `TS` sur ses définitions. Alors : spec (`Must`, `Scenario` « le `.ts` exporté type la colonne par `AgentDefinition` »), test de contrat (valeur construite par la crate → JSON identique
     à la forme déclarée, JSON de la déclaration accepté par la crate), puis ./agent.rs.
+  [x] Issue #128 : défauts serde et `created_at` du serveur ; test d'abord. Validé 2026-12-14 (validator PASS, batterie complète et banc PostgreSQL).
 
 Done when:
   Les `Scenario` sont verts sous `lymaille` ; la spec est relue et approuvée avant ./agent.rs.
@@ -143,3 +146,8 @@ Scenario: un agent au prompt invalide déjà en base se corrige
   Given une ligne d'agent existante dont le prompt est au gabarit invalide (posée par une insertion brute)
   When le hook de mise à jour reçoit la même définition avec un prompt corrigé
   Then la mise à jour est acceptée ; la même mise à jour qui garde l'ancien prompt est refusée
+
+Scenario: le corps minimal suffit et les dates sont celles du serveur
+  Given un corps sans les champs facultatifs, puis le même avec un `created_at` du passé
+  When la ressource est créée, puis mise à jour
+  Then les deux écritures réussissent, `created_at` est l'instant de création et ne change plus, les colonnes dérivées sont remplies

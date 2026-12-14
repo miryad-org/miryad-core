@@ -30,6 +30,9 @@ Must:
   Compiler sous `#[cfg(feature = "lymaille")]`.
   **Amendement 2026-12-12 (issue #123)** : `pub(crate) fn own_only(self) -> Self` rend un index dont `list` filtre sur le `subject` **même pour un
     admin**, avant la limite. Sans cet appel, rien ne change (inspection par la session de configuration, `FR-9`).
+  **Amendement 2026-12-13 (issue #114)** : `pub(crate) async fn list_entries(&self, filter, context: Option<&str>)` rend pour chaque session retenue
+    son identifiant, son contexte (lu dans l'état) et `updated_at` de la ligne ; le filtre `context` (égalité exacte) s'applique avec les filtres
+    d'agent et de revue, **avant** la limite. `list` s'appuie sur elle sans filtre de contexte.
 
 Must not:
   Lister la session d'un autre utilisateur pour un non-admin ; renvoyer un état, un historique ou une variable ; mettre en cache le droit admin.
@@ -50,6 +53,7 @@ Tasks:
     Validé le 2026-12-03 (validator PASS : lecture de `turn` en `Option<i32>` conforme au type migré ; un tour négatif ramené à 0 avec un `warn` sans contenu ; Scenario vert sous SQLite et sous le banc PostgreSQL ; mutation i64 rouge sous PostgreSQL (2 tests) ; audit des lectures entières de `src/lymaille/` sans autre écart ; fmt, test --all-features (2179 ok), clippy --all-features --all-targets et clippy --features lymaille verts ; 18 échecs PostgreSQL restants, tous couverts par P2 (7) et P3 (11)).
   [x] Issue #123 : test d'abord, puis `own_only`.
     Validé 2026-12-13 (validator Sonnet PASS : batterie complète et banc PostgreSQL de la bibliothèque).
+  [x] Issue #114 : tests d'abord, puis `list_entries`. Validé 2026-12-14 (validator PASS, batterie complète et banc PostgreSQL).
 
 Done when:
   Les `Scenario` sont verts sous `lymaille` ; la spec est relue et approuvée avant ./session_index.rs.
@@ -88,3 +92,8 @@ Scenario: la limite porte sur ses propres sessions quand l'index est restreint
   Given un admin ayant une session ancienne, et deux sessions plus récentes de `bob`
   When il appelle `list` avec `with_limit(2)` sur `own_only()`
   Then sa session est rendue, aucune de `bob`
+
+Scenario: la liste se filtre par contexte avant la limite
+  Given trois sessions, la plus ancienne sur `H_project_a`, les autres sur `G_home`
+  When `list_entries` avec le contexte `H_project_a` et la limite 1
+  Then la session de `H_project_a` est rendue avec son contexte et sa date

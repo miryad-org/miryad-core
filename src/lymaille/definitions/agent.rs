@@ -24,16 +24,23 @@ use crate::resource::MiryadResource;
 #[ts(rename = "AgentModel")]
 #[sea_orm(table_name = "miryad_lymaille_catalog_agents")]
 pub struct Model {
-    /// Clé primaire entière auto-incrémentée (convention `miryad_*` de la crate).
+    /// Clé primaire entière auto-incrémentée (convention `miryad_*` de la crate). Facultative
+    /// dans le corps (issue #128, ./mod.sdd).
     #[sea_orm(primary_key)]
+    #[serde(default)]
     pub id: i32,
     /// Identifiant de l'agent (`G_…`), copie dérivée de `definition.id` par les hooks — libellé
-    /// de la ressource, unique au catalogue (contrainte de la migration).
+    /// de la ressource, unique au catalogue (contrainte de la migration). Facultative dans le
+    /// corps (issue #128).
+    #[serde(default)]
     pub agent_id: String,
     /// Nature de l'agent (`work`, `config` ou `sub`), copie dérivée de `definition` par les
-    /// hooks — colonne de filtre de la ressource.
+    /// hooks — colonne de filtre de la ressource. Facultative dans le corps (issue #128).
+    #[serde(default)]
     pub kind: String,
-    /// Nom du profil de modèle désigné, copie dérivée de `definition` par les hooks.
+    /// Nom du profil de modèle désigné, copie dérivée de `definition` par les hooks. Facultative
+    /// dans le corps (issue #128).
+    #[serde(default)]
     pub profile: String,
     /// L'`lymaille::AgentDefinition` complète, colonne JSON : la source de vérité (DSD
     /// `DEC-17`), validée par `before_create` et `before_update`.
@@ -41,7 +48,9 @@ pub struct Model {
     #[ts(as = "::lymaille::AgentDefinition")]
     pub definition: serde_json::Value,
     /// Horodatage de création, posé par le hook de création (aucune entité de la crate ne porte
-    /// d'`updated_at`).
+    /// d'`updated_at`). Facultative dans le corps : la valeur du client est ignorée, l'instant de
+    /// création est celui du serveur (issue #128).
+    #[serde(default)]
     #[schema(value_type = String, format = DateTime)]
     #[ts(type = "string")]
     pub created_at: DateTimeUtc,
@@ -124,9 +133,9 @@ impl Entity {
             active.managed_version = ActiveValue::Set(ligne.managed_version.clone());
             active.managed_digest = ActiveValue::Set(ligne.managed_digest.clone());
         } else {
-            if matches!(active.created_at, ActiveValue::NotSet) {
-                active.created_at = ActiveValue::Set(chrono::Utc::now());
-            }
+            // Issue #128 (./mod.sdd) : `created_at` appartient au serveur — instant courant à la
+            // création, quelle que soit la valeur reçue du client.
+            active.created_at = ActiveValue::Set(chrono::Utc::now());
             // Issue #73 : à la création, la provenance reçue est ignorée — la ligne naît
             // « non gérée » ; seul `../store/publish.rs` la pose.
             active.managed_by = ActiveValue::Set(None);
@@ -833,5 +842,69 @@ mod tests {
             "colonne managed_by typée string | null dans la déclaration (issue #73)"
         );
         std::fs::remove_dir_all(&dir).expect("le répertoire de test se nettoie");
+    }
+
+    /// Issue #128 — Scenario « le corps minimal suffit et les dates sont celles du serveur »
+    /// (`./agent.sdd`) : un corps sans `id`, `created_at` ni colonnes dérivées (`agent_id`, `kind`,
+    /// `profile`) se désérialise en `Model` et crée ; le même corps portant un `created_at` du
+    /// passé met à jour sans que la date bouge — l'instant de création est celui du hook, la
+    /// valeur du client est ignorée, les colonnes dérivées sont remplies.
+    #[tokio::test]
+    async fn le_corps_minimal_suffit_et_les_dates_sont_celles_du_serveur() {
+        use sea_orm::IntoActiveModel as _;
+        let definition = definition_sans_profil("G_dev", AgentKind::Work, "prompt");
+        let corps = json!({ "definition": definition.clone() });
+        let modelee: Model = serde_json::from_value(corps.clone()).expect("le corps minimal se désérialise");
+        let rendu = Entity::before_create(&hook_db(), modelee.into_active_model(), &principal())
+            .await
+            .expect("le corps minimal crée");
+        let cree = match rendu.created_at {
+            Set(at) => at,
+            autre => panic!("`created_at` est posé par le serveur : {autre:?}"),
+        };
+        let maintenant = Utc::now();
+        assert!(
+            cree <= maintenant,
+            "`created_at` ne dépasse pas l'instant : {cree}"
+        );
+        assert!(
+            maintenant.signed_duration_since(cree).num_seconds() < 60,
+            "`created_at` est l'instant de création : {cree}"
+        );
+        assert_eq!(
+            rendu.agent_id,
+            Set("G_dev".to_string()),
+            "colonne dérivée remplie"
+        );
+        assert_eq!(rendu.kind, Set("work".to_string()), "colonne dérivée remplie");
+        assert_eq!(rendu.profile, Set(String::new()), "colonne dérivée remplie");
+        let mut corps_avec_date = corps;
+        corps_avec_date["created_at"] = json!("2020-01-01T00:00:00Z");
+        let modelee_avec_date: Model =
+            serde_json::from_value(corps_avec_date).expect("le corps avec une date du passé se désérialise");
+        let existing = Model {
+            id: 1,
+            agent_id: "G_dev".to_string(),
+            kind: "work".to_string(),
+            profile: String::new(),
+            definition,
+            created_at: cree,
+            managed_by: None,
+            managed_version: None,
+            managed_digest: None,
+        };
+        let rendu_maj = Entity::before_update(
+            &hook_db(),
+            modelee_avec_date.into_active_model(),
+            &existing,
+            &principal(),
+        )
+        .await
+        .expect("la mise à jour avec le même corps réussit");
+        assert_eq!(
+            rendu_maj.created_at,
+            Set(cree),
+            "`created_at` reste l'instant de création, la valeur du client est ignorée"
+        );
     }
 }

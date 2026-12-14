@@ -22,7 +22,7 @@ pub mod resolve;
 pub mod scripted;
 pub mod validate;
 
-pub use config::{DashboardBounds, DashboardDefaults, DashboardsConfig, configure};
+pub use config::{DashboardBounds, DashboardDefaults, DashboardWriteCheck, DashboardsConfig, configure};
 pub use error::{DashboardsError, DashboardsFailure};
 pub use export::export_typescript;
 // ./mod.sdd `Exposes` : ré-export consommé par `/src/migration/mod.rs` (amendement 2026-11-24 de
@@ -76,6 +76,7 @@ mod tests {
             _: Option<crate::dashboards::DashboardBounds>,
             _: Option<crate::dashboards::DashboardsConfig>,
             _: Option<&dyn crate::dashboards::DashboardDefaults>,
+            _: Option<&dyn crate::dashboards::DashboardWriteCheck>,
         ) {
         }
         fn witness_registry(
@@ -97,7 +98,7 @@ mod tests {
         witness_error(None, None);
         witness_model_body(None, None, None, None);
         witness_model_view(None, None, None, None, None);
-        witness_config(None, None, None);
+        witness_config(None, None, None, None);
         witness_registry(None, None, None, None, None, None);
         witness_resolve::<sea_orm::DatabaseConnection>();
         // Constantes et fonctions en position de valeur, référencées sans être appelées.

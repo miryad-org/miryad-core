@@ -20,7 +20,7 @@ Must:
     optionnel (sinon l'agent par défaut du type du contexte, `../interactive/manager.sdd`) → `201` `{ "id", "kind", "agent_id", "context" }`
     (`SessionHandle`, nature résolue par le type — DEC-28) ; corps sans `context` ou avec un champ inconnu → `422` ; les erreurs d'ouverture
     (`InvalidDefinition`, `Forbidden`, `NotFound`) suivent la traduction d'erreur ci-dessous.
-  `GET /conversations?agent=&kind=&limit=` → `200` `{ "items": [ { id, title, agent, kind, turns, review } ] }` (résumés expurgés de `SessionSummary`).
+  `GET /conversations?agent=&kind=&limit=&context=` → `200` `{ "items": [ { id, title, agent, kind, turns, review, context, updated_at } ] }` (résumés expurgés de `SessionSummary`).
   `POST /conversations/{id}/messages` : corps `{ "text": "…" }`, `text` non vide et ≤ 32 Ko → `202` vide ; tour actif → `409` ; session inconnue ou
     d'un autre → `404` identique ; le jeton Bearer de la requête, s'il existe, est transmis à `send` (usage `forward`, jamais journalisé) ;
     une requête authentifiée par cookie n'en transmet aucun.
@@ -37,6 +37,12 @@ Must:
   **Amendement du 2026-11-13 (issue #72)** : les structs de corps de requête et de réponse que ./routes.rs possède (ouverture, message, historique, reprise, événements d'histoire) dérivent `ts_rs::TS` sans changer leur sérialisation (champs `u64` annotés `#[ts(type = "number")]`, dates `string`) ; ils sont exportés par `export_typescript` de ../interactive/event.sdd. Les types déjà exportés (`SessionEvent`…) ne sont pas dupliqués. Arbitré par Sébastien le 2026-11-16 : `CancelledBody`, `ListBody`/`SessionItem` et `ActivationBody` dérivent `TS` de la même façon (`SessionItem` sans `&'static str`, JSON inchangé) ; `CreateBody.agent` s'exporte `agent?: string` (`#[ts(optional)]`, serde inchangé) ; `mod routes` est `pub(crate)` dans ./mod.rs et les cinq structs de corps sont `pub(crate)` (visibilité seule, requise par `export_typescript` ; aucune exposition publique).
   Compiler sous `#[cfg(feature = "lymaille")]`.
   **Amendement du 2026-12-07 (lot 9, DSD `miryad-core/delegation-sessions` `FR-6`, `AC-6`)** : chaque ligne de `GET /conversations` porte `armed: boolean` — vrai si la session est **épinglée dans ce processus** (`SessionManager::is_pinned`, ../interactive/manager.sdd) ; faux sans délégation, sans état armé, ou si le plafond a refusé l'épinglage. Aucune autre information sur l'état de délégation (ni watcher, ni minuteur, ni run) n'est exposée. `SessionItem.ts` porte `armed: boolean`.
+  **Amendement 2026-12-13** :
+    (#114) chaque ligne de la liste porte `context` (chaîne, vide sans contexte) et `updated_at` (RFC 3339 UTC, dernière activité) ; `?context=`
+    filtre par égalité exacte ; l'ordre reste du plus récent au plus ancien.
+    (#122) l'historique rend **un seul** `turn_ended` par tour, pour le dernier texte d'assistant non vide du tour ; les textes d'assistant non
+    vides qui le précèdent dans le même tour sont rendus en `text_delta { turn, text }`, à leur place et expurgés, comme le flux. Les événements
+    `script` relus gardent leur source (./../interactive/event.sdd).
 
 Must not:
   Attendre la fin d'un tour ; renvoyer le texte d'un message utilisateur dans une erreur ou une trace ; distinguer « absent » et « d'un autre » ;
@@ -107,6 +113,7 @@ Tasks:
     Validé 2026-12-07 (synthèse validator PASS, aucun écart bloquant ; fmt ; suite `lymaille::` entière sur `complet` 708, `vanyline` 692, `workflow,lymaille` 633, `lymaille` 616 ; `workflow::` 309 ; `defaut` 623 et `socle` 183 ; clippy `-D warnings` rc 0 sur `complet`, `vanyline`, `workflow,lymaille`, `lymaille`, `defaut`, `socle` ; `specdd lint` 0/0). Mécanique : `delegation: None` sous `cfg(workflow)`, suite existante verte.
   [x] Indicateur `armed` (lot 9, run H-c, case H7) : tests d'abord (`Scenario` ci-dessous ; `EXPECTED_EXPORTS` de ../interactive/event.rs inchangé, le contenu de `SessionItem.ts` change), puis ./routes.rs. Après ../interactive/manager.sdd (`is_pinned`, run H-a).
     Validé 2026-12-10 (`cargo test --all-features` 2502 verts, 0 échec ; clippy `complet`, `defaut`, `workflow,lymaille` et `lymaille` propres ; `specdd lint`). L'`#[allow(dead_code)]` de `SessionManager::is_pinned` disparaît.
+  [x] Issues #114, #122 : tests d'abord, puis ./routes.rs ; après ../interactive/manager.sdd. Validé 2026-12-14 (validator PASS, batterie complète et banc PostgreSQL).
 
 Done when:
   Les `Scenario` sont verts sous `lymaille` ; la spec est relue et approuvée avant ./routes.rs.
@@ -167,3 +174,13 @@ Scenario: la liste dit si une session est épinglée (2026-12-07)
   Given deux sessions de l'appelante, dont une épinglée dans ce processus
   When `GET /conversations` est appelé
   Then `armed` vaut `true` pour la première et `false` pour la seconde ; sans délégation, `armed` vaut `false` partout ; `SessionItem.ts` déclare `armed: boolean`
+
+Scenario: la liste porte le contexte et la date, et se filtre
+  Given deux conversations de l'appelant sur deux contextes
+  When `GET /conversations?context=G_home`
+  Then seule celle de `G_home` est rendue, avec `context` et `updated_at`
+
+Scenario: un tour texte, outil, texte n'a qu'une fin
+  Given un historique d'un tour : texte, appel d'outil, résultat, texte
+  When l'historique est lu
+  Then `user_message`, `text_delta`, `tool_call_summary`, `turn_ended` avec le dernier texte

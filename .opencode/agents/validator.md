@@ -63,15 +63,17 @@ synthèse honnête. Si ce n'est pas bon, l'écart remonte — il ne s'excuse pas
 ## 2. Batterie (tout lancer, tout citer)
 
 ```bash
-# tests — quatre profils
+# tests — cinq profils
 cargo test --no-default-features          # socle
 cargo test                               # defaut
 cargo test --no-default-features --features swagger-ui,workflow,mcp,lymaille,matrix,dashboards,events,triggers,notifications,feeds,embedding,lymaille-feeds   # vanyline
+cargo test --no-default-features --features static-frontend,db,workflow,mcp,matrix   # monitoring-bot
 cargo test --all-features                # complet
-# clippy — quatre profils
+# clippy — cinq profils
 cargo clippy --no-default-features --all-targets -- -D warnings                 # socle
 cargo clippy --all-targets -- -D warnings                                        # defaut
 cargo clippy --no-default-features --features swagger-ui,workflow,mcp,lymaille,matrix,dashboards,events,triggers,notifications,feeds,embedding,lymaille-feeds --all-targets -- -D warnings   # vanyline
+cargo clippy --no-default-features --features static-frontend,db,workflow,mcp,matrix --all-targets -- -D warnings   # monitoring-bot
 cargo clippy --all-features --all-targets -- -D warnings                         # complet
 # chaque feature seule, bibliothèque seule (sans features de dev-dependencies)
 cargo hack --each-feature clippy -- -D warnings
@@ -100,7 +102,7 @@ npx specdd lint
 ```
 
 Source de vérité : `tooling.sdd` (amendement « 2026-11-27 (profils supportés) », qui prévaut sur toute liste de combinaisons et tout décompte des amendements précédents) ; en cas d'écart avec cette liste, `tooling.sdd` prévaut et l'écart est signalé. Les
-quatre profils (`socle`, `defaut`, `vanyline`, `complet`) et la passe `cargo hack` sont tous à lancer à la clôture d'un lot et avant la tâche R de `miryad-core.sdd` ; pendant un lot, à la clôture d'une case,
+cinq profils (`socle`, `defaut`, `vanyline`, `monitoring-bot`, `complet` ; `monitoring-bot` par l'amendement du 2026-12-14) et la passe `cargo hack` sont tous à lancer à la clôture d'un lot et avant la tâche R de `miryad-core.sdd` ; pendant un lot, à la clôture d'une case,
 `cargo fmt --check`, tests et clippy sur `complet`, `defaut` et tout autre profil que les fichiers touchés font compiler différemment, plus `cargo clippy --no-default-features --features <f> -- -D warnings` sur chaque feature touchée (politique de batterie par lot, amendée le
 2026-11-27). Contrôles `cargo tree … -i <paquet>` : pour `sea-orm`, `lymaille`,
 `ts-rs`, `sqlx-postgres`, `jsonschema` et `feed-rs` sans la feature concernée, **la sortie standard doit être vide** (selon la version de cargo :
@@ -110,7 +112,7 @@ quatre profils (`socle`, `defaut`, `vanyline`, `complet`) et la passe `cargo hac
 et `--features feeds` pour `feed-rs` (amendement `feeds` 2026-11-27 : `feed-rs` n'entre dans le graphe que par `feeds`), la sortie doit imprimer une ligne.
 Relais amont de `lymaille` (amendement 2026-12-06) : `--features lymaille` ne doit pas tirer `feed-rs` (stdout vide) et `--features lymaille-feeds` l'y met (une ligne) ; `cargo tree --no-default-features --features lymaille -e features -i vynil-core` ne liste ni `feature "prometheus"` ni `feature "loki"`, et la même commande avec `--features lymaille-prometheus` (resp. `lymaille-loki`) liste `feature "prometheus"` (resp. `feature "loki"`). Le profil `vanyline` inclut `lymaille-feeds`.
 
-- Les quatre profils et la passe `cargo hack` comptent tous : un lint `pedantic` peut ne se
+- Les cinq profils et la passe `cargo hack` comptent tous : un lint `pedantic` peut ne se
   déclencher que sur un seul graphe de features (`must_use_candidate`, `missing_errors_doc`), sur un
   profil que `--all-features` ne couvre pas ou sous une feature isolée. Un harnais lancé uniquement
   en `--all-features` laisse passer des avertissements.

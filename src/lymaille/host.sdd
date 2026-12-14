@@ -43,6 +43,9 @@ Must:
     `Debug`, `Clone`, `Copy`, `Display` fixe (« host resolution failed »).
   `pub type SharedHost = std::sync::Arc<dyn LymailleHost>`.
   Compiler sous `#[cfg(feature = "lymaille")]`.
+  **Amendement 2026-12-13 (issue #116, DSD `DEC-36`)** : sixième méthode, avec implémentation par défaut :
+    `async fn context_toolsets(&self, context: &str, caller: &CallerPrincipal) -> Result<Vec<String>, HostError>` — défaut `Ok(vec![])` ; `context`
+      est le nom d'un contexte **stocké** (`G_…` ou privé, jamais `H_…`) ; les noms rendus sont ajoutés à sa liste de toolsets pour cet appelant.
 
 Must not:
   Mettre en cache, persister ou tracer le jeton ou l'URL d'un `McpGrant`, ni le jeton rendu par `forward_token` ; faire porter à `HostError` un texte venu de l'hôte ; passer une connexion
@@ -88,6 +91,7 @@ Tasks:
     `DEC-32` (4) — capacités brutes montées directement dans le script, un script n'ayant pas de LLM à protéger ; contrat, signatures et code intacts ;
     `cargo doc --features lymaille` sans warning sur ./host.rs ; batterie complète 17+17 + fmt + `cargo tree` verts, 35 OK, aucun FAIL ; aucune occurrence
     littérale « modules accordés au LLM » n'existait dans le fichier — le vocabulaire visé était « modules d'hôte »).
+  [x] Issue #116 : la méthode et son défaut ; test d'abord. Validé 2026-12-14 (validator PASS, batterie complète et banc PostgreSQL).
 
 Done when:
   Les `Scenario` sont verts sous `lymaille` ; la spec est relue et approuvée avant ./host.rs.

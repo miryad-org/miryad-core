@@ -36,6 +36,8 @@ Must:
     `#[schema(value_type = String, format = DateTime)]` — et `ts_rs::TS` : colonne `allowed_groups` typée `string[]` par `#[ts(type = "string[]")]` ; `DateTimeUtc` exporté `string` (`#[ts(type = "string")]`, RFC 3339 comme sérialisé), les entiers `number`, aucune feature d'implémentation de type tiers
     de `ts-rs`. Les dérives n'ajoutent aucun attribut `serde` et ne changent **aucune** sérialisation. Le `Model` n'est exporté que par l'export TypeScript de ../interactive/event.sdd (aucun `#[ts(export)]`).
   Compiler sous `#[cfg(feature = "lymaille")]`.
+  **Amendement 2026-12-13 (issue #128, ./mod.sdd)** : facultatifs dans le corps : `id`, `created_at`, et aucune autre. `created_at` posé par le serveur à
+    la création, repris de la ligne existante à la mise à jour, quelle que soit la valeur reçue.
 
 Must not:
   Stocker un secret ou un jeton dans une colonne autre que l'URL tel que fournie par l'admin ; inclure `url`, `auth_ref` ou un en-tête dans un message
@@ -61,6 +63,7 @@ Tasks:
     Nommage TS arbitré par Sébastien le 2026-11-16 : suffixe `Model` conservé ; le `Model` est exporté sous `<PascalCase(entité)>Model` (déjà livré : `#[ts(rename = "…Model")]` dans ./mcp_server.rs).
     la ligne » ; `DateTimeUtc` exporté `string` (RFC 3339, comme sérialisé) et `i32` `number`. Puis test de contrat (valeur du `Model` sérialisée ↔ déclaration exportée), puis ./mcp_server.rs. Après ./mod.sdd et
     ./../mod.sdd (fonction d'export).
+  [x] Issue #128 : défauts serde et `created_at` du serveur ; test d'abord. Validé 2026-12-14 (validator PASS, batterie complète et banc PostgreSQL).
 
 Done when:
   Les `Scenario` sont verts sous `lymaille` ; la spec est relue et approuvée avant ./mcp_server.rs.
@@ -104,3 +107,8 @@ Scenario: l'export TypeScript du Model correspond à la sérialisation
   Given un `Model` construit avec toutes ses colonnes, sérialisé en JSON, et l'export TypeScript de ../interactive/event.sdd écrit dans un répertoire temporaire
   When la déclaration `McpServerModel.ts` est lue
   Then chaque clé du JSON est une propriété de la déclaration avec le type attendu (`string` pour les dates, `number` pour les entiers), sans propriété en plus ; la sérialisation du `Model` n'a pas changé
+
+Scenario: le corps minimal suffit et les dates sont celles du serveur
+  Given un corps sans les champs facultatifs, puis le même avec un `created_at` du passé
+  When la ressource est créée, puis mise à jour
+  Then les deux écritures réussissent, `created_at` est l'instant de création et ne change plus, les colonnes dérivées sont remplies

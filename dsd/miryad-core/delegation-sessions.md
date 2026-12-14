@@ -126,7 +126,7 @@ Permettre à l'agent principal d'une session interactive `Work` de déléguer de
 - **CON-1:** Le module de délégation n'existe pas dans le moteur d'un sous-agent : garanti par le type de session (`lymaille`), jamais par une vérification à l'exécution. Le lanceur ne doit pas l'y réintroduire.
 - **CON-2:** Une session ne persiste que le `subject` de son utilisateur ; le principal est reconstruit à chaque appel (`miryad-core/lymaille#DEC-24`). Un run restauré et un watcher rejoué se relisent donc sous les **droits courants**, pas ceux d'avant.
 - **CON-3:** `replicas = 1` : `lymaille` ne détecte aucun conflit entre processus (dernier `save` gagne) et le compteur de requêtes est local ; deux réplicas doubleraient la limite du profil et pourraient écraser l'état d'une session. À documenter dans le CHANGELOG et le README.
-- **CON-4:** La tâche confiée à un sous-agent est une entrée : elle ne va dans aucun événement, erreur ni trace (`LaunchRequest`).
+- **CON-4:** La tâche confiée à un sous-agent est une entrée : elle ne va dans aucun événement, erreur ni trace (`LaunchRequest`). Exception (issue #125, arbitrée le 2026-12-14) : le source d'un événement `script`, rendu au seul propriétaire de la session, peut contenir la tâche que l'agent y a écrite.
 
 ## Acceptance Criteria
 

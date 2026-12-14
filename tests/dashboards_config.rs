@@ -12,7 +12,10 @@
 //! (ceux-ci sous la feature `lymaille` seule) qui
 //! exigent la cellule posée s'ajoutent ici en **fonctions nommées d'après leur Scenario**,
 //! appelées en séquence depuis l'unique `#[test]`, après la pose et le contrôle
-//! `AlreadyConfigured` existants — pas de second `#[test]`, pas de `#[serial]`. La config posée
+//! `AlreadyConfigured` existants — pas de second `#[test]`, pas de `#[serial]`. Les deux
+//! scénarios du contrôle d'écriture de l'hôte (issue #115, `./entity.sdd`) s'ajoutent ici aussi :
+//! la configuration unique du processus porte le `DashboardWriteCheck` `ControleEcriture`, deux
+//! règles d'hôte neutres aux scénarios existants. La config posée
 //! porte un registre unique couvrant tous les types que ces scénarios exigent : les six types
 //! génériques (dont `scripted`) plus les types d'hôte `kpi` (déclaré `scriptable` pour les
 //! scénarios de `./output.sdd`, aucun scénario de `./validate.sdd` ne lisant l'indicateur),
@@ -60,6 +63,7 @@ use chrono::TimeZone;
 use chrono::Utc;
 use miryad_core::auth::AuthPrincipal;
 use miryad_core::auth::PrincipalSource;
+use miryad_core::dashboards::DashboardWriteCheck;
 use miryad_core::dashboards::config::DashboardBounds;
 use miryad_core::dashboards::config::DashboardDefaults;
 use miryad_core::dashboards::config::DashboardsConfig;
@@ -502,6 +506,36 @@ fn principal() -> AuthPrincipal {
     }
 }
 
+/// Un principal portant le sujet donné — les scénarios du contrôle d'écriture (issue #115)
+/// exigent un sujet nominal : le contrôle de l'hôte décide avec l'identité de l'appelant.
+fn principal_de(subject: &str) -> AuthPrincipal {
+    AuthPrincipal {
+        subject: subject.to_string(),
+        email: None,
+        preferred_username: None,
+        source: PrincipalSource::ApiToken { token_id: 1 },
+    }
+}
+
+/// Contrôle d'écriture posé par la configuration unique du processus (issue #115, DSD
+/// `dashboards#DEC-6`) : deux règles d'hôte, **neutres aux scénarios existants de ce binaire** —
+/// `project/b` est refusé à `alice` seule ; le genre `complementary` est refusé hors des écrans
+/// `project/…`. Tout autre couple passe.
+struct ControleEcriture;
+
+#[async_trait::async_trait]
+impl DashboardWriteCheck for ControleEcriture {
+    async fn check_create(&self, principal: &AuthPrincipal, screen: &str, kind: &str) -> Result<(), ()> {
+        if screen == "project/b" && principal.subject == "alice" {
+            return Err(());
+        }
+        if kind == "complementary" && !screen.starts_with("project/") {
+            return Err(());
+        }
+        Ok(())
+    }
+}
+
 /// Un corps de définition sous la config posée : grille par défaut, les widgets donnés.
 fn body_avec(widgets: Vec<Widget>) -> DashboardBody {
     DashboardBody {
@@ -759,6 +793,65 @@ fn lecran_et_le_genre_sont_immuables() {
     );
 }
 
+/// Scenario « l'hôte refuse un écran que l'appelant n'a pas le droit d'utiliser » (`./entity.sdd`,
+/// issue #115) : le contrôle posé refuse `project/b` à `alice` seule ; la création sur
+/// `project/b` échoue `WriteRefused` (`MRD-DASHBOARDS-029`) au message fixe — sans l'écran ni
+/// l'identité — et n'émet **aucune requête** ; la création suivante sur `project/a` réussit et
+/// pose ses dates.
+fn l_hote_refuse_un_ecran_que_l_appelant_n_a_pas_le_droit() {
+    let alice = principal_de("alice");
+    let db = sea_orm::MockDatabase::new(sea_orm::DbBackend::Sqlite).into_connection();
+    let outcome = block(Entity::before_create(
+        &db,
+        active_ligne("custom", "project/b", "tableau", body_valide(), 7),
+        &alice,
+    ));
+    match outcome {
+        Err(err) => {
+            assert_refus(&err, "MRD-DASHBOARDS-029", "la création sur project/b de alice");
+            assert!(
+                !err.message.contains("project/b") && !err.message.contains("alice"),
+                "le message fixe ne porte ni l'écran ni l'identité : {}",
+                err.message
+            );
+        }
+        Ok(_) => panic!("un écran refusé à l'appelant doit être refusé à la création"),
+    }
+    assert!(
+        statements_du_log(db).is_empty(),
+        "le refus n'émet aucune requête : le hook ne sonde pas la base"
+    );
+
+    let rendu = block(Entity::before_create(
+        &hook_db(),
+        active_ligne("custom", "project/a", "tableau", body_valide(), 7),
+        &alice,
+    ))
+    .expect("`project/a` n'est refusé à personne : la création réussit");
+    assert!(
+        matches!(rendu.created_at, ActiveValue::Set(_)),
+        "la création réussie pose `created_at` : {:?}",
+        rendu.created_at
+    );
+}
+
+/// Scenario « un tableau vide sur un écran refusé est refusé aussi » (`./entity.sdd`, issue
+/// #115) : le contrôle posé refuse le genre `complementary` hors des écrans `project/…` ; un
+/// tableau `complementary` **sans widget** sur `"home"` — un corps vide qui passe
+/// `validate_definition` — est refusé `MRD-DASHBOARDS-029` par le contrôle d'écriture, après la
+/// validation et avant les dates.
+fn un_tableau_vide_sur_un_ecran_refuse_est_refuse_aussi() {
+    let outcome = block(Entity::before_create(
+        &hook_db(),
+        active_ligne("complementary", "home", "tableau", body_avec(Vec::new()), 7),
+        &principal(),
+    ));
+    match outcome {
+        Err(err) => assert_refus(&err, "MRD-DASHBOARDS-029", "le complementary vide sur home"),
+        Ok(_) => panic!("un complementary hors project/ doit être refusé par le contrôle posé"),
+    }
+}
+
 /// Scenario « une configuration se pose une fois » : le premier `configure` du processus rend
 /// `Ok` ; un second appel avec une autre configuration rend `AlreadyConfigured`
 /// (`MRD-DASHBOARDS-013`) et ne change rien — la première pose reste la seule effective
@@ -769,7 +862,8 @@ fn lecran_et_le_genre_sont_immuables() {
 /// même processus (protocole consigné dans l'en-tête).
 #[test]
 fn une_configuration_se_pose_une_fois() {
-    let first = DashboardsConfig::new(host_registry(), Arc::new(HomeDefaults));
+    let first = DashboardsConfig::new(host_registry(), Arc::new(HomeDefaults))
+        .with_write_check(Arc::new(ControleEcriture));
     configure(first).expect("première pose du processus : ne peut pas échouer");
     let err =
         configure(other_config()).expect_err("une seconde pose dans le même processus doit être refusée");
@@ -793,6 +887,8 @@ fn une_configuration_se_pose_une_fois() {
     une_definition_valide_secrit();
     une_definition_invalide_est_refusee_jamais_corrigee();
     lecran_et_le_genre_sont_immuables();
+    l_hote_refuse_un_ecran_que_l_appelant_n_a_pas_le_droit();
+    un_tableau_vide_sur_un_ecran_refuse_est_refuse_aussi();
     sans_personnalisation_le_defaut_est_rendu();
     une_personnalisation_prime_tout_ou_rien();
     la_ligne_d_un_autre_proprietaire_n_est_jamais_rendue();

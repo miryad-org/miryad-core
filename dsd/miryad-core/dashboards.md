@@ -102,6 +102,13 @@ Fournir à une application hôte le backend générique d'un tableau de bord dé
     - **Decision:** restent à l'hôte : les `script_grants` des types de contexte et les modules d'hôte (`scripts-hote`), le registre des ressources visibles aux scripts, le jeton `forward` des serveurs MCP, la politique du cache (durée, plafonds), les widgets d'action, les widgets et défauts de domaine, la route de résolution, et la production et le transport d'un tableau éphémère (la crate n'offre que la validation).
     - **Source:** brief de reprise, Q8 et Q9 ; user instruction, 2026-11-24 (frontière confirmée par le périmètre backend seul)
 
+- **DEC-6 - Contrôle d'écriture de l'hôte sur l'écran, avec l'identité** (2026-12-13 ; issue #115)
+    - **Context:** `with_context_check` reçoit `(screen, config)` : il ignore l'appelant et ne joue que pour les types de domaine.
+    - **Decision:** la configuration accepte un contrôle d'écriture asynchrone de l'hôte, recevant l'appelant, `screen` et `kind`, joué à la création d'un tableau (les deux sont immuables ensuite). Un refus est une erreur 4xx à message fixe. Sans contrôle, rien ne change.
+    - **Alternatives:** contrôle synchrone (écarté : l'hôte doit lire sa base pour décider d'un droit).
+    - **Consequences:** la forme de `screen` reste opaque à la crate (`DEC-1`) ; c'est l'hôte qui refuse une chaîne mal formée.
+    - **Source:** user instruction, 2026-12-13 (issue #115)
+
 ## Acceptance Criteria
 
 - **AC-1:** Une définition valide s'écrit, se relit et se sérialise de façon stable ; une définition de plus de 24 widgets, de plus de 64 Kio, à coordonnées hors grille ou à identifiants dupliqués est refusée par une erreur `MRD-DASHBOARDS-*`.

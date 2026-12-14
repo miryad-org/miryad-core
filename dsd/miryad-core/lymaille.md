@@ -662,6 +662,20 @@ handler `execute_long`, plafond d'application du step `subagent`), `mod.rs` fina
 (2026-11-07, `mcp_mount`, garde de collision de nom de rôle, `Redactor` configuré). Reste hors lot : le kind `pad` (lot 3, `OI-3`). Les `AC-12` à `AC-20` sont à
 recouper avec leurs tests nommés avant la release.
 
+- **DEC-36 - L'hôte ajoute des toolsets à un contexte stocké selon l'appelant** (2026-12-13 ; issue #116)
+    - **Context:** depuis `lymaille` 0.4, la liste d'un contexte stocké (`G_…` ou privé) est lue en base ; l'hôte ne pouvait la varier que pour ses contextes `H_…`.
+    - **Decision:** `LymailleHost::context_toolsets(context, caller)` rend des noms ajoutés à la liste du contexte, avant la restriction d'un sous-agent. Défaut : aucun. Elle joue **partout** où un contexte stocké fournit des toolsets : session interactive, reprise, step de workflow (l'appelant est alors le sujet du run), run délégué. Un nom introuvable est ignoré avec un avis ; les droits (`FR-9`, `DEC-35`) s'appliquent aux toolsets ajoutés comme aux autres.
+    - **Alternatives:** sessions interactives seules (écartée : un même contexte n'aurait pas les mêmes outils selon le chemin) ; laisser l'utilisateur écrire le contexte (écartée : il est partagé).
+    - **Consequences:** les outils d'un run de workflow dépendent de son propriétaire. Une panne de l'hôte est un échec fermé.
+    - **Source:** user instruction, 2026-12-13
+
+- **DEC-37 - Le plafond de sessions ouvertes est supprimé** (2026-12-12 ; issues #126, #127)
+    - **Context:** `max_open_per_user` comptait des sessions chargées qui ne coûtent presque rien, se contournait par `resume`, ne bornait pas les tours simultanés et refusait un client qui ouvre une session par écran.
+    - **Decision:** `Limits::max_open_per_user` et le refus `too many open sessions` sont retirés (rupture de configuration, 0.6.0). `idle_ttl` reste.
+    - **Alternatives:** balayer avant de compter ; un plafond désactivé par défaut ; borner les tours actifs (à rouvrir si le besoin apparaît).
+    - **Consequences:** le `403` de plafond, indiscernable des autres (#127), disparaît.
+    - **Source:** user instruction, 2026-12-12
+
 ## Acceptance Criteria
 
 - **AC-1:** Un graphe combinant miryad-core (toutes features) et lymaille (path) compile, avec un seul rhai, un seul

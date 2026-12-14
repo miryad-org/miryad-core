@@ -110,6 +110,10 @@ pub enum DashboardsError {
     },
     /// `MRD-DASHBOARDS-028` — titre de tableau de bord invalide.
     InvalidTitle,
+    /// `MRD-DASHBOARDS-029` — écriture refusée par le contrôle d'écriture de l'hôte posé dans la
+    /// configuration (issue #115, DSD `dashboards#DEC-6`) ; message fixe, jamais l'écran ni
+    /// l'identité de l'appelant.
+    WriteRefused,
 }
 
 impl DashboardsError {
@@ -145,6 +149,7 @@ impl DashboardsError {
             Self::ExportFailed => "MRD-DASHBOARDS-026",
             Self::ImmutableField { .. } => "MRD-DASHBOARDS-027",
             Self::InvalidTitle => "MRD-DASHBOARDS-028",
+            Self::WriteRefused => "MRD-DASHBOARDS-029",
         }
     }
 
@@ -191,6 +196,7 @@ impl DashboardsError {
             Self::ExportFailed => "dashboard export failed".to_string(),
             Self::ImmutableField { field } => format!("field {field} is immutable"),
             Self::InvalidTitle => "invalid dashboard title".to_string(),
+            Self::WriteRefused => "write refused for this screen".to_string(),
         };
         truncate_message(&built)
     }
@@ -274,7 +280,7 @@ mod tests {
     use super::DashboardsFailure;
     use super::to_hook_error;
 
-    /// Liste les 28 variantes de `./error.sdd` avec leur code et, le cas échéant, l'identifiant
+    /// Liste les 29 variantes de `./error.sdd` avec leur code et, le cas échéant, l'identifiant
     /// de widget que leur message doit porter.
     fn variants_and_codes() -> Vec<(DashboardsError, &'static str, Option<&'static str>)> {
         let widget = "w1";
@@ -359,17 +365,18 @@ mod tests {
                 None,
             ),
             (DashboardsError::InvalidTitle, "MRD-DASHBOARDS-028", None),
+            (DashboardsError::WriteRefused, "MRD-DASHBOARDS-029", None),
         ]
     }
 
-    /// Scenario « chaque variante porte son code et un message fixe » : les 28 variantes sont
+    /// Scenario « chaque variante porte son code et un message fixe » : les 29 variantes sont
     /// instanciées, `code()` rend le `MRD-DASHBOARDS-NNN` listé à `Exposes`, le `Display`
     /// commence par `"MRD-DASHBOARDS-NNN: "`, le message ne porte que l'identifiant de widget
-    /// fourni — et les 28 codes sont deux à deux distincts (un code n'est attribué qu'une fois).
+    /// fourni — et les 29 codes sont deux à deux distincts (un code n'est attribué qu'une fois).
     #[test]
     fn scenario_chaque_variante_porte_son_code_et_un_message_fixe() {
         let cases = variants_and_codes();
-        assert_eq!(cases.len(), 28, "les 28 variantes de la spec sont couvertes");
+        assert_eq!(cases.len(), 29, "les 29 variantes de la spec sont couvertes");
         let mut codes: Vec<&str> = Vec::new();
         for (err, expected_code, embedded) in &cases {
             assert_eq!(err.code(), *expected_code, "code inattendu pour {err:?}");
@@ -404,6 +411,21 @@ mod tests {
             );
             codes.push(err.code());
         }
+    }
+
+    /// Amendement 2026-12-13 (issue #115, `./error.sdd`) : la variante `WriteRefused` porte le
+    /// code `MRD-DASHBOARDS-029` et le message fixe contracté `write refused for this screen` —
+    /// jamais l'écran ni l'identité de l'appelant.
+    #[test]
+    fn scenario_le_message_de_write_refused_est_fixe_sans_ecran_ni_identite() {
+        let err = DashboardsError::WriteRefused;
+        assert_eq!(err.code(), "MRD-DASHBOARDS-029");
+        assert_eq!(err.message(), "write refused for this screen");
+        let rendered = err.to_string();
+        assert_eq!(
+            rendered, "MRD-DASHBOARDS-029: write refused for this screen",
+            "le Display porte le code et le message fixe"
+        );
     }
 
     /// Scenario « un message est borné » : une `ScriptFailed` dont le message fait 10 000

@@ -9,8 +9,11 @@
 //! d'extension `Host` que l'hôte type de son côté et que la crate n'interprète jamais.
 //!
 //! Les enregistrements `Script` et `McpCall` sont réduits à un **résumé** (arbitré le
-//! 2026-11-03) : ni texte de script, ni arguments MCP — le détail reste lisible par la route
-//! d'historique (../http/routes.sdd) sous le droit du propriétaire.
+//! 2026-11-03) : les arguments MCP ne sont jamais portés ; le source d'un script est porté
+//! **déjà masqué** par `lymaille` et borné à 16 384 caractères (amendement du 2026-12-13,
+//! issue #125 — la règle « ni texte de script » est levée pour le propriétaire de la
+//! session). Le détail reste lisible par la route d'historique (../http/routes.sdd) sous le
+//! droit du propriétaire.
 
 use std::path::{Path, PathBuf};
 
@@ -66,6 +69,11 @@ pub enum SessionEventKind {
         outcome: SessionOutcome,
         /// Réponse complète du tour.
         response: String,
+        /// L'étape de l'échec d'assemblage (issue #124 ; publiée par le hub et lue par la
+        /// gestionnaire) : présente uniquement pour un échec d'assemblage, **absente du JSON
+        /// sinon**, et à la relecture d'un événement journalisé sans ce champ.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
     },
     /// Un run s'est terminé avec son résultat.
     RunEnded {
@@ -95,11 +103,20 @@ pub enum SessionEventKind {
         /// Raison courte du signalement, bornée et masquée par l'amont.
         reason: String,
     },
-    /// Un script a tourné — résumé uniquement : la `result` est celle, déjà tronquée, de
-    /// `ScriptRecord::result`, et le texte du script n'est jamais porté ici.
+    /// Un script a tourné — résumé : la `result` est celle, déjà tronquée, de
+    /// `ScriptRecord::result` ; le `script` est le source exécuté, **déjà masqué** par
+    /// `lymaille`, borné à 16 384 caractères à une frontière de caractère (amendement du
+    /// 2026-12-13, issue #125) ; `script_truncated` dit s'il a été coupé. Un événement
+    /// journalisé avant ces champs se relit avec `""` et `false`.
     Script {
         /// Agent qui a exécuté le script.
         agent: String,
+        /// Source exécuté, déjà masqué par l'amont, borné à 16 384 caractères.
+        #[serde(default)]
+        script: String,
+        /// Le source a perdu des caractères à la borne de 16 384.
+        #[serde(default)]
+        script_truncated: bool,
         /// Durée du script en millisecondes.
         #[ts(type = "number")]
         duration_ms: u64,
@@ -381,6 +398,9 @@ fn kind_of(kind: &EventKind) -> SessionEventKind {
             turn: turn.get(),
             outcome: outcome_of(*outcome),
             response: response.clone(),
+            // Le code d'échec d'assemblage (issue #124) n'existe pas côté amont : il est
+            // porté par le hub via `publish_assembly_failure`, jamais par un miroir.
+            code: None,
         },
         EventKind::RunEnded { run, outcome } => SessionEventKind::RunEnded {
             run: run.as_str().to_owned(),
@@ -396,14 +416,20 @@ fn kind_of(kind: &EventKind) -> SessionEventKind {
             reason: reason.clone(),
         },
         // Résumé du record de script : agent, durée, résultat déjà tronqué, troncature et
-        // erreur — jamais le texte du script, qui reste dans l'événement amont pour l'audit.
-        EventKind::Script(record) => SessionEventKind::Script {
-            agent: record.agent.clone(),
-            duration_ms: record.duration_ms,
-            result: record.result.clone(),
-            truncated: record.truncated,
-            error: record.error.clone(),
-        },
+        // erreur ; le source **déjà masqué** par `lymaille` est porté et borné à 16 384
+        // caractères à une frontière de caractère (issue #125, amendement du 2026-12-13).
+        EventKind::Script(record) => {
+            let (script, script_truncated) = borne_script(&record.script);
+            SessionEventKind::Script {
+                agent: record.agent.clone(),
+                script,
+                script_truncated,
+                duration_ms: record.duration_ms,
+                result: record.result.clone(),
+                truncated: record.truncated,
+                error: record.error.clone(),
+            }
+        }
         // Résumé de l'appel MCP : rôle, fonction, statut, durée — jamais les arguments.
         EventKind::McpCall(record) => SessionEventKind::McpCall {
             role: record.role.clone(),
@@ -455,10 +481,26 @@ fn kind_of(kind: &EventKind) -> SessionEventKind {
     }
 }
 
+/// Borne du source d'un script porté par le résumé (issue #125, amendement du 2026-12-13) :
+/// 16 384 **caractères**, coupés à une frontière de caractère.
+const SCRIPT_BORNE: usize = 16_384;
+
+/// Borne le source `script` à [`SCRIPT_BORNE`] caractères à une frontière de caractère : rend le
+/// source borné et un drapeau disant s'il a perdu des caractères à la borne. Le source porté est
+/// déjà masqué par `lymaille` (jamais un secret) ; cette borne est la seule coupe appliquée ici.
+fn borne_script(script: &str) -> (String, bool) {
+    if script.chars().count() <= SCRIPT_BORNE {
+        return (script.to_owned(), false);
+    }
+    let coupe: String = script.chars().take(SCRIPT_BORNE).collect();
+    (coupe, true)
+}
+
 /// Instant amont (millisecondes depuis l'époque) en RFC 3339 UTC. Un instant hors de portée de
 /// `chrono` est ramené à l'heure courante, comme dans `../store/audit.rs` : la conversion ne
-/// peut pas échouer et une horodatage approximatif vaut mieux qu'un événement perdu.
-fn timestamp_rfc3339(at: Timestamp) -> String {
+/// peut pas échouer et une horodatage approximatif vaut mieux qu'un événement perdu. Partagée
+/// avec le hub (`publish_assembly_failure`, issue #124) — même conversion RFC 3339 UTC.
+pub(crate) fn timestamp_rfc3339(at: Timestamp) -> String {
     let millis = i64::try_from(at.as_millis()).unwrap_or(i64::MAX);
     let moment = chrono::DateTime::from_timestamp_millis(millis).unwrap_or_else(chrono::Utc::now);
     moment.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
@@ -559,18 +601,25 @@ pub(crate) mod tests {
         );
     }
 
-    /// Scenario « un script est résumé sans son texte » : les champs du résumé sont là, le
-    /// texte du script jamais.
+    /// Amendement 2026-12-13 (issue #125) : le résumé d'un script porte le source **déjà
+    /// masqué** par `lymaille` — la règle « ni texte de script » est levée pour le
+    /// propriétaire de la session ; les autres champs du résumé sont inchangés.
     #[test]
-    fn un_script_est_resume_sans_son_texte() {
+    fn un_script_est_resume_avec_son_source_masque() {
+        let mut redactor = Redactor::new();
+        redactor
+            .add_secret(SCRIPT_MARKER)
+            .expect("le marqueur de fixture est assez long pour être un secret");
         let script = secret_looking_script();
         let input = ScriptInput::new("agent-a", &script, "42", Duration::from_millis(4))
             .with_error("runtime error: boom");
-        let record = ScriptRecord::new(&Redactor::default(), 2000, input);
+        let record = ScriptRecord::new(&redactor, 2000, input);
         let upstream = event("s1", EventKind::Script(record));
         let mirrored = SessionEvent::from(&upstream);
         let SessionEventKind::Script {
             agent,
+            script,
+            script_truncated,
             duration_ms,
             result,
             truncated,
@@ -584,10 +633,129 @@ pub(crate) mod tests {
         assert_eq!(result, "42");
         assert!(!truncated);
         assert_eq!(error.as_deref(), Some("runtime error: boom"));
-        let text = serde_json::to_string(&mirrored).expect("un miroir sérialise");
+        assert!(!script_truncated, "un source court n'est pas tronqué : {script}");
         assert!(
-            !text.contains(SCRIPT_MARKER),
-            "le texte du script ne traverse jamais le miroir : {text}"
+            !script.contains(SCRIPT_MARKER),
+            "le source porté est le source masqué par l'amont : {script}"
+        );
+        assert!(
+            script.contains("*redacted secret*"),
+            "le masque de l'amont traverse le miroir : {script}"
+        );
+    }
+
+    /// Scenario « le script exécuté est porté, borné et masqué » (issue #125) : un
+    /// `ScriptRecord` au script masqué de 20 000 caractères se convertit en un événement
+    /// dont `script` en porte 16 384 (frontière de caractère) et `script_truncated` vaut
+    /// `true`.
+    #[test]
+    fn le_script_execute_est_porte_borne_et_masque() {
+        let mut redactor = Redactor::new();
+        redactor
+            .add_secret(SCRIPT_MARKER)
+            .expect("le marqueur de fixture est assez long pour être un secret");
+        let script = format!("let cle = \"{SCRIPT_MARKER}\"; {}\u{e9}", "x".repeat(20_000));
+        let input = ScriptInput::new("agent-a", &script, "42", Duration::from_millis(4));
+        let record = ScriptRecord::new(&redactor, 2000, input);
+        let upstream = event("s1", EventKind::Script(record));
+        let mirrored = SessionEvent::from(&upstream);
+        let SessionEventKind::Script {
+            script,
+            script_truncated,
+            ..
+        } = &mirrored.kind
+        else {
+            panic!("un Script se miroite en Script : {:?}", mirrored.kind)
+        };
+        assert_eq!(
+            script.chars().count(),
+            16_384,
+            "le source est borné à 16 384 caractères"
+        );
+        assert!(
+            script_truncated,
+            "la coupure à la borne est signalée : {script_truncated}"
+        );
+        assert!(
+            !script.contains(SCRIPT_MARKER),
+            "le source porté reste masqué par l'amont"
+        );
+    }
+
+    /// Scenario « un événement journalisé avant ces champs se relit » (issue #125) : le
+    /// JSON d'un `script` sans les champs neufs se désérialise avec `script` vide et
+    /// `script_truncated` faux.
+    #[test]
+    fn un_script_journalise_avant_les_champs_neufs_se_relit() {
+        let brut = json!({
+            "session": "s1",
+            "at": "2026-12-01T00:00:00.000Z",
+            "kind": {
+                "type": "script",
+                "agent": "agent-a",
+                "duration_ms": 4,
+                "result": "42",
+                "truncated": false,
+                "error": null
+            }
+        });
+        let event: SessionEvent =
+            serde_json::from_value(brut).expect("un script journalisé sans les champs neufs se relit");
+        let SessionEventKind::Script {
+            script,
+            script_truncated,
+            agent,
+            result,
+            ..
+        } = event.kind
+        else {
+            panic!("un script se relit en Script : {:?}", event.kind)
+        };
+        assert_eq!(script, "", "le source absent se relit vide");
+        assert!(!script_truncated, "la troncature absente se relit fausse");
+        assert_eq!(agent, "agent-a");
+        assert_eq!(result, "42");
+    }
+
+    /// Scenario « un événement journalisé avant ces champs se relit » (issue #124) : le JSON
+    /// d'un `turn_ended` sans le champ `code` se relit avec `code` absent ; un `turn_ended`
+    /// porteur du code (échec d'assemblage) fait un aller-retour serde identique, et la
+    /// sérialisation d'un `turn_ended` sans code ne porte pas la clé (verrouillé par les
+    /// assertions JSON exactes de l'historique et du flux).
+    #[test]
+    fn un_turn_ended_journalise_sans_le_code_se_relit() {
+        let brut = json!({
+            "session": "s1",
+            "at": "2026-12-01T00:00:00.000Z",
+            "kind": {
+                "type": "turn_ended",
+                "turn": 1,
+                "outcome": "valid",
+                "response": "fin"
+            }
+        });
+        let event: SessionEvent =
+            serde_json::from_value(brut).expect("un turn_ended journalisé sans le code se relit");
+        let SessionEventKind::TurnEnded { code, .. } = event.kind else {
+            panic!("un turn_ended se relit en turn_ended : {:?}", event.kind)
+        };
+        assert_eq!(code, None, "le code absent se relit absent");
+        let avec_code = SessionEvent {
+            session: "s1".to_owned(),
+            at: "2026-12-01T00:00:00.000Z".to_owned(),
+            kind: SessionEventKind::TurnEnded {
+                turn: 1,
+                outcome: SessionOutcome::Failed,
+                response: "session assembly failed".to_owned(),
+                code: Some("profile_missing".to_owned()),
+            },
+        };
+        let texte = serde_json::to_string(&avec_code).expect("un miroir sérialise");
+        let back: SessionEvent = serde_json::from_str(&texte).expect("un miroir sérialisé se désérialise");
+        assert_eq!(back, avec_code, "l'aller-retour serde est identique");
+        assert!(
+            texte.contains("profile_missing"),
+            "le code d'un échec d'assemblage est porté : {texte}"
         );
     }
 
@@ -1233,6 +1401,40 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&dir).expect("le répertoire de test se nettoie");
     }
 
+    /// Amendement du 2026-12-13 (issues #124 et #125, `./event.sdd`) : `SessionEventKind.ts`
+    /// porte le `code` optionnel du `TurnEnded` d'échec d'assemblage et les deux champs du
+    /// résumé de script (`script` — le source masqué, `script_truncated` — le drapeau de
+    /// coupure à la borne).
+    #[test]
+    fn lexport_type_couvre_le_code_et_les_champs_de_script() {
+        let dir = scratch_dir("export-code-script");
+        let written = export_typescript(&dir).expect("l'export réussit dans un répertoire créé");
+        let expected: Vec<std::path::PathBuf> = EXPECTED_EXPORTS.iter().map(|name| dir.join(name)).collect();
+        assert_eq!(
+            written, expected,
+            "la liste rendue n'a aucun fichier de plus que la liste attendue"
+        );
+        let kinds =
+            std::fs::read_to_string(dir.join("SessionEventKind.ts")).expect("SessionEventKind.ts est écrit");
+        assert!(
+            kinds.contains("code"),
+            "le `code` du turn_ended figure dans l'export : {kinds}"
+        );
+        assert!(
+            kinds.contains("code?: string | null"),
+            "le `code` est optionnel dans l'export : {kinds}"
+        );
+        assert!(
+            kinds.contains("script: string"),
+            "le `script` du résumé est typé `string` : {kinds}"
+        );
+        assert!(
+            kinds.contains("script_truncated: boolean"),
+            "`script_truncated` est typé `boolean` : {kinds}"
+        );
+        std::fs::remove_dir_all(&dir).expect("le répertoire de test se nettoie");
+    }
+
     /// Scenario « chaque déclaration exportée correspond à la sérialisation serde »
     /// (amendement du 2026-11-13, issue #72) : pour chaque type de définition de `lymaille`, une
     /// valeur construite par la bibliothèque est sérialisée en JSON ; toutes les clés du JSON
@@ -1457,6 +1659,7 @@ pub(crate) mod tests {
                     turn: 2,
                     outcome: SessionOutcome::Cancelled,
                     response: "stop".to_owned(),
+                    code: None,
                 },
             ),
             (
