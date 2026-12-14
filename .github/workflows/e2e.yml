@@ -44,7 +44,7 @@ jobs:
           . "$RUNNER_TEMP/e2e/env"
           set -o pipefail
           # shellcheck disable=SC2086
-          cargo test $FEATURES --test workflow_restate --test workflow_periodic -- --ignored \
+          cargo test $FEATURES --test workflow_restate --test workflow_periodic -- --ignored --test-threads=1 \
             --skip un_step_de_40_minutes_survit_aux_bornes_relevees_du_handler 2>&1 | tee restate.log
           grep -qE "test result: ok\. [1-9]" restate.log
 

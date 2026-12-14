@@ -146,7 +146,7 @@ Must:
     l'appelle sur le tag et `cargo publish` en dépend (`needs`) : un échec d'un job E2E ne publie rien.
     Job `profil`, matrice `vanyline` et `monitoring-bot` (`fail-fast: false`), features **identiques** à celles des profils de `../../tooling.sdd`. Il démarre
     PostgreSQL + `pgvector`, Palpo et MAS par `../../e2e/matrix-up.sh`, puis joue dans l'ordre, sous les features du profil :
-    (a) les tests PostgreSQL par `../../e2e/pg-tests.sh` ; (b) `--test workflow_restate --test workflow_periodic -- --ignored`, sauf
+    (a) les tests PostgreSQL par `../../e2e/pg-tests.sh` ; (b) `--test workflow_restate --test workflow_periodic -- --ignored --test-threads=1` (un conteneur Restate par test : en parallèle, leur démarrage dépasse le délai sur un runner), sauf
     `un_step_de_40_minutes_survit_aux_bornes_relevees_du_handler` ; (c) `--test matrix_live -- --ignored --test-threads=1`, sauf les bancs qui exigent un humain
     (`device_code_login_then_echo`, `persisted_session_survives_token_expiry`).
     Job `restate-long`, joué **une seule fois**, en parallèle : le seul test `un_step_de_40_minutes_survit_aux_bornes_relevees_du_handler`, sous `--features workflow`.
