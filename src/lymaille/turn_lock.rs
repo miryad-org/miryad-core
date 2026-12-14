@@ -302,7 +302,20 @@ mod tests {
             "le refus est un conflit de tour actif : {refus:?}"
         );
         drop(un.try_begin(s2.clone()).await.expect("s2 libre sur le premier"));
-        drop(deux.try_begin(s2).await.expect("s2 libre sur le second"));
+        // La libération au `drop` est asynchrone côté serveur : « libre » se prouve en ≤ 1 s, comme
+        // dans le Scenario « relâcher le permis libère le verrou ».
+        let repris = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                match deux.try_begin(s2.clone()).await {
+                    Ok(permit) => return permit,
+                    Err(SessionError::TurnActive(_)) => tokio::time::sleep(Duration::from_millis(20)).await,
+                    Err(other) => panic!("le verrou a échoué : {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("s2 libre sur le second en une seconde");
+        drop(repris);
     }
 
     /// Scenario « relâcher le permis libère le verrou » : après `drop`, le second verrou
