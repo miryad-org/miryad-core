@@ -12,7 +12,6 @@ use std::time::Duration;
 use matrix_sdk::config::{SyncSettings, SyncToken};
 use matrix_sdk::deserialized_responses::EncryptionInfo;
 use matrix_sdk::event_handler::EventHandlerDropGuard;
-use matrix_sdk::ruma::api::error::ErrorKind;
 use matrix_sdk::ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent;
 use matrix_sdk::ruma::events::room::member::{MembershipState, StrippedRoomMemberEvent};
 use matrix_sdk::ruma::events::room::message::{
@@ -171,21 +170,20 @@ pub(crate) fn backoff(attempt: u32) -> Duration {
 /// Issue d'une erreur de synchronisation (`src/matrix/sync.sdd`, étape 5).
 #[derive(Debug)]
 pub(crate) enum SyncFailure {
-    /// Jeton refusé par le serveur : `NotLoggedIn`.
-    UnknownToken,
     /// Erreur transitoire : reprise après `backoff`.
     Retryable,
-    /// Toute autre erreur : `Err` immédiat.
+    /// Toute autre erreur : `Err` immédiat. Un jeton refusé par le serveur y arrive déjà
+    /// traduit en `MatrixError::SessionRejected` par `from_sdk` (amendement 2026-12-14,
+    /// issue #130) : `NotLoggedIn` ne signifie plus que « aucune session ».
     Fatal(MatrixError),
 }
 
-/// Classe une erreur de synchronisation (`src/matrix/sync.sdd`, étape 5) : jeton refusé
-/// (`M_UNKNOWN_TOKEN`), transitoire (`MatrixError::retryable`), ou définitive.
+/// Classe une erreur de synchronisation (`src/matrix/sync.sdd`, étape 5) : transitoire
+/// (`MatrixError::retryable`), ou définitive. Le classement passe par `from_sdk` (./error.sdd) :
+/// un jeton refusé — sync initial ou boucle, rafraîchissement refusé compris — y est déjà
+/// `SessionRejected` (amendement 2026-12-14, issue #130).
 #[must_use]
 pub(crate) fn classify_sync_error(err: &matrix_sdk::Error) -> SyncFailure {
-    if matches!(err.client_api_error_kind(), Some(ErrorKind::UnknownToken(_))) {
-        return SyncFailure::UnknownToken;
-    }
     let translated = from_sdk(err);
     if translated.retryable() {
         SyncFailure::Retryable
@@ -210,8 +208,11 @@ impl MatrixClient {
     ///
     /// # Errors
     ///
-    /// `MatrixError::Config` si une boucle tourne déjà dans ce processus, `MatrixError::NotLoggedIn`
-    /// si le jeton est refusé par le serveur, `MatrixError::Sdk` ou `MatrixError::Network` pour les
+    /// `MatrixError::Config` si une boucle tourne déjà dans ce processus,
+    /// `MatrixError::SessionRejected` si le serveur refuse le jeton (sync initial ou boucle),
+    /// `MatrixError::StoreKeysConflict` si le signal de clés à usage unique déjà publiées est
+    /// posé — y compris s'il est antérieur à l'appel ; le bail est alors libéré (amendement
+    /// 2026-12-14, issues #130, #131), `MatrixError::Sdk` ou `MatrixError::Network` pour les
     /// erreurs non reprenables.
     pub async fn run_sync<F>(
         &self,
@@ -241,6 +242,12 @@ impl MatrixClient {
         }
         let attempt = AtomicU32::new(0);
         loop {
+            // Amendement 2026-12-14 (issue #131) : le signal de clés à usage unique déjà
+            // publiées interrompt la boucle — y compris s'il est antérieur à l'appel. La
+            // sortie libère le bail (`run_sync`, étape 4b).
+            if self.inner.keys_conflict.load(Ordering::SeqCst) {
+                return Err(MatrixError::StoreKeysConflict);
+            }
             // Étape 1 : bail. Attente tant qu'un autre réplica le tient.
             while !self.try_lease().await? {
                 tokio::time::sleep(LEASE_RETRY).await;
@@ -249,7 +256,6 @@ impl MatrixClient {
             match initial_sync(&self.inner.client, &self.inner.config.auto_join_from).await {
                 Ok(()) => attempt.store(0, Ordering::SeqCst),
                 Err(err) => match classify_sync_error(&err) {
-                    SyncFailure::UnknownToken => return Err(MatrixError::NotLoggedIn),
                     SyncFailure::Fatal(err) => return Err(err),
                     SyncFailure::Retryable => {
                         back_off(&attempt).await;
@@ -265,18 +271,25 @@ impl MatrixClient {
     }
 
     /// Boucle `sync_with_callback` tant que le bail est tenu (`src/matrix/sync.sdd`, étapes 4 et 5).
-    /// Rend `Ok(())` quand le bail est perdu, `Err` pour une erreur non reprenable.
+    /// Rend `Ok(())` quand le bail est perdu, `Err` pour une erreur non reprenable. Le signal de
+    /// clés en double reçu pendant la boucle interrompt à la réponse de sync suivante (amendement
+    /// 2026-12-14, issue #131) : `drive` le convertit en `StoreKeysConflict` au sommet de sa
+    /// boucle.
     async fn sync_while_leased(&self, attempt: &AtomicU32) -> Result<(), MatrixError> {
         let config = &self.inner.config;
         let lease = lease_ms(config.sync_timeout_ms);
         let holder = config.holder_name.as_str();
         let store = &self.inner.store;
+        let keys_conflict = &self.inner.keys_conflict;
         loop {
             let settings = SyncSettings::new().timeout(Duration::from_millis(config.sync_timeout_ms));
             let result = self
                 .inner
                 .client
                 .sync_with_callback(settings, move |_response| async move {
+                    if keys_conflict.load(Ordering::SeqCst) {
+                        return LoopCtrl::Break;
+                    }
                     attempt.store(0, Ordering::SeqCst);
                     match store.try_take_leased_lock(lease, SYNC_LEASE_KEY, holder).await {
                         Ok(Some(_)) => LoopCtrl::Continue,
@@ -294,7 +307,6 @@ impl MatrixClient {
             match result {
                 Ok(()) => return Ok(()),
                 Err(err) => match classify_sync_error(&err) {
-                    SyncFailure::UnknownToken => return Err(MatrixError::NotLoggedIn),
                     SyncFailure::Fatal(err) => return Err(err),
                     SyncFailure::Retryable => {
                         back_off(attempt).await;
@@ -496,13 +508,15 @@ async fn deliver(handler: &Arc<dyn MatrixEventHandler>, message: MatrixMessage) 
 #[cfg(test)]
 mod tests {
     use super::{
-        MatrixEventHandler, MatrixMessage, MessageParts, RoomMessageEventContent, SyncFailure, backoff,
-        classify_sync_error, invite_allowed, lease_ms, relation_ids, should_deliver, to_message,
+        MatrixEventHandler, MatrixMessage, MessageParts, RoomMessageEventContent, SYNC_LEASE_KEY,
+        SyncFailure, backoff, classify_sync_error, invite_allowed, lease_ms, relation_ids, should_deliver,
+        to_message,
     };
     use crate::matrix::client::MatrixClient;
     use crate::matrix::config::MatrixConfig;
     use crate::matrix::error::MatrixError;
     use matrix_sdk::HttpError;
+    use matrix_sdk_crypto::store::CryptoStore;
     use ruma::api::EndpointError;
     use ruma::api::error::FromHttpResponseError;
     use sea_orm::{ConnectOptions, Database, DatabaseConnection};
@@ -582,14 +596,19 @@ mod tests {
         );
     }
 
-    // Décision de reprise : jeton refusé, erreur transitoire, erreur définitive
+    // Amendement 2026-12-14 (issue #130) : un jeton refusé au sync est une session rejetée,
+    // plus `NotLoggedIn` — le classement passe par `from_sdk` (./error.sdd), qui traduit déjà
+    // `M_UNKNOWN_TOKEN` en `SessionRejected`.
     #[test]
-    fn unknown_token_is_classified_as_not_logged_in() {
+    fn refused_token_is_classified_as_session_rejected() {
         let err = sdk_http(
             401,
             r#"{"errcode":"M_UNKNOWN_TOKEN","error":"Unrecognised access token","soft_logout":false}"#,
         );
-        assert!(matches!(classify_sync_error(&err), SyncFailure::UnknownToken));
+        match classify_sync_error(&err) {
+            SyncFailure::Fatal(MatrixError::SessionRejected) => {}
+            other => panic!("401 M_UNKNOWN_TOKEN → Fatal(SessionRejected), obtenu : {other:?}"),
+        }
     }
 
     #[test]
@@ -763,5 +782,195 @@ mod tests {
             "m.new_content": { "msgtype": "m.text", "body": "édité" },
         }));
         assert_eq!(relation_ids(&edit), (None, None));
+    }
+
+    // ---------------------------------------------------------------------------
+    // Amendement 2026-12-14 (issues #130, #131) : jeton refusé au sync, conflit de
+    // clés. Le premier Scenario joue contre un faux homeserver local ; le second ne
+    // touche jamais au réseau (le signal est mémorisé dans `Inner` par la tâche de
+    // ./client.rs, posé ici directement).
+    // ---------------------------------------------------------------------------
+
+    // Scenario: un jeton refusé au sync est une session rejetée (2026-12-14, issue #130) :
+    // un homeserver qui répond 401 `M_UNKNOWN_TOKEN` à `/sync` laisse `run_sync` rendre
+    // `SessionRejected`, plus `NotLoggedIn`.
+    #[tokio::test]
+    async fn refused_token_at_sync_is_session_rejected() {
+        let hs = RefusingHomeserver::start().await;
+        let client = imported_fake_client(&hs).await;
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.run_sync(Arc::new(Silent), std::future::pending::<()>()),
+        )
+        .await
+        .expect("run_sync doit rendre la main en 10 s");
+        assert!(
+            matches!(result, Err(MatrixError::SessionRejected)),
+            "401 M_UNKNOWN_TOKEN au /sync → SessionRejected, obtenu : {result:?}"
+        );
+    }
+
+    // Scenario: un conflit de clés arrête la synchronisation (2026-12-14, issue #131) : le
+    // signal mémorisé dans `Inner` interrompt `run_sync` — y compris s'il est antérieur à
+    // l'appel — qui rend `StoreKeysConflict` et libère le bail.
+    #[tokio::test]
+    async fn key_conflict_stops_sync_and_releases_lease() {
+        let client = imported_client().await;
+        // Given le signal reçu : mémorisé dans `Inner` (la tâche de fond de ./client.rs l'a posé).
+        client.inner.keys_conflict.store(true, Ordering::SeqCst);
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.run_sync(Arc::new(Silent), std::future::pending::<()>()),
+        )
+        .await
+        .expect("run_sync doit réagir au signal en moins de 10 s");
+        assert!(
+            matches!(result, Err(MatrixError::StoreKeysConflict)),
+            "signal de clés en double → StoreKeysConflict, obtenu : {result:?}"
+        );
+        // Et le bail est libre : la libération d'étape 4b a posé un bail d'une milliseconde,
+        // expiré — un autre détenteur le prend.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let taken = client
+            .inner
+            .store
+            .try_take_leased_lock(lease_ms(30_000), SYNC_LEASE_KEY, "autre-replica")
+            .await;
+        assert!(
+            matches!(taken, Ok(Some(_))),
+            "le bail doit être libre pour un autre réplica, obtenu : {taken:?}"
+        );
+    }
+
+    /// Faux homeserver du Scenario « un jeton refusé au sync » (amendement 2026-12-14,
+    /// issue #130) : `/sync` répond 401 `M_UNKNOWN_TOKEN` ; les versions et les appels E2EE
+    /// du SDK répondent 200 ; tout le reste répond 404 — **jamais un 5xx**, que le SDK
+    /// retenterait pendant des minutes (retries).
+    struct RefusingHomeserver {
+        base_url: String,
+        accept: tokio::task::JoinHandle<()>,
+    }
+
+    impl RefusingHomeserver {
+        async fn start() -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("faux homeserver se lie sur un port local libre");
+            let addr = listener.local_addr().expect("adresse locale du faux serveur");
+            let accept = tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    tokio::spawn(async move {
+                        if let Err(err) = serve_refused_request(stream).await {
+                            tracing::debug!(error = %err, "faux homeserver : requête abandonnée");
+                        }
+                    });
+                }
+            });
+            Self {
+                base_url: format!("http://{addr}"),
+                accept,
+            }
+        }
+    }
+
+    impl Drop for RefusingHomeserver {
+        fn drop(&mut self) {
+            self.accept.abort();
+        }
+    }
+
+    /// Sert une requête HTTP/1.1 puis ferme la connexion : lit les en-têtes, draine le corps,
+    /// répond selon [`refusing_response`] (même lecture que le faux homeserver de ./client.rs).
+    async fn serve_refused_request(
+        mut stream: tokio::net::TcpStream,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut pending: Vec<u8> = Vec::new();
+        let head_end = loop {
+            let mut chunk = [0_u8; 1024];
+            let read = stream.read(&mut chunk).await?;
+            if read == 0 {
+                return Ok(());
+            }
+            pending.extend_from_slice(&chunk[..read]);
+            if let Some(end) = pending.windows(4).position(|window| window == b"\r\n\r\n") {
+                break end;
+            }
+        };
+        let head = String::from_utf8_lossy(&pending[..head_end]).into_owned();
+        let first_line = head.lines().next().unwrap_or_default().to_owned();
+        let content_length = head
+            .lines()
+            .skip(1)
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                if !name.trim().eq_ignore_ascii_case("content-length") {
+                    return None;
+                }
+                value.trim().parse::<usize>().ok()
+            })
+            .unwrap_or(0);
+        let already = pending.len().saturating_sub(head_end + 4);
+        let missing = content_length.saturating_sub(already);
+        if missing > 0 {
+            let mut body = vec![0_u8; missing];
+            stream.read_exact(&mut body).await?;
+        }
+        let path = first_line.split_whitespace().nth(1).unwrap_or_default();
+        let (status, reason, body) = refusing_response(path);
+        let message = format!(
+            "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(message.as_bytes()).await?;
+        stream.shutdown().await?;
+        Ok(())
+    }
+
+    /// Réponses du faux homeserver refusant : `/sync` est 401 `M_UNKNOWN_TOKEN`, les versions
+    /// et les appels E2EE réussissent, le reste est 404 `M_NOT_FOUND` (jamais un 5xx).
+    fn refusing_response(path: &str) -> (u16, &'static str, String) {
+        if path.contains("/sync") {
+            (
+                401,
+                "Unauthorized",
+                r#"{"errcode":"M_UNKNOWN_TOKEN","error":"Expired access token"}"#.to_owned(),
+            )
+        } else if path.contains("/versions") {
+            (200, "OK", r#"{"versions":["v1.11"]}"#.to_owned())
+        } else if path.contains("/keys/upload") {
+            // E2EE du SDK après un sync : un 5xx ici serait retenté pendant des minutes.
+            (
+                200,
+                "OK",
+                r#"{"one_time_key_counts":{"signed_curve25519":50}}"#.to_owned(),
+            )
+        } else if path.contains("/keys/query") {
+            (200, "OK", "{}".to_owned())
+        } else {
+            (
+                404,
+                "Not Found",
+                r#"{"errcode":"M_NOT_FOUND","error":"not found"}"#.to_owned(),
+            )
+        }
+    }
+
+    /// Client importé contre le faux homeserver refusant (même construction que ./client.rs).
+    async fn imported_fake_client(hs: &RefusingHomeserver) -> MatrixClient {
+        let db = fresh_db().await;
+        let config = MatrixConfig::new(hs.base_url.clone(), "passphrase-1", "pod-130");
+        let session = crate::matrix::client::SessionImport {
+            user_id: "@bot:example.org".into(),
+            device_id: "DEVICE130".into(),
+            access_token: "tok".into(),
+            refresh_token: None,
+        };
+        MatrixClient::import_session(db, config, session)
+            .await
+            .expect("import_session contre le faux serveur local")
     }
 }

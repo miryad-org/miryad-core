@@ -197,7 +197,7 @@ Depends on:
     @matrix_sdk, @sea_orm, @tokio
 
 Exposes:
-  `MatrixClient::{connect, login_with_device_code, import_session, user_id, send, edit, join_room, recent_messages}`,
+  `MatrixClient::{connect, login_with_device_code, import_session, user_id, send, edit, join_room, recent_messages, reset_store}`,
     `MessageKind`, `MessageRelation`, `SessionImport`, `build_content`, `apply_thread` (`pub(crate)`).
 
 Handles:
