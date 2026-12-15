@@ -12,6 +12,9 @@ Purpose:
 Owns:
   ./crypto.rs
 
+Can modify:
+  ./migration.rs — uniquement exposer en `pub(super)` la liste des tables (amendement 2026-12-14, `reset`)
+
 References:
   ./crypto_account.sdd, ./crypto_sessions.sdd, ./crypto_devices.sdd, ./kv.sdd, ./error.sdd, ./mod.sdd
   matrix-sdk-crypto `0.18.0`, `src/store/traits.rs` (trait, autorité) et `src/store/integration_tests.rs`
@@ -60,6 +63,11 @@ Must:
     features **de cette crate** : le module de test porte `#![allow(unexpected_cfgs)]` avec commentaire d'une
     ligne citant cette spec.
   Compiler sous `#[cfg(feature = "matrix")]`.
+  **Amendement 2026-12-14 (issue #131, `matrix#DEC-6`)** — `pub async fn reset(db: &DatabaseConnection, account_key: &str) ->
+    Result<(), StoreError>`, fonction associée de `SeaOrmCryptoStore` : efface, dans **une** transaction, les lignes de ce
+    compte dans **toutes** les tables du préfixe `TABLE_PREFIX` (cipher compris, donc sans passphrase). Les autres comptes sont
+    intacts ; un compte inconnu est un succès. La liste des tables est celle de ./migration.rs, source unique : ./migration.rs
+    l'expose en `pub(super)` (seule modification de ce fichier ; aucune migration n'est ajoutée ni modifiée).
 
 Must not:
   Implémenter une méthode du trait par du code propre ici quand elle appartient à un des trois fichiers
@@ -104,6 +112,7 @@ Tasks:
     `get_own_device`, `store_config`) ; reste le branchement de la suite officielle (passe B).
   [x] Conformité sous `matrix-sdk-crypto` 0.19 (arbitré le 2026-11-18, DSD `matrix` `DEC-4`, tâche de `/miryad-core.sdd`) : aucune modification de code attendue (le trait `CryptoStore` n'a pas changé : l'impl compile telle quelle sous 0.19). La suite de conformité officielle (`matrix-sdk-crypto` `testing`, `integration_tests.rs`) est jouée sous 0.19 et doit rester verte ; un échec lève un `[!]` plutôt qu'un contournement. Les références « `0.18.0` » de ce dossier désignent la version de `matrix-sdk-sqlite` dont la sémantique est réimplémentée : elles restent telles quelles. Case cochée par le `validator` (preuve par exécution, sans diff).
     Validé 2026-11-18 (implementer Qwen `qwen3.8-flash-next`, validator Sonnet GO, batterie 17+17, fmt, `cargo tree`, `specdd lint` verts ; banc live Matrix rejoué 7/7 sous `matrix-sdk` 0.19 contre Palpo/MAS ; PostgreSQL réel non joué) ; suite officielle verte sous `matrix`, `lymaille,matrix` et `--all-features` ; seul `test_secret_request_replacement` (nouveau en 0.19) exigeait un correctif, porté par ./crypto_devices.sdd.
+  [x] Amendement 2026-12-14 (#131) : test d'abord (deux comptes, toutes les tables), puis ./crypto.rs.
 
 Done when:
   La suite officielle `cryptostore_integration_tests!` et `cryptostore_integration_tests_time!` est
@@ -129,3 +138,9 @@ Scenario: la passphrase protège les données
   Given un store `open` avec la passphrase `p1` ayant enregistré un compte
   When un second `open` est tenté avec `p2`
   Then le résultat est @Err(StoreError::Cipher(_))
+
+Scenario: reset efface un compte et lui seul (2026-12-14)
+  Given deux comptes ayant chacun des lignes dans toutes les tables du store
+  When `reset` est appelé pour le premier, avec sa passphrase inconnue de l'appelant
+  Then il ne reste aucune ligne de ce compte, les lignes du second sont intactes, et un `open` du premier avec une nouvelle
+    passphrase réussit

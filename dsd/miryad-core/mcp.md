@@ -136,6 +136,9 @@ arguments (`FR-6` à `FR-9`).
       deux exemplaires dans le graphe, sans unification de features. Le piège des features `resolve-*` est donc inactif tant que les
       versions divergent ; le récupérateur qui refuse tout reste en place, et le piège redevient réel dès que les deux versions se
       rejoignent.
+    - **Note du 2026-12-15 (PR #103) :** la crate passe à `jsonschema` 0.65 pendant que `lymaille` reste en 0.61.2 : toujours deux
+      exemplaires, toujours sans unification de features (la 0.65 n'a ni `resolve-http` ni `resolve-file` sous `mcp`). Le
+      récupérateur qui refuse tout reste en place ; le piège redevient réel dès que `lymaille` rejoint la 0.65.
 
 - **DEC-4 - Le gestionnaire rend `Result<Value, McpError>`, `McpError` devient `#[non_exhaustive]`**
     - **Decision:** aucun type d'erreur nouveau ; l'hôte exprime un refus métier par `McpError::Application(HookError)`

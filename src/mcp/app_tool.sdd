@@ -46,7 +46,7 @@ Must:
     avec `default-features = false` (aucun `resolve-http`, aucun `resolve-file`, `dsd/miryad-core/mcp.md` `DEC-3`) **et** le
     validateur est construit avec un récupérateur de `$ref` (`ValidationOptions::with_retriever`, trait `jsonschema::Retrieve`) qui
     **refuse toute résolution** : Cargo unifie les features, et `lymaille` tire `jsonschema` avec `resolve-http` et `resolve-file` ;
-    sous `--all-features` ou `lymaille` + `mcp` seul ce récupérateur garantit l'interdit (arbitré par Sébastien le 2026-11-16). Un
+    sous `--all-features` ou `lymaille` + `mcp` seul ce récupérateur garantit l'interdit (arbitré par Sébastien le 2026-11-16). Depuis le 2026-12-15 la crate est en 0.65 et `lymaille` en 0.61 : deux exemplaires, aucune unification (`dsd/miryad-core/mcp.md`, note du 2026-12-15) ; le récupérateur reste en place. Un
     `$ref` **local** (`#/$defs/…`) reste résolu, sans récupération.
   `AppTool::call(&self, db: &DatabaseConnection, principal: &AuthPrincipal, arguments: Value) -> Result<Value, McpError>`, dans cet
     ordre, sans passe supplémentaire :

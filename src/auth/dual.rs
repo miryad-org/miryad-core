@@ -407,59 +407,13 @@ mod tests {
         }
     }
 
-    /// Garde d'intérêt contre une capture vide en tests parallèles, miroir de celle de
-    /// `../users/user.rs`. L'intérêt d'un point de trace est mis en cache GLOBALEMENT par
-    /// `tracing-core` : si un test sans abonné le déclenche le premier, il est mémorisé
-    /// `never` et l'abonné local au thread du test qui capture ne voit plus rien (`[]`).
-    /// Deux `Dispatch` gardés à vie, qui répondent toujours `sometimes`, empêchent ce cache.
-    /// Jamais posés comme défaut, ils ne reçoivent aucun événement.
-    #[derive(Debug)]
-    struct InterestGuard;
-
-    impl tracing::Subscriber for InterestGuard {
-        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
-            false
-        }
-
-        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
-        }
-
-        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
-
-        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
-
-        fn event(&self, _event: &tracing::Event<'_>) {}
-
-        fn enter(&self, _span: &tracing::span::Id) {}
-
-        fn exit(&self, _span: &tracing::span::Id) {}
-
-        fn register_callsite(&self, _metadata: &tracing::Metadata<'_>) -> tracing::subscriber::Interest {
-            tracing::subscriber::Interest::sometimes()
-        }
-    }
-
-    /// Pose le gardien d'intérêt (idempotent, une seule création par processus) ;
-    /// statique jamais droppée, sans effet hors le cache d'intérêt global.
-    fn install_interest_guard() {
-        static GUARD: std::sync::OnceLock<[tracing::dispatcher::Dispatch; 2]> = std::sync::OnceLock::new();
-        GUARD.get_or_init(|| {
-            [
-                tracing::dispatcher::Dispatch::new(InterestGuard),
-                tracing::dispatcher::Dispatch::new(InterestGuard),
-            ]
-        });
-    }
-
     fn capture_traces() -> (tracing::subscriber::DefaultGuard, CapturedTraces) {
         use tracing_subscriber::layer::SubscriberExt as _;
 
-        install_interest_guard();
         let captured = CapturedTraces::default();
         let subscriber =
             tracing_subscriber::registry::Registry::default().with(CaptureLayer(Arc::clone(&captured.0)));
-        let guard = tracing::subscriber::set_default(subscriber);
+        let guard = crate::test_trace::set_default(subscriber);
         (guard, captured)
     }
 

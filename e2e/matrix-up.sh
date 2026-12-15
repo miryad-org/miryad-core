@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Banc jetable PostgreSQL + Palpo + MAS ; écrit la session du bot dans $WORK/env.
+# Banc jetable PostgreSQL + Palpo + MAS ; écrit la session du bot et le compte à mot de passe
+# (issue #133) dans $WORK/env.
 set -euo pipefail
 ENGINE=${ENGINE:-docker}
 WORK=${WORK:?répertoire de travail}
@@ -30,7 +31,11 @@ matrix: {kind: synapse, homeserver: localhost, endpoint: "http://127.0.0.1:$PALP
 secrets:
   encryption_file: /etc/mas/encryption_dir/encryption
   keys: [{key_file: /etc/mas/encryption_dir/rsa_key}]
-passwords: {enabled: false}
+passwords: {enabled: true}
+# Jetons de compatibilité rafraîchissables à 60 s (issue #133) ; sans effet sur le jeton du bot,
+# qui n'expire pas (émis sans jeton de rafraîchissement).
+experimental:
+  compat_token_ttl: 60
 email: {from: "mas <no-reply@localhost>", transport: blackhole}
 YAML
 chmod -R a+rX "$WORK/mas"
@@ -81,11 +86,20 @@ curl -fsS -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:$PALPO_PORT/_matri
 ROOM=$(curl -fsS -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"preset":"private_chat","name":"e2e","initial_state":[{"type":"m.room.encryption","state_key":"","content":{"algorithm":"m.megolm.v1.aes-sha2"}}]}' \
   "http://127.0.0.1:$PALPO_PORT/_matrix/client/v3/createRoom" | jq -er .room_id)
+
+# Second compte, à mot de passe (issue #133) : le banc de renouvellement de session
+# (`imported_session_is_refreshed`) s'en sert auprès de MAS.
+PWD_USER=e2epwd$(openssl rand -hex 4)
+PWD_PASSWORD=$(rand)
+mas manage register-user --yes --password "$PWD_PASSWORD" --ignore-password-complexity "$PWD_USER" >/dev/null
 {
   echo "export MIRYAD_MATRIX_HOMESERVER=http://127.0.0.1:$PALPO_PORT"
   echo "export MIRYAD_MATRIX_PASSPHRASE=$(rand)"
   echo "export MIRYAD_MATRIX_ROOM='$ROOM'"
   echo "export MIRYAD_MATRIX_SESSION='{\"user_id\":\"@e2ebot:localhost\",\"device_id\":\"$DEVICE\",\"access_token\":\"$TOKEN\"}'"
+  echo "export MIRYAD_MATRIX_MAS_URL=http://127.0.0.1:$MAS_PORT"
+  echo "export MIRYAD_MATRIX_PASSWORD_USER='$PWD_USER'"
+  echo "export MIRYAD_MATRIX_PASSWORD='$PWD_PASSWORD'"
   echo "export MIRYAD_TEST_PG_URL=postgres://miryad:$PG_PASSWORD@127.0.0.1:$PG_PORT/miryad"
 } > "$WORK/env"
 chmod 600 "$WORK/env"

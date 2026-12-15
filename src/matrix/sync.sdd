@@ -88,6 +88,14 @@ Must:
     `fn relation_ids(...) -> (Option<String>, Option<String>)` (nom provisoire) isolée pour être testée sans homeserver.
   Événements indéchiffrables : jamais remis ; `tracing::warn!` avec salle et `event_id` seulement.
   Compiler sous `#[cfg(feature = "matrix")]`.
+  **Amendement 2026-12-14 (issues #130, #131)** :
+    - Un jeton refusé par le serveur (sync initial ou boucle) rend `Err(MatrixError::SessionRejected)`, plus `NotLoggedIn` —
+      `NotLoggedIn` ne signifie plus que « aucune session ». Le classement passe par `from_sdk` (./error.sdd), donc un
+      rafraîchissement refusé donne le même résultat. Rupture à noter au CHANGELOG.
+    - Le signal de clés à usage unique déjà publiées (mémorisé par ./client.sdd) interrompt la boucle : `run_sync` libère le
+      bail et rend `Err(MatrixError::StoreKeysConflict)`, y compris si le signal est antérieur à l'appel. `send` n'est pas
+      modifié. Détection par le canal de `matrix-sdk` seul (limite : un serveur qui formule autrement son refus n'est pas
+      détecté ; à vérifier sur Palpo par le banc).
 
 Must not:
   Remettre un message envoyé par le bot lui-même (boucle infinie assurée) ; journaliser le contenu d'un
@@ -139,6 +147,7 @@ Tasks:
     brutale de la future : pas de libération du bail (il expire seul), drapeau relâché.
   [x] Montée de `matrix-sdk` en 0.19 (arbitré le 2026-11-18, DSD `matrix` `DEC-4`, tâche de `/miryad-core.sdd`) : dans le bloc `#[cfg(test)]` de ./sync.rs, la construction de `matrix_sdk::RumaApiError::from_http_response(response)` (vers la ligne 561) passe de `Response<Vec<u8>>` à `Response<&[u8]>` (signature de `ruma` 0.17) ; assertions et noms de tests inchangés. Preuve : E0308 avant, vert après. Périmètre : ./sync.rs (bloc de tests) seul.
     Validé 2026-11-18 (implementer Qwen `qwen3.8-flash-next`, validator Sonnet GO, batterie 17+17, fmt, `cargo tree`, `specdd lint` verts ; banc live Matrix rejoué 7/7 sous `matrix-sdk` 0.19 contre Palpo/MAS ; PostgreSQL réel non joué).
+  [x] Amendement 2026-12-14 (#130, #131) : tests d'abord (`SessionRejected` au sync, signal de conflit), puis ./sync.rs.
 
 Done when:
   Les `Scenario` unitaires sont verts ; le test live a tourné au moins une fois pour la boucle (résultat
@@ -193,3 +202,13 @@ Scenario: un arrêt propre libère le bail (test live)
   Given deux processus, l'un détenant le bail de sync
   When le détenteur reçoit `shutdown` puis rend `Ok(())`
   Then l'autre processus obtient le bail en moins de 10 secondes, sans attendre l'expiration complète
+
+Scenario: un jeton refusé au sync est une session rejetée (2026-12-14)
+  Given un homeserver qui répond `401 M_UNKNOWN_TOKEN` à `/sync`
+  When `run_sync` est appelé
+  Then le résultat est `SessionRejected`
+
+Scenario: un conflit de clés arrête la synchronisation (2026-12-14)
+  Given un client qui a reçu le signal de clés à usage unique déjà publiées
+  When `run_sync` est appelé
+  Then le résultat est `StoreKeysConflict` et le bail est libre

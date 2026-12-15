@@ -239,7 +239,7 @@ mod tests {
         let captured = CapturedTraces::default();
         let subscriber =
             tracing_subscriber::registry::Registry::default().with(CaptureLayer(Arc::clone(&captured.0)));
-        (tracing::subscriber::set_default(subscriber), captured)
+        (crate::test_trace::set_default(subscriber), captured)
     }
 
     // Scenario: une notification prête atteint le concentrateur, masquée

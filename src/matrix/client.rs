@@ -7,11 +7,12 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use matrix_sdk::AuthSession;
 use matrix_sdk::Room;
+use matrix_sdk::RoomState;
 use matrix_sdk::SessionChange;
 use matrix_sdk::SessionMeta;
 use matrix_sdk::SessionTokens;
@@ -58,6 +59,14 @@ pub enum MessageKind {
 
 /// Session fournie par l'application quand le device code n'est pas possible : jeton de
 /// compatibilité émis par MAS ou par l'administrateur du homeserver (`src/matrix/client.sdd`).
+///
+/// Un `refresh_token` issu de l'API Matrix (`/login` avec `"refresh_token": true`) rend la session
+/// rafraîchie à l'expiration du jeton d'accès, la rotation étant persistée ; un jeton OAuth (par
+/// exemple de device code) n'est pas utilisable ainsi, et le `/_matrix/client/v3/refresh` du
+/// `homeserver_url` doit atteindre MAS. Sans `refresh_token` (session personnelle ou jeton de
+/// compatibilité), la session vit la durée fixée à l'émission, puis les appels rendent
+/// [`MatrixError::SessionRejected`]. Détails : [`MatrixClient::import_session`] (issue #133,
+/// `matrix#DEC-7`).
 #[derive(Clone)]
 pub struct SessionImport {
     /// Identifiant Matrix du bot, ex. `@bot:server`.
@@ -136,6 +145,10 @@ pub(crate) struct Inner {
     tasks: Vec<JoinHandle<()>>,
     /// Vrai une fois la boucle de sync démarrée (`run_sync`, `src/matrix/sync.sdd`).
     pub(crate) sync_started: AtomicBool,
+    /// Vrai dès que le serveur a refusé une clé à usage unique déjà publiée : signal mémorisé
+    /// par la tâche du canal des clés en double (`src/matrix/client.sdd`, amendement 2026-12-14,
+    /// issue #131), lu par `run_sync` (`src/matrix/sync.sdd`) pour interrompre la boucle.
+    pub(crate) keys_conflict: Arc<AtomicBool>,
 }
 
 impl Drop for Inner {
@@ -158,7 +171,10 @@ impl MatrixClient {
     /// # Errors
     ///
     /// `MatrixError::Config` si la configuration est invalide, `MatrixError::NotLoggedIn` si aucune
-    /// session n'est enregistrée, `MatrixError::Store` si le store ou la session sont illisibles.
+    /// session n'est enregistrée, `MatrixError::Store` si le store ou la session sont illisibles,
+    /// `MatrixError::StorePassphrase` si la passphrase ne déchiffre pas le cipher existant et
+    /// `MatrixError::StoreMismatch` si la session appartient à un autre compte ou appareil que le
+    /// store (amendement 2026-12-14, issue #131).
     pub async fn connect(db: DatabaseConnection, config: MatrixConfig) -> Result<Self, MatrixError> {
         config.validate()?;
         let (store, client) = build_client(db, &config).await?;
@@ -175,7 +191,8 @@ impl MatrixClient {
     /// `MatrixError::Config` si la configuration est invalide, `MatrixError::Login` si le serveur
     /// n'annonce pas le device code, si le code expire ou est refusé, `MatrixError::InvalidId` si
     /// l'identifiant du compte est mal formé, `MatrixError::Store` ou `MatrixError::Sdk` à
-    /// l'enregistrement ou à la restauration, `MatrixError::Network` pour les échecs réseau.
+    /// l'enregistrement ou à la restauration, `MatrixError::Network` pour les échecs réseau,
+    /// `MatrixError::StorePassphrase` ou `MatrixError::StoreMismatch` (issue #131).
     pub async fn login_with_device_code(
         db: DatabaseConnection,
         config: MatrixConfig,
@@ -203,16 +220,22 @@ impl MatrixClient {
     /// Enregistre une session importée (en remplaçant l'existante) puis la restaure. La session
     /// reste en base si la restauration échoue (arbitrage 2026-10-18).
     ///
-    /// Le jeton d'accès importé n'est jamais rafraîchi : après son expiration (300 s côté MAS), les
-    /// appels rendent `401 M_UNKNOWN_TOKEN`, même avec un jeton de rafraîchissement valide. Il faut
-    /// alors reprendre une session par `login_with_device_code`, qui enregistre la session OAuth et
-    /// fait tourner le rafraîchissement.
+    /// Une session importée **avec** un `refresh_token` issu de `/login` (avec
+    /// `"refresh_token": true`) est rafraîchie à l'expiration du jeton d'accès et la rotation est
+    /// persistée : l'envoi réussit après expiration, puis `connect` et l'envoi après une seconde
+    /// expiration (amendement 2026-12-14, issue #133, `matrix#DEC-7`). Deux conditions : le
+    /// `refresh_token` doit venir de l'API Matrix — un jeton OAuth, par exemple de device code,
+    /// n'est pas utilisable ainsi — et le `/_matrix/client/v3/refresh` du `homeserver_url` doit
+    /// atteindre MAS. **Sans** `refresh_token` (session personnelle ou jeton de compatibilité), la
+    /// session vit la durée fixée à l'émission, puis les appels rendent
+    /// [`MatrixError::SessionRejected`].
     ///
     /// # Errors
     ///
     /// `MatrixError::Config` si la configuration est invalide, `MatrixError::InvalidId` si
     /// `user_id` est mal formé, `MatrixError::Store` ou `MatrixError::Sdk` à l'enregistrement ou à
-    /// la restauration.
+    /// la restauration, `MatrixError::StorePassphrase` ou `MatrixError::StoreMismatch` (issue
+    /// #131) — la session importée reste enregistrée si la restauration échoue.
     pub async fn import_session(
         db: DatabaseConnection,
         config: MatrixConfig,
@@ -236,6 +259,20 @@ impl MatrixClient {
         Self::start(client, store, config, stored).await
     }
 
+    /// Efface tout ce que le store porte pour ce compte, session comprise
+    /// (`src/matrix/client.sdd`, amendement 2026-12-14, issue #131) : les anciennes clés de
+    /// déchiffrement sont perdues. Appelée par l'hôte seulement, jamais par la crate ; aucun
+    /// client de ce compte ne doit être vivant au moment de l'appel. Ensuite : `import_session`
+    /// ou `login_with_device_code`.
+    ///
+    /// # Errors
+    ///
+    /// `MatrixError::Store` si la base ou la transaction échoue.
+    pub async fn reset_store(db: &DatabaseConnection, account_key: &str) -> Result<(), MatrixError> {
+        SeaOrmCryptoStore::reset(db, account_key).await?;
+        Ok(())
+    }
+
     /// Identifiant Matrix du bot, ex. `@bot:server` ; chaîne vide si le client n'est pas connecté.
     #[must_use]
     pub fn user_id(&self) -> String {
@@ -250,10 +287,13 @@ impl MatrixClient {
     /// # Errors
     ///
     /// `MatrixError::InvalidId` si `room_id` n'est pas un identifiant de salle `!x:y`, ou si un
-    /// identifiant d'événement de `relation` est mal formé, `MatrixError::RoomUnavailable` si la
-    /// salle est inaccessible, `MatrixError::EventNotFound` si l'événement visé par une `Reply` ou
-    /// la racine d'un `Thread` est introuvable (la racine est vérifiée avant l'envoi),
-    /// `MatrixError::Sdk` ou `MatrixError::Network` pour les autres échecs.
+    /// identifiant d'événement de `relation` est mal formé, `MatrixError::InvitePending` si la
+    /// salle est connue du client à l'état invité (issue #130 : l'invitation s'accepte par
+    /// `join_room`), `MatrixError::SessionRejected` si le serveur refuse le jeton à la jonction,
+    /// `MatrixError::RoomUnavailable` si la salle est inaccessible, `MatrixError::EventNotFound`
+    /// si l'événement visé par une `Reply` ou la racine d'un `Thread` est introuvable (la racine
+    /// est vérifiée avant l'envoi), `MatrixError::Sdk` ou `MatrixError::Network` pour les autres
+    /// échecs.
     pub async fn send(
         &self,
         room_id: &str,
@@ -322,10 +362,12 @@ impl MatrixClient {
     /// # Errors
     ///
     /// `MatrixError::InvalidId` si `room_id` n'est pas un identifiant de salle `!x:y` ou si
-    /// `event_id` n'est pas un identifiant d'événement `$…`, `MatrixError::NotAuthor` si
-    /// l'événement visé n'est pas du bot, `MatrixError::EventNotFound` si le serveur ne le
-    /// retrouve pas, `MatrixError::RoomUnavailable` si la salle est inaccessible, `MatrixError::Sdk`
-    /// ou `MatrixError::Network` pour les autres échecs.
+    /// `event_id` n'est pas un identifiant d'événement `$…`, `MatrixError::InvitePending` si la
+    /// salle est connue du client à l'état invité (issue #130), `MatrixError::SessionRejected` si
+    /// le serveur refuse le jeton à la jonction, `MatrixError::NotAuthor` si l'événement visé
+    /// n'est pas du bot, `MatrixError::EventNotFound` si le serveur ne le retrouve pas,
+    /// `MatrixError::RoomUnavailable` si la salle est inaccessible, `MatrixError::Sdk` ou
+    /// `MatrixError::Network` pour les autres échecs.
     pub async fn edit(
         &self,
         room_id: &str,
@@ -364,16 +406,23 @@ impl MatrixClient {
         Ok(edited.to_string())
     }
 
-    /// Salle à laquelle envoyer : celle du cache du client, sinon jonction par identifiant.
+    /// Salle à laquelle envoyer : celle du cache du client, sinon jonction par identifiant. Une
+    /// salle connue à l'état invité rend `InvitePending` sans aucune requête (amendement
+    /// 2026-12-14, issue #130) : l'invitation n'est jamais acceptée par ces appels, l'hôte
+    /// appelle `join_room`. Une salle inconnue du client garde la jonction à la demande.
     async fn joined_room(&self, room_id: &RoomId) -> Result<Room, MatrixError> {
         if let Some(room) = self.inner.client.get_room(room_id) {
+            if room.state() == RoomState::Invited {
+                return Err(MatrixError::InvitePending(room_id.to_string()));
+            }
             return Ok(room);
         }
         self.inner.client.join_room_by_id(room_id).await.map_err(|err| {
             let translated = from_sdk(&err);
             tracing::warn!(room_id = %room_id, error = %translated, "jonction à la salle échouée");
-            // Une erreur transitoire reste retryable (retry du step) ; le reste est une salle inaccessible.
-            if translated.retryable() {
+            // Une erreur transitoire reste retryable (retry du step) ; une session refusée est
+            // conservée telle quelle (issue #130) ; le reste est une salle inaccessible.
+            if translated.retryable() || matches!(translated, MatrixError::SessionRejected) {
                 translated
             } else {
                 MatrixError::RoomUnavailable(room_id.to_string())
@@ -405,7 +454,8 @@ impl MatrixClient {
     /// # Errors
     ///
     /// `MatrixError::Config` si `limit` est hors bornes, `MatrixError::InvalidId` si `room_id` n'est
-    /// pas un identifiant de salle `!x:y`, `MatrixError::RoomUnavailable` ou `MatrixError::Sdk` /
+    /// pas un identifiant de salle `!x:y`, `MatrixError::InvitePending` si la salle est connue du
+    /// client à l'état invité (issue #130), `MatrixError::RoomUnavailable` ou `MatrixError::Sdk` /
     /// `MatrixError::Network` pour les échecs de lecture.
     pub async fn recent_messages(
         &self,
@@ -423,6 +473,11 @@ impl MatrixClient {
             .client
             .get_room(&room_id)
             .ok_or_else(|| MatrixError::RoomUnavailable(room_id.to_string()))?;
+        // Amendement 2026-12-14 (issue #130) : une salle connue à l'état invité rend
+        // `InvitePending` sans aucune requête ; `recent_messages` ne rejoint jamais une salle.
+        if room.state() == RoomState::Invited {
+            return Err(MatrixError::InvitePending(room_id.to_string()));
+        }
         let mut options = MessagesOptions::backward();
         options.limit = UInt::from(limit);
         let page = room.messages(options).await.map_err(|err| from_sdk(&err))?;
@@ -437,7 +492,9 @@ impl MatrixClient {
 
     /// Abonne la persistance des rotations, restaure la session, puis lance la tâche de fond.
     /// L'abonnement précède la restauration pour ne pas manquer un `TokensRefreshed` émis pendant
-    /// celle-ci ; la tâche n'écrit qu'une fois la restauration réussie.
+    /// celle-ci ; la tâche n'écrit qu'une fois la restauration réussie. Le canal des clés en
+    /// double est également souscrit **avant** la restauration (amendement 2026-12-14, issue
+    /// #131) : un signal émis pendant celle-ci ne doit pas être manqué.
     async fn start(
         client: matrix_sdk::Client,
         store: SeaOrmCryptoStore,
@@ -445,11 +502,17 @@ impl MatrixClient {
         stored: StoredSession,
     ) -> Result<Self, MatrixError> {
         let changes = client.subscribe_to_session_changes();
+        let keys_conflict = Arc::new(AtomicBool::new(false));
+        let duplicate_keys = client.subscribe_to_duplicate_key_upload_errors();
+        let signal_task = spawn_duplicate_key_watch(duplicate_keys, Arc::clone(&keys_conflict));
         client
             .restore_session(to_auth_session(stored))
             .await
             .map_err(|err| from_sdk(&err))?;
-        let tasks = vec![spawn_session_persistence(client.clone(), store.clone(), changes)];
+        let tasks = vec![
+            spawn_session_persistence(client.clone(), store.clone(), changes),
+            signal_task,
+        ];
         Ok(Self {
             inner: Arc::new(Inner {
                 client,
@@ -457,6 +520,7 @@ impl MatrixClient {
                 config,
                 tasks,
                 sync_started: AtomicBool::new(false),
+                keys_conflict,
             }),
         })
     }
@@ -468,7 +532,15 @@ async fn build_client(
     config: &MatrixConfig,
 ) -> Result<(SeaOrmCryptoStore, matrix_sdk::Client), MatrixError> {
     let ca_roots = config.ca_cert.as_deref().map(sdk_ca_certificates).transpose()?;
-    let store = SeaOrmCryptoStore::open(db, &config.account_key, &config.store_passphrase).await?;
+    let store = SeaOrmCryptoStore::open(db, &config.account_key, &config.store_passphrase)
+        .await
+        .map_err(|err| match err {
+            // Amendement 2026-12-14 (issue #131, `matrix#DEC-6`) : la passphrase ne déchiffre
+            // pas le cipher existant — le nommer (`StorePassphrase`), pas une erreur de store
+            // générique ; les autres erreurs du store restent `Store`.
+            StoreError::Cipher(_) => MatrixError::StorePassphrase,
+            other => MatrixError::Store(other),
+        })?;
     let lock = CrossProcessLockConfig::multi_process(config.holder_name.clone());
     // Provider TLS : `matrix-sdk` 0.19 est construit sans provider `rustls` (`default-features = false`)
     // et `reqwest` 0.13 panique à la construction du client HTTP si aucun n'est posé. L'appel est
@@ -724,8 +796,34 @@ async fn persist_current_session(client: &matrix_sdk::Client, store: &SeaOrmCryp
     }
 }
 
-/// Tâche de persistance des rotations (`src/matrix/client.sdd`). Sur `UnknownToken`, elle journalise
-/// sans rien écrire : les appels suivants rendront `NotLoggedIn`.
+/// Tâche du signal de clés en double (`src/matrix/client.sdd`, amendement 2026-12-14, issue
+/// #131) : mémorise le signal dans `keys_conflict` — drapeau verrouillé lu par `run_sync`
+/// (`src/matrix/sync.sdd`) — et le journalise (code `MRD-MATRIX-014`, sans clé). Le canal est
+/// souscrit avant la restauration (`start`) : un signal émis pendant celle-ci est conservé par
+/// le canal, jamais manqué. Le `matrix-sdk` n'émet qu'un signal par client ; la tâche s'arrête
+/// après le premier.
+fn spawn_duplicate_key_watch(
+    mut keys: tokio::sync::broadcast::Receiver<
+        Option<matrix_sdk::encryption::DuplicateOneTimeKeyErrorMessage>,
+    >,
+    keys_conflict: Arc<AtomicBool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        // Tout signal — message parsé (`Ok(Some(..))`), message illisible (`Ok(None)`) ou reçu
+        // après un retard — dit qu'une clé à usage unique déjà publiée a été refusée par le
+        // serveur ; le drapeau est verrouillé.
+        if matches!(keys.recv().await, Ok(_) | Err(RecvError::Lagged(_))) {
+            keys_conflict.store(true, Ordering::SeqCst);
+            tracing::error!(
+                "MRD-MATRIX-014: le serveur détient des clés à usage unique que ce store ne connaît pas : reset_store puis connexion avec un appareil neuf"
+            );
+        }
+    })
+}
+
+/// Tâche de persistance des rotations (`src/matrix/client.sdd`). Sur `UnknownToken`, elle
+/// journalise le code `MRD-MATRIX-011` sans rien écrire : tant qu'une session est enregistrée,
+/// aucun chemin n'émet `MRD-MATRIX-002` (amendement 2026-12-14, issue #130).
 fn spawn_session_persistence(
     client: matrix_sdk::Client,
     store: SeaOrmCryptoStore,
@@ -739,7 +837,7 @@ fn spawn_session_persistence(
                 }
                 Ok(SessionChange::UnknownToken(_)) => {
                     tracing::error!(
-                        "session Matrix refusée par le serveur (jeton inconnu) : reconnexion nécessaire"
+                        "MRD-MATRIX-011: session Matrix refusée par le serveur (jeton inconnu) : reconnexion nécessaire"
                     );
                 }
                 Err(RecvError::Closed) => break,
@@ -754,21 +852,30 @@ mod tests {
         MatrixClient, MessageKind, MessageRelation, OAUTH_CLIENT_KEY, SessionImport, apply_thread,
         build_client, build_content, decode_client_id, device_code_ca_certificate, device_code_http_client,
         encode_client_id, from_edit_error, from_fetch_error, load_client_id, oauth_session, parse_room_id,
-        sdk_ca_certificates, text_message,
+        sdk_ca_certificates, spawn_duplicate_key_watch, text_message,
     };
     use crate::matrix::config::{MatrixConfig, TEST_CA_PEM};
     use crate::matrix::device_code::DeviceCodeTokens;
     use crate::matrix::error::MatrixError;
-    use crate::matrix::session::StoredSession;
+    use crate::matrix::session::{self, StoredSession};
     use crate::matrix::store::{SeaOrmCryptoStore, StoreError};
+    use matrix_sdk::RoomState;
+    use matrix_sdk::SessionMeta;
+    use matrix_sdk::SessionTokens;
+    use matrix_sdk::authentication::matrix::MatrixSession;
+    use matrix_sdk::config::{SyncSettings, SyncToken};
     use matrix_sdk::deserialized_responses::TimelineEvent;
     use matrix_sdk::ruma::EventId;
+    use matrix_sdk::ruma::OwnedDeviceId;
+    use matrix_sdk::ruma::RoomId;
+    use matrix_sdk::ruma::UserId;
     use matrix_sdk::ruma::events::AnySyncTimelineEvent;
     use matrix_sdk::ruma::events::room::message::{MessageType, RoomMessageEventContent};
     use matrix_sdk::ruma::serde::Raw;
     use matrix_sdk_crypto::store::CryptoStore;
     use sea_orm::{ConnectOptions, Database, DatabaseConnection};
     use sea_orm_migration::MigratorTrait;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
     struct StoreMigrator;
@@ -1240,10 +1347,30 @@ mod tests {
     // sur un faux serveur HTTP local : aucune requête sortante.
     // ---------------------------------------------------------------------------
 
+    /// Réglages du faux homeserver au-delà de son défaut (jonction acceptée, lecture
+    /// d'événement 404) — amendement 2026-12-14 (issue #130).
+    #[derive(Clone, Copy, Default)]
+    struct FakeHomeserverBehavior {
+        /// `/sync` rapporte une invitation pour la salle ; défaut : sync vide.
+        invite: bool,
+        /// `/join/...` répond 401 `M_UNKNOWN_TOKEN` ; défaut : jonction acceptée.
+        refuse_join: bool,
+    }
+
+    /// Salle servie par le faux homeserver, avec le réglage qui lui est appliqué.
+    struct FakeRoom {
+        id: String,
+        user_id: String,
+        server: String,
+        behavior: FakeHomeserverBehavior,
+    }
+
     /// Faux homeserver minimal (tâche J, `src/matrix/client.sdd`) : enregistre la ligne de
     /// requête de chaque appel et répond selon le chemin — **toute** lecture d'événement rend
     /// 404 `M_NOT_FOUND`, la jonction, les versions et l'envoi rendent 200. Si la racine du
-    /// fil n'est pas vérifiée avant l'envoi, l'envoi aboutit et le test échoue.
+    /// fil n'est pas vérifiée avant l'envoi, l'envoi aboutit et le test échoue. L'amendement
+    /// 2026-12-14 (issue #130) ajoute deux comportements : `/sync` rapporte une invitation
+    /// (`behavior.invite`) et `/join/...` refuse la session (`behavior.refuse_join`).
     struct FakeHomeserver {
         base_url: String,
         room_id: String,
@@ -1254,15 +1381,25 @@ mod tests {
 
     impl FakeHomeserver {
         async fn start() -> Self {
+            Self::start_with(FakeHomeserverBehavior::default()).await
+        }
+
+        async fn start_with(behavior: FakeHomeserverBehavior) -> Self {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
                 .expect("faux homeserver se lie sur un port local libre");
             let addr = listener.local_addr().expect("adresse locale du faux serveur");
             let server_name = addr.to_string();
-            let room_id = format!("!salon:{server_name}");
             let requests = Arc::new(Mutex::new(Vec::new()));
             let sink = Arc::clone(&requests);
-            let room = Arc::new(room_id.clone());
+            let room = Arc::new(FakeRoom {
+                id: format!("!salon:{server_name}"),
+                user_id: format!("@bot:{server_name}"),
+                server: server_name,
+                behavior,
+            });
+            let room_id = room.id.clone();
+            let user_id = room.user_id.clone();
             let accept = tokio::spawn(async move {
                 loop {
                     let Ok((stream, _)) = listener.accept().await else {
@@ -1280,7 +1417,7 @@ mod tests {
             Self {
                 base_url: format!("http://{addr}"),
                 room_id,
-                user_id: format!("@bot:{server_name}"),
+                user_id,
                 requests,
                 accept,
             }
@@ -1303,7 +1440,7 @@ mod tests {
     async fn serve_fake_request(
         mut stream: tokio::net::TcpStream,
         sink: Arc<Mutex<Vec<String>>>,
-        room_id: Arc<String>,
+        room: Arc<FakeRoom>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut pending: Vec<u8> = Vec::new();
@@ -1340,7 +1477,7 @@ mod tests {
         sink.lock()
             .expect("verrou du faux serveur")
             .push(first_line.clone());
-        let (status, reason, body) = fake_response(&first_line, &room_id);
+        let (status, reason, body) = fake_response(&first_line, &room);
         let message = format!(
             "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
             body.len()
@@ -1353,8 +1490,10 @@ mod tests {
     /// Routage du faux serveur : la lecture d'un événement (`/event/`) est **toujours** un 404
     /// `M_NOT_FOUND` (événement inconnu du serveur) ; la jonction et l'envoi réussissent ; les
     /// données de compte et l'état de chiffrement sont absents (404 = non défini, salle non
-    /// chiffrée) ; tout le reste répond une coquille vide 200.
-    fn fake_response(first_line: &str, room_id: &str) -> (u16, &'static str, String) {
+    /// chiffrée) ; tout le reste répond une coquille vide 200. Amendement 2026-12-14 (issue
+    /// #130) : `/sync` rapporte une invitation (`behavior.invite`) et `/join/...` refuse la
+    /// session avec 401 `M_UNKNOWN_TOKEN` (`behavior.refuse_join`).
+    fn fake_response(first_line: &str, room: &FakeRoom) -> (u16, &'static str, String) {
         let path = first_line.split_whitespace().nth(1).unwrap_or_default();
         let not_found = || {
             (
@@ -1365,17 +1504,77 @@ mod tests {
         };
         if path.contains("/versions") {
             (200, "OK", r#"{"versions":["v1.11"]}"#.to_owned())
+        } else if path.contains("/sync") {
+            (200, "OK", sync_body(room))
         } else if path.contains("/event/") || path.contains("/state/") || path.contains("/account_data/") {
             // Tout événement absent est 404 `M_NOT_FOUND` — dont la lecture de la racine de fil,
             // point d'honneur du test : la racine est inconnue du faux serveur.
             not_found()
         } else if path.contains("/join") {
-            (200, "OK", format!(r#"{{"room_id":"{room_id}"}}"#))
+            if room.behavior.refuse_join {
+                (
+                    401,
+                    "Unauthorized",
+                    r#"{"errcode":"M_UNKNOWN_TOKEN","error":"Expired access token"}"#.to_owned(),
+                )
+            } else {
+                (200, "OK", format!(r#"{{"room_id":"{}"}}"#, room.id))
+            }
         } else if path.contains("/send/") {
             (200, "OK", r#"{"event_id":"$envoye:localhost"}"#.to_owned())
+        } else if path.contains("/keys/upload") {
+            // E2EE du SDK après un sync : un 5xx ici serait retenté pendant des minutes.
+            (
+                200,
+                "OK",
+                r#"{"one_time_key_counts":{"signed_curve25519":50}}"#.to_owned(),
+            )
+        } else if path.contains("/keys/query") {
+            (200, "OK", "{}".to_owned())
         } else {
             (501, "Not Implemented", r#"{"errcode":"M_UNKNOWN","error":"faux serveur — requête non routée par le test : la consigner ici"}"#.to_owned())
         }
+    }
+
+    /// Corps `/sync` (amendement 2026-12-14, issue #130) : quand `behavior.invite`, une
+    /// invitation pour la salle — état stripped avec la création de salle et un événement
+    /// membre `invite` visant le bot, même forme que le test amont
+    /// `deserialize_response_invite` de ruma-client-api — ; sinon un sync vide.
+    fn sync_body(room: &FakeRoom) -> String {
+        if !room.behavior.invite {
+            return r#"{"next_batch":"s0"}"#.to_owned();
+        }
+        let inviter = format!("@alice:{}", room.server);
+        serde_json::json!({
+            "next_batch": "s72593_4021301_78100_365816162",
+            "rooms": {
+                "invite": {
+                    (room.id.as_str()): {
+                        "invite_state": {
+                            "events": [
+                                {
+                                    "type": "m.room.create",
+                                    "state_key": "",
+                                    "sender": inviter.as_str(),
+                                    "content": { "room_version": "11" },
+                                    "event_id": format!("$create:{}", room.server),
+                                    "origin_server_ts": 1_700_000_000_000_u64,
+                                },
+                                {
+                                    "type": "m.room.member",
+                                    "state_key": room.user_id.as_str(),
+                                    "sender": inviter.as_str(),
+                                    "content": { "membership": "invite" },
+                                    "event_id": format!("$invite:{}", room.server),
+                                    "origin_server_ts": 1_700_000_000_001_u64,
+                                },
+                            ],
+                        },
+                    },
+                },
+            },
+        })
+        .to_string()
     }
 
     // Scenario: un fil vers une racine inconnue échoue vite — volet unitaire sans réseau (tâche J,
@@ -1433,6 +1632,131 @@ mod tests {
         assert!(
             !requests.iter().any(|line| line.contains("/send/")),
             "aucun message ne doit être publié sur une racine inconnue : {requests:?}"
+        );
+    }
+
+    /// Client importé contre un faux homeserver local (même construction que la tâche J).
+    async fn imported_fake_client(hs: &FakeHomeserver, device_id: &str, holder: &str) -> MatrixClient {
+        let db = fresh_db().await;
+        let config = MatrixConfig::new(hs.base_url.clone(), "passphrase-1", holder);
+        let session = SessionImport {
+            user_id: hs.user_id.clone(),
+            device_id: device_id.into(),
+            access_token: "tok".into(),
+            refresh_token: None,
+        };
+        MatrixClient::import_session(db, config, session)
+            .await
+            .expect("import_session contre le faux serveur local")
+    }
+
+    // Scenario: envoyer dans une salle seulement invitée ne la rejoint pas (2026-12-14,
+    // issue #130) : une synchronisation qui a rapporté l'invitation laisse la salle connue
+    // du client à l'état invité ; `send`, `edit` puis `recent_messages` rendent chacun
+    // `InvitePending` avec l'identifiant de la salle, et aucune requête `join` ni `send`
+    // n'est émise — l'invitation n'est jamais acceptée par ces appels (l'hôte appelle
+    // `join_room`).
+    #[tokio::test]
+    async fn invited_room_is_not_joined_by_send_edit_or_recent_messages() {
+        let hs = FakeHomeserver::start_with(FakeHomeserverBehavior {
+            invite: true,
+            ..FakeHomeserverBehavior::default()
+        })
+        .await;
+        let client = imported_fake_client(&hs, "DEVICE130", "pod-130").await;
+        // Le Given du Scenario : une synchronisation réelle rapporte l'invitation — la salle
+        // devient connue du client à l'état invité.
+        let settings = SyncSettings::new()
+            .token(SyncToken::NoToken)
+            .timeout(std::time::Duration::ZERO);
+        client
+            .inner
+            .client
+            .sync_once(settings)
+            .await
+            .expect("le sync initial rapporte l'invitation");
+        let room_id = RoomId::parse(&hs.room_id).expect("identifiant de salle de test");
+        assert!(
+            client
+                .inner
+                .client
+                .get_room(&room_id)
+                .is_some_and(|room| room.state() == RoomState::Invited),
+            "la salle doit être connue à l'état invité après sync — requêtes reçues : {:?}",
+            hs.requests()
+        );
+        let result = client
+            .send(&hs.room_id, "salut", None, MessageKind::Text, None, None)
+            .await;
+        assert!(
+            matches!(&result, Err(MatrixError::InvitePending(id)) if id == &hs.room_id),
+            "send sur une salle invitée → InvitePending(salle), obtenu : {result:?}"
+        );
+        let result = client
+            .edit(
+                &hs.room_id,
+                "$visee:localhost",
+                "korrigé",
+                None,
+                MessageKind::Text,
+                None,
+            )
+            .await;
+        assert!(
+            matches!(&result, Err(MatrixError::InvitePending(id)) if id == &hs.room_id),
+            "edit sur une salle invitée → InvitePending(salle), obtenu : {result:?}"
+        );
+        let result = client.recent_messages(&hs.room_id, 10).await;
+        assert!(
+            matches!(&result, Err(MatrixError::InvitePending(id)) if id == &hs.room_id),
+            "recent_messages sur une salle invitée → InvitePending(salle), obtenu : {result:?}"
+        );
+        let requests = hs.requests();
+        assert!(
+            !requests.iter().any(|line| line.contains("/join")),
+            "aucune jonction ne doit être émise sur une salle invitée : {requests:?}"
+        );
+        assert!(
+            !requests.iter().any(|line| line.contains("/send/")),
+            "aucun message ne doit être publié sur une salle invitée : {requests:?}"
+        );
+    }
+
+    // Scenario: un jeton refusé à la jonction reste une session rejetée (2026-12-14,
+    // issue #130) : un homeserver qui répond 401 `M_UNKNOWN_TOKEN` à la jonction laisse
+    // `send` rendre `SessionRejected` — l'erreur de jonction est conservée telle quelle,
+    // elle ne devient plus `RoomUnavailable`.
+    #[tokio::test]
+    async fn join_refusing_token_keeps_session_rejected() {
+        let hs = FakeHomeserver::start_with(FakeHomeserverBehavior {
+            refuse_join: true,
+            ..FakeHomeserverBehavior::default()
+        })
+        .await;
+        let client = imported_fake_client(&hs, "DEVICE130B", "pod-130b").await;
+        let Ok(result) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            client
+                .send(
+                    "!inconnue:localhost",
+                    "salut",
+                    None,
+                    MessageKind::Text,
+                    None,
+                    None,
+                )
+                .await
+        })
+        .await
+        else {
+            panic!(
+                "`send` n'a pas rendu la main en 10 s — requêtes reçues : {:?}",
+                hs.requests()
+            );
+        };
+        assert!(
+            matches!(result, Err(MatrixError::SessionRejected)),
+            "jonction refusant le jeton → SessionRejected, obtenu : {result:?} — requêtes reçues : {:?}",
+            hs.requests()
         );
     }
 
@@ -1624,5 +1948,78 @@ mod tests {
             Err(other) => panic!("attendu Err(Config), obtenu : {other}"),
         };
         assert!(message.contains("ca_cert"), "champ absent : {message}");
+    }
+
+    // ---------------------------------------------------------------------------
+    // Amendement 2026-12-14 (issue #131, `matrix#DEC-6`) : phrase du store nommée,
+    // reset_store, signal de clés en double mémorisé. Aucun appel réseau.
+    // ---------------------------------------------------------------------------
+
+    // Scenario: une phrase changée est nommée, et reset_store répare (2026-12-14, issue #131)
+    #[tokio::test]
+    async fn changed_passphrase_is_named_and_reset_store_repairs() {
+        let db = fresh_db().await;
+        // Given un store créé avec une passphrase, session comprise.
+        let store = SeaOrmCryptoStore::open(db.clone(), "default", "première-passphrase")
+            .await
+            .expect("le store s'ouvre avec la première passphrase");
+        let stored = StoredSession::Matrix(MatrixSession {
+            meta: SessionMeta {
+                user_id: UserId::parse("@bot:example.org").expect("identifiant de test valide"),
+                device_id: OwnedDeviceId::from("DEVICE131"),
+            },
+            tokens: SessionTokens {
+                access_token: "tok".into(),
+                refresh_token: None,
+            },
+        });
+        session::save(&store, &stored).await.expect("session enregistrée");
+        let config = |passphrase: &str| MatrixConfig::new("https://m.example", passphrase, "pod-131");
+        // When connect est appelé avec une autre passphrase : elle est nommée.
+        let Err(err) = MatrixClient::connect(db.clone(), config("autre-passphrase")).await else {
+            panic!("connect avec une autre passphrase doit échouer");
+        };
+        assert!(
+            matches!(err, MatrixError::StorePassphrase),
+            "passphrase changée → StorePassphrase, obtenu : {err}"
+        );
+        // puis reset_store : tout ce que le store porte pour le compte est effacé.
+        MatrixClient::reset_store(&db, "default")
+            .await
+            .expect("reset_store réussit");
+        // puis connect : le store se rouvre neuf avec la passphrase courante, sans session —
+        // la session enregistrée sous l'ancienne passphrase a été effacée avec le cipher.
+        let Err(err) = MatrixClient::connect(db, config("autre-passphrase")).await else {
+            panic!("connect après reset_store doit échouer (session effacée)");
+        };
+        assert!(
+            matches!(err, MatrixError::NotLoggedIn),
+            "après reset_store → NotLoggedIn (session effacée), obtenu : {err}"
+        );
+    }
+
+    // Garde hors scénario (amendement 2026-12-14, issue #131) : le signal du canal des clés en
+    // double est mémorisé dans `Inner` — la tâche de fond le mémorise (drapeau verrouillé) et
+    // journalise le code `MRD-MATRIX-014` sans clé, puis s'arrête. Le canal de `matrix-sdk` est
+    // un canal broadcast tokio : ici un canal équivalent porte le même type de signal.
+    #[tokio::test]
+    async fn duplicate_key_signal_is_memorized_in_inner() {
+        let (sender, receiver) = tokio::sync::broadcast::channel::<
+            Option<matrix_sdk::encryption::DuplicateOneTimeKeyErrorMessage>,
+        >(1);
+        let keys_conflict = Arc::new(AtomicBool::new(false));
+        let task = spawn_duplicate_key_watch(receiver, Arc::clone(&keys_conflict));
+        assert!(
+            !keys_conflict.load(Ordering::SeqCst),
+            "aucun signal émis : le drapeau doit rester faux"
+        );
+        sender
+            .send(None)
+            .expect("le signal est émis (la tâche est abonné avant)");
+        task.await.expect("la tâche se termine après le signal");
+        assert!(
+            keys_conflict.load(Ordering::SeqCst),
+            "le signal de clés en double doit être mémorisé"
+        );
     }
 }

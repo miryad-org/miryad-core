@@ -47,6 +47,24 @@ Must:
   **Amendement 2026-12-12 (issue #129)** : `from_sdk` rend `Network { retryable: true }` pour `matrix_sdk::Error::ConcurrentRequestFailed`
     (requête dédupliquée dont l'exécution partagée a échoué : un nouvel essai rend la cause réelle) et `matrix_sdk::Error::Timeout`, avec un
     message fixe. Les autres variantes non-HTTP restent `Sdk`, non retryable.
+  **Amendement 2026-12-14 (issues #130, #131 ; `matrix#DEC-5`, `matrix#DEC-6`)** — cinq variantes, toutes non retryables :
+    `SessionRejected` → `MRD-MATRIX-011: matrix session rejected by the server: log in or import a new session`
+    `InvitePending(String)` → `MRD-MATRIX-012: invitation pending, accept it with join_room first: {0}` (identifiant de salle)
+    `StoreMismatch { expected: String, got: String }` → `MRD-MATRIX-013: crypto store belongs to {expected}, session is {got}:
+      use a new account_key or reset_store` (`expected`/`got` : `@user:serveur/APPAREIL`, ni jeton ni clé)
+    `StoreKeysConflict` → `MRD-MATRIX-014: server already holds one-time keys this crypto store does not know: reset_store and log
+      in with a new device`
+    `StorePassphrase` → `MRD-MATRIX-015: store passphrase does not open this crypto store: restore it or reset_store`
+  Traduction par `from_sdk`, décidée sur les types et les `errcode`, avant le statut HTTP :
+    - `M_UNKNOWN_TOKEN`, `M_USER_DEACTIVATED`, `M_USER_LOCKED`, ou tout statut `401` → `SessionRejected` ;
+    - `HttpError::RefreshToken` : `RefreshTokenRequired` → `SessionRejected` ; `MatrixAuth(e)` → `e` traduite comme une erreur
+      HTTP, tout `4xx` hors `429` devenant `SessionRejected` (transport, `5xx`, `429` restent `Network` retryable) ; `OAuth(e)`
+      → `SessionRejected` si le serveur répond `invalid_grant`, sinon `Network { retryable: true }` ;
+    - `matrix_sdk::Error::CryptoStoreError(MismatchedAccount { expected, got })` → `StoreMismatch`, et de même quand le SDK
+      l'emballe dans `matrix_sdk::Error::OlmError(OlmError::Store(…))` — chemin réel de la restauration, mesuré au banc le
+      2026-12-15.
+    `403 M_FORBIDDEN` reste `RoomUnavailable`. `InvitePending`, `StoreKeysConflict` et `StorePassphrase` sont décidées par
+    ./client.rs et ./sync.rs, jamais par `from_sdk`.
 
 Must not:
   Embarquer un jeton d'accès, une passphrase ou un contenu de message dans un message d'erreur.
@@ -76,6 +94,7 @@ Tasks:
     Validé 2026-12-05 (validator PASS : attribut retiré des dix-huit enums, grep ne rend que `MatrixMessage`/`HostCall`, trois bras `other @ …::Invalid(_)` et deux `_` de `tests/` retirés à comportement constant ; batterie complet/defaut/vanyline + clippy par feature verts, specdd lint 0/0).
   [x] Issue #129 : test d'abord, puis ./error.rs.
     Validé 2026-12-13 (validator Sonnet PASS : batterie complète et banc PostgreSQL de la bibliothèque).
+  [x] Amendement 2026-12-14 (#130, #131) : tests d'abord (codes `-011` à `-015`, retryabilité, traductions), puis ./error.rs.
 
 Done when:
   Les `Scenario` sont verts ; la spec est relue et approuvée avant ./error.rs.
@@ -99,3 +118,18 @@ Scenario: les erreurs transitoires du SDK sont retryables
   Given `matrix_sdk::Error::ConcurrentRequestFailed` puis `matrix_sdk::Error::Timeout`
   When `from_sdk` est appelé sur chacune
   Then les résultats sont `Network{retryable:true}`
+
+Scenario: un jeton refusé n'est pas une salle inaccessible (2026-12-14)
+  Given des réponses `401 M_UNKNOWN_TOKEN`, `403 M_USER_DEACTIVATED`, `401 M_USER_LOCKED` puis `403 M_FORBIDDEN`
+  When `from_sdk` est appelé sur chacune
+  Then les trois premières rendent `SessionRejected` (`retryable` faux), la dernière `RoomUnavailable`
+
+Scenario: un rafraîchissement refusé est une session rejetée (2026-12-14)
+  Given `HttpError::RefreshToken` portant `RefreshTokenRequired`, puis `MatrixAuth` avec un `403`, puis `MatrixAuth` avec un `502`
+  When `from_sdk` est appelé
+  Then les résultats sont `SessionRejected`, `SessionRejected`, `Network { retryable: true }`
+
+Scenario: un magasin d'un autre appareil est nommé (2026-12-14)
+  Given `CryptoStoreError::MismatchedAccount` pour `@bot:x/A` attendu et `@bot:x/B` reçu, nu ou emballé dans `OlmError::Store`
+  When `from_sdk` est appelé
+  Then le résultat est `StoreMismatch` et son message cite les deux appareils et `reset_store`

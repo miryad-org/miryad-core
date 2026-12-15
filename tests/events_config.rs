@@ -46,6 +46,12 @@
 )]
 #![cfg(feature = "events")]
 
+// Inclusion du module `test_trace` (issue #117) : les tests d'intégration le compilent par
+// `#[path]` — crates séparées, mêmes tests parallèles (`./src/test_trace.sdd`, `Must` : le
+// fichier ne dépend que de `std` et de `tracing`).
+#[path = "../src/test_trace.rs"]
+mod test_trace;
+
 use std::sync::Arc;
 use std::sync::Mutex;
 
@@ -253,7 +259,7 @@ fn capture_traces() -> (tracing::subscriber::DefaultGuard, CapturedTraces) {
     let captured = CapturedTraces::default();
     let subscriber =
         tracing_subscriber::registry::Registry::default().with(CaptureLayer(Arc::clone(&captured.0)));
-    let guard = tracing::subscriber::set_default(subscriber);
+    let guard = test_trace::set_default(subscriber);
     (guard, captured)
 }
 

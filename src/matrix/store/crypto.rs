@@ -27,7 +27,8 @@ use matrix_sdk_crypto::store::types::{
     RoomPendingKeyBundleDetails, RoomSettings, StoredRoomKeyBundleData, TrackedUser,
 };
 use matrix_sdk_crypto::{Account, DeviceData, GossipRequest, SecretInfo, UserIdentityData};
-use sea_orm::{DatabaseConnection, DatabaseTransaction, TransactionTrait};
+use sea_orm::sea_query::{Alias, Expr, ExprTrait, Query};
+use sea_orm::{ConnectionTrait, DatabaseConnection, DatabaseTransaction, StatementBuilder, TransactionTrait};
 use zeroize::Zeroizing;
 
 use super::error::StoreError;
@@ -60,6 +61,29 @@ impl SeaOrmCryptoStore {
     ) -> Result<Self, StoreError> {
         let kv = Kv::open(db.clone(), account_key, passphrase).await?;
         Ok(Self { kv, db })
+    }
+
+    /// Efface toutes les lignes du compte `account_key` dans toutes les tables du store, dans
+    /// **une** transaction : cipher compris (donc sans passphrase), les autres comptes sont
+    /// intacts, un compte inconnu est un succès (`src/matrix/store/crypto.sdd`, amendement
+    /// 2026-12-14). La liste des tables vient de ./migration.rs, source unique.
+    ///
+    /// # Errors
+    ///
+    /// `StoreError::Db` si la base ou la transaction échoue.
+    pub async fn reset(db: &DatabaseConnection, account_key: &str) -> Result<(), StoreError> {
+        let txn: DatabaseTransaction = db.begin().await?;
+        let backend = db.get_database_backend();
+        for table in super::migration::table_names() {
+            let delete = Query::delete()
+                .from_table(Alias::new(table))
+                .and_where(Expr::col(Alias::new("account_key")).eq(account_key))
+                .to_owned();
+            txn.execute_raw(StatementBuilder::build(&delete, &backend))
+                .await?;
+        }
+        txn.commit().await?;
+        Ok(())
     }
 
     /// Configuration des stores d'un `Client` : ce store pour le chiffrement, les stores
@@ -362,7 +386,8 @@ mod tests {
     use matrix_sdk_crypto::store::CryptoStore;
     use matrix_sdk_crypto::store::types::{Changes, DeviceChanges, PendingChanges};
     use matrix_sdk_crypto::{Account, DeviceData};
-    use sea_orm::{ConnectionTrait, DatabaseConnection};
+    use sea_orm::sea_query::{Alias, Expr, Query};
+    use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement, StatementBuilder, Value};
     use sea_orm_migration::MigratorTrait;
 
     const PASS: &str = "passphrase-1";
@@ -393,6 +418,145 @@ mod tests {
 
     fn user(local: &str) -> matrix_sdk::ruma::OwnedUserId {
         UserId::parse(format!("@{local}:x")).expect("valid user id")
+    }
+
+    /// Sème une ligne dans chacune des tables du store pour `account` : colonnes `NOT NULL`
+    /// seulement (le reste est nullable ou porte un défaut, ./migration.sdd). La liste des
+    /// tables vient de ./migration.rs, source unique : le Scenario « reset efface un compte et
+    /// lui seul » exige des lignes dans **toutes** les tables.
+    async fn seed_all_tables(db: &DatabaseConnection, account: &str) {
+        let backend = db.get_database_backend();
+        for name in super::super::migration::table_names() {
+            let suffix = name
+                .strip_prefix(super::super::TABLE_PREFIX)
+                .unwrap_or(name.as_str());
+            let (columns, values): (Vec<&str>, Vec<Value>) = match suffix {
+                "kv" => (
+                    vec!["account_key", "key"],
+                    // Clé neutre : la clé `cipher` est réservée au cipher exporté du compte
+                    // (value NOT NULL en production) ; `open` la crée ou la relit.
+                    vec![account.into(), "probe".into()],
+                ),
+                "olm_sessions" => (
+                    vec!["account_key", "session_id"],
+                    vec![account.into(), "$olm".into()],
+                ),
+                "inbound_group_sessions" => (
+                    vec!["account_key", "room_id", "session_id"],
+                    vec![account.into(), "!room:x".into(), "$megolm".into()],
+                ),
+                "outbound_group_sessions"
+                | "room_settings"
+                | "rooms_pending_key_bundle"
+                | "room_keys_downloaded" => (
+                    vec!["account_key", "room_id"],
+                    vec![account.into(), "!room:x".into()],
+                ),
+                "withheld_sessions" => (
+                    vec!["account_key", "room_id", "session_id"],
+                    vec![account.into(), "!room:x".into(), "$olm".into()],
+                ),
+                "devices" => (
+                    vec!["account_key", "user_id", "device_id"],
+                    vec![account.into(), "@bot:x".into(), "DEV".into()],
+                ),
+                "identities" => (
+                    vec!["account_key", "user_id"],
+                    vec![account.into(), "@bot:x".into()],
+                ),
+                "tracked_users" => (
+                    vec!["account_key", "user_id", "dirty"],
+                    vec![account.into(), "@bot:x".into(), true.into()],
+                ),
+                "message_hashes" => (vec!["account_key", "hash"], vec![account.into(), "abc".into()]),
+                "secret_requests" => (
+                    vec!["account_key", "request_id", "info_key", "sent_out"],
+                    vec![account.into(), "req".into(), "info".into(), false.into()],
+                ),
+                "secrets_inbox" => (
+                    vec!["account_key", "secret_name", "seq"],
+                    vec![account.into(), "m.secret".into(), 1_i64.into()],
+                ),
+                "room_key_bundles" => (
+                    vec!["account_key", "room_id", "sender_user_id"],
+                    vec![account.into(), "!room:x".into(), "@bot:x".into()],
+                ),
+                "leases" => (
+                    vec!["account_key", "key", "holder", "expiration_ms", "generation"],
+                    vec![
+                        account.into(),
+                        "lock".into(),
+                        "holder".into(),
+                        0_i64.into(),
+                        1_i64.into(),
+                    ],
+                ),
+                other => panic!("table inconnue du seed : {other}"),
+            };
+            let insert = Query::insert()
+                .into_table(Alias::new(name.as_str()))
+                .columns(columns.into_iter().map(Alias::new))
+                .values(
+                    values
+                        .iter()
+                        .map(|value| Expr::val(value.clone()))
+                        .collect::<Vec<_>>(),
+                )
+                .expect("colonnes et valeurs alignées")
+                .to_owned();
+            db.execute_raw(StatementBuilder::build(&insert, &backend))
+                .await
+                .expect("seed : insertion réussie");
+        }
+    }
+
+    /// Nombre de lignes de `account` dans la table `name`.
+    async fn row_count(db: &DatabaseConnection, name: &str, account: &str) -> i64 {
+        let backend = db.get_database_backend();
+        // Placeholder propre au dialecte : `?` (SQLite) ou `$1` (PostgreSQL), comme ./kv.sdd.
+        let placeholder = if backend == DbBackend::Postgres { "$1" } else { "?" };
+        let row = db
+            .query_one_raw(Statement::from_sql_and_values(
+                backend,
+                format!("SELECT COUNT(*) AS n FROM {name} WHERE account_key = {placeholder}"),
+                [account.to_owned().into()],
+            ))
+            .await
+            .expect("count query succeeds")
+            .expect("COUNT returns one row");
+        row.try_get("", "n").expect("column n is readable")
+    }
+
+    // Scenario: reset efface un compte et lui seul (2026-12-14)
+    // Given deux comptes ayant chacun des lignes dans toutes les tables du store
+    // When reset est appelé pour le premier, avec sa passphrase inconnue de l'appelant
+    // Then il ne reste aucune ligne de ce compte, les lignes du second sont intactes, et un
+    //   open du premier avec une nouvelle passphrase réussit
+    #[tokio::test]
+    async fn reset_erases_one_account_and_only_it() {
+        let db = fresh_db().await;
+        seed_all_tables(&db, "a").await;
+        seed_all_tables(&db, "b").await;
+        // Le premier compte est ouvert avec une passphrase que l'appelant de `reset` ignore :
+        // `reset` n'en a pas besoin (cipher compris).
+        SeaOrmCryptoStore::open(db.clone(), "a", "p1")
+            .await
+            .expect("open a");
+        SeaOrmCryptoStore::reset(&db, "a").await.expect("reset a");
+        for name in super::super::migration::table_names() {
+            assert_eq!(
+                row_count(&db, &name, "a").await,
+                0,
+                "aucune ligne de « a » ne reste dans {name}"
+            );
+            assert!(
+                row_count(&db, &name, "b").await > 0,
+                "les lignes de « b » sont intactes dans {name}"
+            );
+        }
+        SeaOrmCryptoStore::open(db, "a", "nouvelle-passphrase")
+            .await
+            .expect("open a avec une nouvelle passphrase après reset");
     }
 
     /// Session Olm sortante de `ours` vers `theirs` (un one-time key frais par session).
