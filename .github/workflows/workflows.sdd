@@ -151,7 +151,7 @@ Must:
     (`device_code_login_then_echo`, `persisted_session_survives_token_expiry`).
     Job `restate-long`, joué **une seule fois**, en parallèle : le seul test `un_step_de_40_minutes_survit_aux_bornes_relevees_du_handler`, sous `--features workflow`.
     `../../e2e/pg-tests.sh <arguments de features cargo>` joue **tous** les tests `#[ignore]` de la bibliothèque (`--lib -- --ignored` : tous n'exigent que PostgreSQL ; un test ignoré qui exigerait autre chose va dans `tests/`), sauf l'échec amont connu
-    `test_save_inbound_group_session_from_old_backup`, puis les courses sans `--ignored` déjà en place et la course `--test events_dispatch -- --ignored` (les seuls tests ignorés de `tests/` qui n'exigent que PostgreSQL) ; plus de liste de filtres (arbitré le 2026-12-14, prévaut sur les listes des amendements antérieurs) ; le job `banc-pg` de `./ci.yml` l'appelle avec
+    `test_save_inbound_group_session_from_old_backup`, puis les courses sans `--ignored` déjà en place — dont `--lib matrix::` (amendement 2026-12-15 : le magasin Matrix, `reset` compris, doit être prouvé sur PostgreSQL, `miryad-core#DEC-4`) — et la course `--test events_dispatch -- --ignored` (les seuls tests ignorés de `tests/` qui n'exigent que PostgreSQL) ; plus de liste de filtres (arbitré le 2026-12-14, prévaut sur les listes des amendements antérieurs) ; le job `banc-pg` de `./ci.yml` l'appelle avec
     `--all-features` au lieu de sa liste en ligne. Sous un profil, une course sans test est admise, un total nul échoue.
     `../../e2e/matrix-up.sh` crée un banc jetable : secrets tirés à chaque exécution, jamais écrits dans le dépôt ni affichés ; session de bot émise par
     `mas-cli` sans aucune action humaine ; salon chiffré ; les variables sont écrites dans `$WORK/env` en mode 600. `ENGINE` vaut `docker` par défaut, `podman` en local.
@@ -277,6 +277,7 @@ Tasks:
   [x] E2 — Image Restate épinglée dans `../../tests/workflow_restate.rs` et `../../tests/workflow_periodic.rs` (constante `IMAGE` et textes qui la citent, rien d'autre). Validé 2026-12-14 (validator PASS ; CI complète et E2E verts sur GitHub, runs 49309606532 et 49309606186).
   [x] E3 — `matrix_live` sous PostgreSQL (`../../src/matrix/client.sdd`, amendement 2026-12-14) ; après E1. Validé 2026-12-14 (validator PASS ; CI complète et E2E verts sur GitHub, runs 49309606532 et 49309606186).
   [x] E4 — `./e2e.yml`, `../../e2e/matrix-up.sh` et la dépendance dans `./publish.yml` ; preuve : un lancement complet vert sur GitHub avant tout tag. Validé 2026-12-14 (validator PASS ; CI complète et E2E verts sur GitHub, runs 49309606532 et 49309606186).
+  [ ] E6 — course `--lib matrix::` dans `../../e2e/pg-tests.sh` ; preuve : verte sur le banc local, sous `--all-features` et sous les features des deux profils.
   [ ] E5 — banc de renouvellement de session (#133) : `../../e2e/matrix-up.sh` ; preuve : verte sur le banc local, puis lancement
     `workflow_dispatch` de `./e2e.yml`.
 

@@ -250,7 +250,9 @@ fn borner(texte: &str) -> String {
 ///    candidat absent ⇒ racine suivante ;
 /// 3. candidat et racine canonicalisés ; si le candidat réel n'est pas sous la racine réelle ⇒
 ///    erreur, **sans** essayer les racines suivantes ;
-/// 4. sinon, résolution déléguée à `FileModuleResolver::new_with_path(racine)`.
+/// 4. sinon, résolution déléguée au `FileModuleResolver` de la racine, **créé une fois par racine**
+///    à la construction et conservé pour la durée de l'exécution (amendement 2026-12-15,
+///    `./rhai_step.sdd` cas 5) : son cache évite de relire et de réévaluer un module déjà importé.
 ///
 /// Aucune racine ne porte le module (dont `resolver_path` vide) ⇒ `ErrorModuleNotFound`. Le refus
 /// (cas 1 et 3) cite `<p>` tel qu'écrit par le script, jamais un chemin du serveur. Les liens
@@ -258,14 +260,26 @@ fn borner(texte: &str) -> String {
 /// Les `import` écrits dans un module importé passent par le même résolveur (résolveur de l'engine).
 struct BoundedResolver {
     roots: Vec<PathBuf>,
+    /// Un `FileModuleResolver` par racine, dans le **même ordre** que `roots` (amendement
+    /// 2026-12-15, `./rhai_step.sdd` cas 5) : créé une seule fois à la construction et conservé
+    /// pour la durée de l'exécution — son cache évite de relire et de réévaluer un module déjà
+    /// importé. Les deux vecteurs sont construits ensemble par [`BoundedResolver::new`], donc de
+    /// même longueur.
+    resolvers: Vec<FileModuleResolver>,
 }
 
 impl BoundedResolver {
-    /// Construit le résolveur portant les entrées de `resolver_path` dans l'ordre.
+    /// Construit le résolveur portant les entrées de `resolver_path` dans l'ordre : un
+    /// `FileModuleResolver` par racine, dans le même ordre, conservé pour la durée de l'exécution
+    /// (amendement 2026-12-15, cas 5 — son cache est alors partagé par tous les `import` de cette
+    /// exécution).
     fn new(resolver_path: Vec<String>) -> Self {
-        Self {
-            roots: resolver_path.into_iter().map(PathBuf::from).collect(),
-        }
+        let roots: Vec<PathBuf> = resolver_path.into_iter().map(PathBuf::from).collect();
+        let resolvers = roots
+            .iter()
+            .map(|racine| FileModuleResolver::new_with_path(racine.clone()))
+            .collect();
+        Self { roots, resolvers }
     }
 }
 
@@ -286,7 +300,7 @@ impl ModuleResolver for BoundedResolver {
         {
             return Err(Box::new(refus_import(path, pos)));
         }
-        for racine in &self.roots {
+        for (racine, resolveur) in self.roots.iter().zip(&self.resolvers) {
             let candidat = candidate_path(racine, path);
             // Cas 2 : candidat absent (ou illisible) → racine suivante.
             let Ok(réel_candidat) = std::fs::canonicalize(&candidat) else {
@@ -299,8 +313,10 @@ impl ModuleResolver for BoundedResolver {
             if !réel_candidat.starts_with(&réel_racine) {
                 return Err(Box::new(refus_import(path, pos)));
             }
-            // Cas 4 : délégation à `FileModuleResolver` sur cette racine.
-            return FileModuleResolver::new_with_path(racine.clone()).resolve(engine, source, path, pos);
+            // Cas 5 (amendement 2026-12-15) : résolution déléguée au `FileModuleResolver` de la
+            // racine, créé une fois par racine et conservé — son cache évite de relire et de
+            // réévaluer un module déjà importé.
+            return resolveur.resolve(engine, source, path, pos);
         }
         // Aucune racine ne porte le module (dont `resolver_path` vide).
         Err(Box::new(EvalAltResult::ErrorModuleNotFound(
@@ -1909,6 +1925,65 @@ import_template("zz_module_absent", #{});
             erreur.message.contains("import refusé hors du resolver_path"),
             "message attendu : {:#?}",
             erreur.message
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Scenario « un module importé plusieurs fois n'est évalué qu'une fois » (2026-12-15,
+    /// amendement « résolveur de modules borné », cas 5) : le corps de `m.rhai` appelle `log_info`
+    /// à son niveau supérieur ; le script importe `m` cinq fois. Le corps ne doit avoir été évalué
+    /// qu'une fois — un seul événement `log_info` — car la délégation résout vers un
+    /// `FileModuleResolver` créé une fois par racine et conservé par le `BoundedResolver` : son
+    /// cache évite de relire et de réévaluer un module déjà importé.
+    ///
+    /// **Écart de mécanisme mesuré (signalé, non contourné)** : le `When` du Scenario écrit « dans
+    /// une boucle », mais rhai **n'évalue pas** un `import` dans un corps de boucle `for` ni dans un
+    /// corps de `if` (mesuré : zéro évaluation, `eval` rend Ok) — un `import` n'est résolu qu'au
+    /// niveau supérieur du script et dans un corps de fonction. La forme la plus proche exécutable
+    /// de « cinq fois `import "m" as m;` » est donc la même instruction exécutée cinq fois via cinq
+    /// appels d'une fonction la portant. Le contrat (`Then` : une seule évaluation pour cinq
+    /// imports) est exercé à l'identique ; le mécanisme du `When` est à amender (rapport).
+    ///
+    /// Le moteur est évalué **sur le fil du test** via [`build_script`] (même motif que le Scenario
+    /// « print et debug partent dans les traces, bornés ») : la capture thread-local (`with_default`)
+    /// atteint ces événements, alors que ceux émis via `run` vivraient dans le pool bloquant et le
+    /// fil d'évaluation (subscriber global, une seule pose par processus — déjà prise par le test
+    /// `log_info`).
+    #[test]
+    fn un_module_importe_plusieurs_fois_n_est_evalue_qu_une_fois() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let journal = CaptureJournal::default();
+        let base = std::fs::canonicalize(temp_dir("cache")).expect("base canonicalisée");
+        std::fs::write(base.join("m.rhai"), r#"log_info("m-evalue");"#).expect("m.rhai écrit");
+        let run = run_info();
+        let script = r#"fn importer() { import "m" as m; } importer(); importer(); importer(); importer(); importer(); #{}"#;
+
+        crate::test_trace::with_default(
+            tracing_subscriber::registry::Registry::default().with(CoucheJournal(journal.clone())),
+            || {
+                let mut moteur = super::build_script(vec![base.to_string_lossy().into_owned()], &run);
+                let _ = moteur
+                    .eval(script)
+                    .expect("les cinq imports de `m` doivent tous se résoudre");
+            },
+        );
+
+        let evenements = journal.0.lock().expect("test mutex is not poisoned");
+        let evaluations = evenements
+            .iter()
+            .filter(|evenement| {
+                evenement.niveau == tracing::Level::INFO
+                    && evenement
+                        .champs
+                        .iter()
+                        .any(|(nom, valeur)| nom == "message" && valeur == "m-evalue")
+            })
+            .count();
+        assert_eq!(
+            evaluations, 1,
+            "le corps de `m` doit avoir été évalué une seule fois (un seul événement `log_info`) : {evaluations} capturés"
         );
 
         let _ = std::fs::remove_dir_all(&base);

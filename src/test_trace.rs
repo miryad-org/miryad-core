@@ -88,8 +88,8 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
 
-    /// Cible dédiée au Scenario « une trace émise avant la capture est quand même capturée » :
-    /// une expansion de macro = un callsite, l'émission et le rejoué sont le même callsite.
+    /// Cible dédiée au Scenario « une trace émise hors capture ne fige pas l'intérêt du
+    /// callsite » : une expansion de macro = un callsite, traversé par les deux fils du Scenario.
     const CIBLE: &str = "miryad_core_test_trace_scenario";
 
     /// Capture les événements de `CIBLE` (std + `tracing` seulement : `./test_trace.sdd`,
@@ -149,33 +149,43 @@ mod tests {
         }
     }
 
-    /// Scenario « une trace émise avant la capture est quand même capturée » : un callsite déjà
-    /// exécuté sur un autre fil sans abonné (le défaut thread-local n'est pas hérité : ce fil
-    /// voit `NoSubscriber`), puis un abonné de capture posé par [`set_default`] et le callsite
-    /// rejoué — l'événement est capturé.
+    /// Scenario « une trace émise hors capture ne fige pas l'intérêt du callsite » : la capture
+    /// est posée d'abord par [`set_default`] sur le fil du test ; un autre fil, sans abonné (le
+    /// défaut thread-local n'est pas hérité : ce fil voit `NoSubscriber`), traverse le premier le
+    /// callsite — c'est lui qui fige `never` quand un seul répartiteur a vécu — puis le fil du
+    /// test le traverse à son tour : l'événement du fil du test est capturé. Le test devient rouge
+    /// si le gardien d'intérêt est neutralisé (témoin permanent, comme
+    /// `le_point_de_trace_reste_visible_apres_un_lot_sans_capture` de
+    /// `lymaille::interactive::hub::tests`).
+    ///
+    /// Limite : le témoin ne discrimine que lancé seul, dans un processus neuf, avec un filtre
+    /// exact — en suite complète, un test antérieur a déjà installé le gardien pour tout le
+    /// processus (il n'est jamais libéré), et le témoin reste vert même neutralisé.
     #[test]
-    fn une_trace_emise_avant_la_capture_est_quand_meme_capturee() {
-        /// Le callsite du Scenario : une seule expansion de macro, émise puis rejouée.
+    fn une_trace_emise_hors_capture_ne_fige_pas_l_interet_du_callsite() {
+        /// Le callsite du Scenario : une seule expansion de macro, traversée par les deux fils.
         fn emission() {
             tracing::debug!(target: CIBLE, "emission");
         }
 
-        // Given : le callsite a déjà été exécuté sur un autre fil sans abonné.
+        // Given : un abonné de capture posé par `set_default` sur le fil du test.
+        let captureur = Captureur::default();
+        let garde = set_default(captureur.clone());
+
+        // When : un autre fil, sans abonné, traverse le premier le callsite…
         std::thread::spawn(emission)
             .join()
             .expect("le fil émetteur sans abonné se termine");
 
-        // When : un abonné de capture est posé par `set_default`, puis le callsite est rejoué.
-        let captureur = Captureur::default();
-        let garde = set_default(captureur.clone());
+        // … puis le fil du test le traverse à son tour.
         emission();
         drop(garde);
 
-        // Then : l'événement est capturé.
+        // Then : l'événement du fil du test est capturé.
         let lignes = captureur.lignes();
         assert!(
             lignes.iter().any(|ligne| ligne.contains("emission")),
-            "l'événement rejoué sous capture est capturé : {lignes:?}"
+            "l'événement du fil du test est capturé : {lignes:?}"
         );
     }
 

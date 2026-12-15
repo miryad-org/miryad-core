@@ -24,6 +24,7 @@ for course in \
   "--lib feeds::" \
   "--lib notifications::" \
   "--lib embedding::" \
+  "--lib matrix::" \
   "--lib triggers::" \
   "--no-fail-fast --test notifications_rest --test notifications_mcp --test feeds_mcp --test events_dispatch" \
   "--test events_dispatch -- --ignored"

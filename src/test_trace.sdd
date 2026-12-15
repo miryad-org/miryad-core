@@ -44,10 +44,10 @@ Tasks:
 Done when:
   Les `Scenario` sont verts sur les cinq profils ; plus aucune copie du gardien.
 
-Scenario: une trace émise avant la capture est quand même capturée
-  Given un callsite déjà exécuté sur un autre fil sans abonné
-  When un abonné de capture est posé par `set_default` puis le callsite est rejoué
-  Then l'événement est capturé
+Scenario: une trace émise hors capture ne fige pas l'intérêt du callsite (réécrit 2026-12-15)
+  Given un abonné de capture posé par `set_default` sur le fil du test
+  When un autre fil, sans abonné, traverse le premier le callsite, puis le fil du test le traverse à son tour
+  Then l'événement du fil du test est capturé, et le test devient rouge si le gardien d'intérêt est neutralisé
 
 Scenario: aucun appel direct ne subsiste
   Given les fichiers de `src/` et `tests/`

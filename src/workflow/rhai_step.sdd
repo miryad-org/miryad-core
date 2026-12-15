@@ -200,11 +200,17 @@ Must:
       candidat absent ⇒ racine suivante ;
     3. candidat et racine sont canonicalisés (liens suivis) ; si le candidat réel n'est pas sous la racine réelle ⇒ erreur,
       **sans** essayer les racines suivantes ;
-    4. sinon, résolution déléguée à `FileModuleResolver::new_with_path(racine)` ;
+    4. un module déjà en cours de résolution (pile des chemins réels du `BoundedResolver`) qu'on importe à nouveau ⇒ erreur
+      d'exécution `import circulaire: <p>` ; plus de 32 imports imbriqués ⇒ erreur `imports trop profonds: <p>` (amendement
+      2026-12-15 : un module qui s'importe lui-même abattait le processus hôte par débordement de pile) ;
+    5. sinon, résolution déléguée à un `FileModuleResolver::new_with_path(racine)` **créé une fois par racine** et conservé par
+      le `BoundedResolver` pour la durée de l'exécution : son cache évite de relire et de réévaluer un module déjà importé
+      (amendement 2026-12-15 : un résolveur neuf par `import` perdait ce cache) ;
     aucune racine ne porte le module (dont `resolver_path` vide) ⇒ `ErrorModuleNotFound`. Le refus (cas 1 et 3) est une erreur
     d'exécution `import refusé hors du resolver_path: <p>` : le message cite `<p>` tel qu'écrit par le script, jamais un chemin
     du serveur. Les liens **internes** à la racine passent (montage d'une ConfigMap Kubernetes : `fichier → ..data/fichier`).
-    Les `import` écrits dans un module importé passent par le même résolveur.
+    Les `import` écrits dans un module importé passent par le même résolveur. Les refus des cas 4 sont, comme ceux des cas 1 et 3,
+    des erreurs du script, jamais une panique ni un abandon du processus.
   Dépendance (amende « aucune dépendance `rhai` directe ») : implémenter `ModuleResolver` exige de nommer ses types, que
     `vynil_core::engine` ne ré-exporte pas. `/Cargo.toml` déclare `rhai = { version = "1", optional = true }`, activée par la
     feature `workflow` ; cargo unifie avec la version et les features de `vynil-core`.
@@ -351,7 +357,7 @@ Tasks:
     processus de test avorte, ne corriger aucun plafond : rapport et STOP (c'est un arbitrage). Un fichier : ./rhai_step.rs.
   [x] B6 (2026-10-30, `FR-14`, `CON-8`) : variable `vars` (« Variables de run ») ; `Scenario` « vars ». Après B1 (./step.sdd)
     et A4. Un fichier : ./rhai_step.rs.
-  [ ] Issue #137 (amendement 2026-12-14) : tests d'abord (les quatre `Scenario` de 2026-12-14), puis ./rhai_step.rs et la seule
+  [ ] Issue #137 (amendement 2026-12-14) : tests d'abord (les quatre `Scenario` de 2026-12-14 et les trois du 2026-12-15 : cache, cycle, profondeur), puis ./rhai_step.rs et la seule
     ligne de dépendance `rhai` de /Cargo.toml.
 
 Done when:
@@ -565,6 +571,22 @@ Scenario: un lien symbolique sortant est refusé, un lien interne passe (2026-12
     (`..2026/m.rhai`, `..data → ..2026`, `m.rhai → ..data/m.rhai`)
   When le script importe `dehors`, puis `m`
   Then le premier échoue avec le refus, le second rend la valeur exportée par `m`
+
+Scenario: un module importé plusieurs fois n'est évalué qu'une fois (2026-12-15)
+  Given un module `m.rhai` dont le corps appelle `log_info` à son niveau supérieur, et un `resolver_path` qui le porte
+  When le script exécute cinq fois `import "m" as m;` (par cinq appels d'une fonction qui le porte : rhai n'évalue pas un `import`
+    dans un corps de boucle)
+  Then le corps de `m` n'a été évalué qu'une fois (un seul événement `log_info`)
+
+Scenario: un module qui s'importe lui-même, ou deux qui s'importent en cercle, rendent une erreur (2026-12-15)
+  Given `a.rhai` qui exécute `import "a" as x;`, puis `b.rhai` qui importe `c` et `c.rhai` qui importe `b`
+  When le script importe `a`, puis `b`
+  Then chaque exécution échoue avec `import circulaire`, le processus survit, et le message ne contient pas le chemin du répertoire
+
+Scenario: des imports trop profondément imbriqués rendent une erreur (2026-12-15)
+  Given une chaîne de 40 modules `m0` à `m39`, chacun important le suivant
+  When le script importe `m0`
+  Then l'exécution échoue avec `imports trop profonds`
 
 Scenario: l'ordre des racines et les imports imbriqués sont conservés (2026-12-14)
   Given deux racines portant chacune `commun.rhai`, et un module de la seconde qui importe `"../x"`
