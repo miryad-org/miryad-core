@@ -342,7 +342,7 @@ Tasks:
     ./client.rs. Après ./error.sdd.
   [ ] Amendement 2026-12-14 (#131) : tests d'abord (`StorePassphrase`, `reset_store`), puis ./client.rs ; cas `StoreMismatch` et
     `StoreKeysConflict` ajoutés à ../../tests/matrix_live.rs (`#[ignore]`, banc E2E). Après ./store/crypto.sdd et ./sync.sdd.
-  [ ] Amendement 2026-12-14 (#133) : test `imported_session_is_refreshed` puis rustdoc. Avec la tâche E5 de
+  [x] Amendement 2026-12-14 (#133) : test `imported_session_is_refreshed` puis rustdoc. Avec la tâche E5 de
     ../../.github/workflows/workflows.sdd.
 
 Done when:

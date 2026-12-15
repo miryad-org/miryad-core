@@ -278,7 +278,7 @@ Tasks:
   [x] E3 — `matrix_live` sous PostgreSQL (`../../src/matrix/client.sdd`, amendement 2026-12-14) ; après E1. Validé 2026-12-14 (validator PASS ; CI complète et E2E verts sur GitHub, runs 49309606532 et 49309606186).
   [x] E4 — `./e2e.yml`, `../../e2e/matrix-up.sh` et la dépendance dans `./publish.yml` ; preuve : un lancement complet vert sur GitHub avant tout tag. Validé 2026-12-14 (validator PASS ; CI complète et E2E verts sur GitHub, runs 49309606532 et 49309606186).
   [x] E6 — course `--lib matrix::` dans `../../e2e/pg-tests.sh` ; preuve : verte sur le banc local, sous `--all-features` et sous les features des deux profils.
-  [ ] E5 — banc de renouvellement de session (#133) : `../../e2e/matrix-up.sh` ; preuve : verte sur le banc local, puis lancement
+  [x] E5 — banc de renouvellement de session (#133) : `../../e2e/matrix-up.sh` ; preuve : verte sur le banc local, puis lancement
     `workflow_dispatch` de `./e2e.yml`.
 
 Done when:
