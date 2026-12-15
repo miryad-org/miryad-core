@@ -338,7 +338,7 @@ Tasks:
     Validé 2026-12-13 (validator Sonnet PASS : batterie complète et banc PostgreSQL de la bibliothèque).
   [x] Amendement 2026-12-14 (E2E, `../../.github/workflows/workflows.sdd` E3, DSD `miryad-core` `DEC-4`, `DEC-6`) : `../../tests/matrix_live.rs` n'emploie plus SQLite ; chaque test
     ouvre un schéma PostgreSQL neuf sur `MIRYAD_TEST_PG_URL` (variable absente → échec explicite, comme les `MIRYAD_MATRIX_*`), migrations du store appliquées. Assertions et noms de tests inchangés. Validé 2026-12-14 (validator PASS ; CI complète et E2E verts sur GitHub, runs 49309606532 et 49309606186).
-  [ ] Amendement 2026-12-14 (#130) : tests d'abord (salle invitée et jeton refusé contre le faux homeserver local), puis
+  [x] Amendement 2026-12-14 (#130) : tests d'abord (salle invitée et jeton refusé contre le faux homeserver local), puis
     ./client.rs. Après ./error.sdd.
   [ ] Amendement 2026-12-14 (#131) : tests d'abord (`StorePassphrase`, `reset_store`), puis ./client.rs ; cas `StoreMismatch` et
     `StoreKeysConflict` ajoutés à ../../tests/matrix_live.rs (`#[ignore]`, banc E2E). Après ./store/crypto.sdd et ./sync.sdd.

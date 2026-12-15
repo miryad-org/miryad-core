@@ -147,7 +147,7 @@ Tasks:
     brutale de la future : pas de libération du bail (il expire seul), drapeau relâché.
   [x] Montée de `matrix-sdk` en 0.19 (arbitré le 2026-11-18, DSD `matrix` `DEC-4`, tâche de `/miryad-core.sdd`) : dans le bloc `#[cfg(test)]` de ./sync.rs, la construction de `matrix_sdk::RumaApiError::from_http_response(response)` (vers la ligne 561) passe de `Response<Vec<u8>>` à `Response<&[u8]>` (signature de `ruma` 0.17) ; assertions et noms de tests inchangés. Preuve : E0308 avant, vert après. Périmètre : ./sync.rs (bloc de tests) seul.
     Validé 2026-11-18 (implementer Qwen `qwen3.8-flash-next`, validator Sonnet GO, batterie 17+17, fmt, `cargo tree`, `specdd lint` verts ; banc live Matrix rejoué 7/7 sous `matrix-sdk` 0.19 contre Palpo/MAS ; PostgreSQL réel non joué).
-  [ ] Amendement 2026-12-14 (#130, #131) : tests d'abord (`SessionRejected` au sync, signal de conflit), puis ./sync.rs.
+  [x] Amendement 2026-12-14 (#130, #131) : tests d'abord (`SessionRejected` au sync, signal de conflit), puis ./sync.rs.
 
 Done when:
   Les `Scenario` unitaires sont verts ; le test live a tourné au moins une fois pour la boucle (résultat

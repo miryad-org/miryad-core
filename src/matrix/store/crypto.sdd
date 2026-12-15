@@ -112,7 +112,7 @@ Tasks:
     `get_own_device`, `store_config`) ; reste le branchement de la suite officielle (passe B).
   [x] Conformité sous `matrix-sdk-crypto` 0.19 (arbitré le 2026-11-18, DSD `matrix` `DEC-4`, tâche de `/miryad-core.sdd`) : aucune modification de code attendue (le trait `CryptoStore` n'a pas changé : l'impl compile telle quelle sous 0.19). La suite de conformité officielle (`matrix-sdk-crypto` `testing`, `integration_tests.rs`) est jouée sous 0.19 et doit rester verte ; un échec lève un `[!]` plutôt qu'un contournement. Les références « `0.18.0` » de ce dossier désignent la version de `matrix-sdk-sqlite` dont la sémantique est réimplémentée : elles restent telles quelles. Case cochée par le `validator` (preuve par exécution, sans diff).
     Validé 2026-11-18 (implementer Qwen `qwen3.8-flash-next`, validator Sonnet GO, batterie 17+17, fmt, `cargo tree`, `specdd lint` verts ; banc live Matrix rejoué 7/7 sous `matrix-sdk` 0.19 contre Palpo/MAS ; PostgreSQL réel non joué) ; suite officielle verte sous `matrix`, `lymaille,matrix` et `--all-features` ; seul `test_secret_request_replacement` (nouveau en 0.19) exigeait un correctif, porté par ./crypto_devices.sdd.
-  [ ] Amendement 2026-12-14 (#131) : test d'abord (deux comptes, toutes les tables), puis ./crypto.rs.
+  [x] Amendement 2026-12-14 (#131) : test d'abord (deux comptes, toutes les tables), puis ./crypto.rs.
 
 Done when:
   La suite officielle `cryptostore_integration_tests!` et `cryptostore_integration_tests_time!` est

@@ -38,7 +38,7 @@ Exposes:
   `set_default`, `with_default`.
 
 Tasks:
-  [ ] Issue #117 : le test de parcours d'abord (rouge : appels directs existants), puis ./test_trace.rs, puis le remplacement
+  [x] Issue #117 : le test de parcours d'abord (rouge : appels directs existants), puis ./test_trace.rs, puis le remplacement
     dans les fichiers, par groupes de modules.
 
 Done when:

@@ -94,7 +94,7 @@ Tasks:
     Validé 2026-12-05 (validator PASS : attribut retiré des dix-huit enums, grep ne rend que `MatrixMessage`/`HostCall`, trois bras `other @ …::Invalid(_)` et deux `_` de `tests/` retirés à comportement constant ; batterie complet/defaut/vanyline + clippy par feature verts, specdd lint 0/0).
   [x] Issue #129 : test d'abord, puis ./error.rs.
     Validé 2026-12-13 (validator Sonnet PASS : batterie complète et banc PostgreSQL de la bibliothèque).
-  [ ] Amendement 2026-12-14 (#130, #131) : tests d'abord (codes `-011` à `-015`, retryabilité, traductions), puis ./error.rs.
+  [x] Amendement 2026-12-14 (#130, #131) : tests d'abord (codes `-011` à `-015`, retryabilité, traductions), puis ./error.rs.
 
 Done when:
   Les `Scenario` sont verts ; la spec est relue et approuvée avant ./error.rs.

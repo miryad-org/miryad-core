@@ -357,7 +357,7 @@ Tasks:
     processus de test avorte, ne corriger aucun plafond : rapport et STOP (c'est un arbitrage). Un fichier : ./rhai_step.rs.
   [x] B6 (2026-10-30, `FR-14`, `CON-8`) : variable `vars` (« Variables de run ») ; `Scenario` « vars ». Après B1 (./step.sdd)
     et A4. Un fichier : ./rhai_step.rs.
-  [ ] Issue #137 (amendement 2026-12-14) : tests d'abord (les quatre `Scenario` de 2026-12-14 et les trois du 2026-12-15 : cache, cycle, profondeur), puis ./rhai_step.rs et la seule
+  [x] Issue #137 (amendement 2026-12-14) : tests d'abord (les quatre `Scenario` de 2026-12-14 et les trois du 2026-12-15 : cache, cycle, profondeur), puis ./rhai_step.rs et la seule
     ligne de dépendance `rhai` de /Cargo.toml.
 
 Done when:
