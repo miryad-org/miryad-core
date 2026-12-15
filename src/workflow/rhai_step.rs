@@ -38,6 +38,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -85,6 +86,13 @@ const SCRIPT_STACK_SIZE: usize = 256 * 1024 * 1024;
 /// `tracing::debug!` dont le texte est borné à ce plafond — coupé sur une frontière de caractère,
 /// suivi de `…`. Rien n'est écrit sur la sortie standard du processus.
 const MAX_SCRIPT_OUTPUT: usize = 4096;
+
+/// Plafond d'imports Rhai imbriqués en cours de résolution (`./rhai_step.sdd`, amendement
+/// 2026-12-15, cas 4 de « résolveur de modules borné ») : au plus ce nombre d'imports
+/// imbriqués peuvent être en cours de résolution dans la même chaîne ; le suivant est refusé
+/// en erreur d'exécution `imports trop profonds: <p>` — jamais une récursion native qui
+/// déborde la pile du fil.
+const MAX_IMPORTS_IMBRIQUES: usize = 32;
 
 /// Fermeture d'extension posée par [`RhaiStep::with_setup`] : le type exact des éléments de
 /// `RhaiStep::setups`, dicté par `./rhai_step.sdd` `Must` — elle reçoit le `Script` neuf de
@@ -250,12 +258,17 @@ fn borner(texte: &str) -> String {
 ///    candidat absent ⇒ racine suivante ;
 /// 3. candidat et racine canonicalisés ; si le candidat réel n'est pas sous la racine réelle ⇒
 ///    erreur, **sans** essayer les racines suivantes ;
-/// 4. sinon, résolution déléguée au `FileModuleResolver` de la racine, **créé une fois par racine**
+/// 4. un module déjà en cours de résolution (pile bornée des chemins réels) qu'on importe à
+///    nouveau ⇒ erreur d'exécution `import circulaire: <p>` ; plus de
+///    [`MAX_IMPORTS_IMBRIQUES`] imports imbriqués ⇒ erreur `imports trop profonds: <p>`
+///    (amendement 2026-12-15 : un module qui s'importe lui-même abattait le processus hôte
+///    par débordement de pile) ;
+/// 5. sinon, résolution déléguée au `FileModuleResolver` de la racine, **créé une fois par racine**
 ///    à la construction et conservé pour la durée de l'exécution (amendement 2026-12-15,
 ///    `./rhai_step.sdd` cas 5) : son cache évite de relire et de réévaluer un module déjà importé.
 ///
-/// Aucune racine ne porte le module (dont `resolver_path` vide) ⇒ `ErrorModuleNotFound`. Le refus
-/// (cas 1 et 3) cite `<p>` tel qu'écrit par le script, jamais un chemin du serveur. Les liens
+/// Aucune racine ne porte le module (dont `resolver_path` vide) ⇒ `ErrorModuleNotFound`. Les refus
+/// (cas 1, 3 et 4) citent `<p>` tel qu'écrit par le script, jamais un chemin du serveur. Les liens
 /// **internes** à la racine passent (montage d'une `ConfigMap` Kubernetes : `fichier → ..data/fichier`).
 /// Les `import` écrits dans un module importé passent par le même résolveur (résolveur de l'engine).
 struct BoundedResolver {
@@ -266,6 +279,12 @@ struct BoundedResolver {
     /// importé. Les deux vecteurs sont construits ensemble par [`BoundedResolver::new`], donc de
     /// même longueur.
     resolvers: Vec<FileModuleResolver>,
+    /// Chemins **réels** (canonicalisés, liens suivis) des modules en cours de résolution
+    /// (cas 4 de l'amendement 2026-12-15) : un chemin déjà présent est un cycle
+    /// (`import circulaire: <p>`), la pile au plafond refuse tout import imbriqué de plus
+    /// (`imports trop profonds: <p>`). Un chemin y est retiré dès que la résolution du module
+    /// se termine, succès ou erreur — la pile ne se corrompt jamais entre deux imports.
+    pile: Mutex<Vec<PathBuf>>,
 }
 
 impl BoundedResolver {
@@ -279,7 +298,11 @@ impl BoundedResolver {
             .iter()
             .map(|racine| FileModuleResolver::new_with_path(racine.clone()))
             .collect();
-        Self { roots, resolvers }
+        Self {
+            roots,
+            resolvers,
+            pile: Mutex::new(Vec::new()),
+        }
     }
 }
 
@@ -313,10 +336,52 @@ impl ModuleResolver for BoundedResolver {
             if !réel_candidat.starts_with(&réel_racine) {
                 return Err(Box::new(refus_import(path, pos)));
             }
+            // Cas 4 (amendement 2026-12-15) : pile bornée des chemins réels en cours de
+            // résolution. Un chemin déjà présent est un module qui s'importe lui-même ou deux
+            // modules qui s'importent en cercle ; la pile au plafond refuse tout import
+            // imbriqué de plus. Les deux refus sont des erreurs d'exécution du script — jamais
+            // une panique ni un abandon du processus (c'est le débordement de pile mesuré avant
+            // correctif). Verrou empoisonné ⇒ erreur du script, jamais `unwrap`/`expect`.
+            let mut pile = match self.pile.lock() {
+                Ok(pile) => pile,
+                Err(empoisonné) => {
+                    return Err(Box::new(EvalAltResult::ErrorRuntime(
+                        Dynamic::from(format!(
+                            "import refusé : pile de résolution indisponible ({empoisonné})"
+                        )),
+                        pos,
+                    )));
+                }
+            };
+            if pile.contains(&réel_candidat) {
+                return Err(Box::new(import_circulaire(path, pos)));
+            }
+            if pile.len() >= MAX_IMPORTS_IMBRIQUES {
+                return Err(Box::new(imports_trop_profonds(path, pos)));
+            }
+            pile.push(réel_candidat.clone());
+            drop(pile);
             // Cas 5 (amendement 2026-12-15) : résolution déléguée au `FileModuleResolver` de la
             // racine, créé une fois par racine et conservé — son cache évite de relire et de
-            // réévaluer un module déjà importé.
-            return resolveur.resolve(engine, source, path, pos);
+            // réévaluer un module déjà importé. Le verrou de la pile n'est PAS tenu pendant cet
+            // appel : les `import` imbriqués du module passent par ce même résolveur.
+            let rendu = resolveur.resolve(engine, source, path, pos);
+            // Le chemin quitte la pile quand la résolution du module se termine, succès OU
+            // erreur : la pile ne se corrompt jamais entre deux imports (un import en échec ne
+            // marque pas son module « en cours de résolution » pour le suivant). Verrou
+            // empoisonné ⇒ erreur du script, jamais `unwrap`/`expect`.
+            return match self.pile.lock() {
+                Ok(mut pile) => {
+                    pile.retain(|chemin| chemin != &réel_candidat);
+                    rendu
+                }
+                Err(empoisonné) => Err(Box::new(EvalAltResult::ErrorRuntime(
+                    Dynamic::from(format!(
+                        "import refusé : pile de résolution indisponible ({empoisonné})"
+                    )),
+                    pos,
+                ))),
+            };
         }
         // Aucune racine ne porte le module (dont `resolver_path` vide).
         Err(Box::new(EvalAltResult::ErrorModuleNotFound(
@@ -334,6 +399,24 @@ fn refus_import(path: &str, pos: Position) -> EvalAltResult {
         Dynamic::from(format!("import refusé hors du resolver_path: {path}")),
         pos,
     )
+}
+
+/// Erreur d'exécution d'un import circulaire (cas 4 de [`BoundedResolver`], amendement
+/// 2026-12-15) : un module déjà en cours de résolution qu'on importe à nouveau. Même type
+/// d'erreur que [`refus_import`], même règle : cite `<p>` tel qu'écrit par le script, jamais un
+/// chemin du serveur. Renvoyée non encadrée — les appelants l'encadrent dans le
+/// `Box<EvalAltResult>` que le `ModuleResolver` attend.
+fn import_circulaire(path: &str, pos: Position) -> EvalAltResult {
+    EvalAltResult::ErrorRuntime(Dynamic::from(format!("import circulaire: {path}")), pos)
+}
+
+/// Erreur d'exécution d'imports trop profondément imbriqués (cas 4 de [`BoundedResolver`],
+/// amendement 2026-12-15) : la pile des chemins réels en cours de résolution a atteint
+/// [`MAX_IMPORTS_IMBRIQUES`], tout import imbriqué de plus est refusé. Même type d'erreur et
+/// même règle que [`refus_import`]. Renvoyée non encadrée — les appelants l'encadrent dans le
+/// `Box<EvalAltResult>` que le `ModuleResolver` attend.
+fn imports_trop_profonds(path: &str, pos: Position) -> EvalAltResult {
+    EvalAltResult::ErrorRuntime(Dynamic::from(format!("imports trop profonds: {path}")), pos)
 }
 
 /// Chemin candidat d'un `import` sous une racine : `racine + <p>` avec l'extension forcée à `rhai`
@@ -1984,6 +2067,80 @@ import_template("zz_module_absent", #{});
         assert_eq!(
             evaluations, 1,
             "le corps de `m` doit avoir été évalué une seule fois (un seul événement `log_info`) : {evaluations} capturés"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Scenario « un module qui s'importe lui-même, ou deux qui s'importent en cercle, rendent
+    /// une erreur » (2026-12-15, amendement « résolveur de modules borné », cas 4) : `a.rhai`
+    /// s'importe lui-même, `b.rhai` et `c.rhai` s'importent en cercle. Chaque exécution échoue
+    /// avec `import circulaire`, le processus survit — **avant correctif, l'auto-import faisait
+    /// déborder la pile native et abattait le processus** (SIGABRT mesuré) — et le message ne cite
+    /// pas le chemin du répertoire de résolution : seul `<p>` tel qu'écrit par le script y figure.
+    #[tokio::test]
+    async fn un_module_qui_s_importe_lui_meme_ou_en_cercle_rend_une_erreur() {
+        let base = std::fs::canonicalize(temp_dir("cercle")).expect("base canonicalisée");
+        std::fs::write(base.join("a.rhai"), r#"import "a" as x;"#).expect("a.rhai écrit");
+        std::fs::write(base.join("b.rhai"), r#"import "c" as c;"#).expect("b.rhai écrit");
+        std::fs::write(base.join("c.rhai"), r#"import "b" as b;"#).expect("c.rhai écrit");
+
+        let root = base.to_string_lossy().into_owned();
+        let step = RhaiStep::new(vec![root.clone()]);
+        let run = run_info();
+
+        for script in [r#"import "a" as m; #{}"#, r#"import "b" as m; #{}"#] {
+            let Err(erreur) = step.run(&run, json!({ "script": script }), no_inputs()).await else {
+                panic!("`{script}` (import circulaire) devait échouer");
+            };
+            assert!(!erreur.retryable, "import circulaire : jamais retryable");
+            assert!(
+                erreur.message.contains("import circulaire"),
+                "message attendu porteur de « import circulaire » : {:#?}",
+                erreur.message
+            );
+            assert!(
+                !erreur.message.contains(&root),
+                "le message ne cite pas le chemin du répertoire de résolution : {:#?}",
+                erreur.message
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Scenario « des imports trop profondément imbriqués rendent une erreur » (2026-12-15, cas 4) :
+    /// une chaîne de 40 modules `m0` à `m39`, chacun important le suivant. Importer `m0` échoue
+    /// avec `imports trop profonds` : la pile des chemins réels en cours de résolution du
+    /// `BoundedResolver` refuse de dépasser le plafond d'imports imbriqués de la spec.
+    #[tokio::test]
+    async fn des_imports_trop_profondement_imbriques_rendent_une_erreur() {
+        let base = std::fs::canonicalize(temp_dir("profondeur")).expect("base canonicalisée");
+        for indice in 0..40_u32 {
+            let corps = if indice == 39 {
+                "fn value() { 39 }".to_string()
+            } else {
+                format!("import \"m{}\" as x;", indice + 1)
+            };
+            std::fs::write(base.join(format!("m{indice}.rhai")), corps).expect("module écrit");
+        }
+
+        let step = RhaiStep::new(vec![base.to_string_lossy().into_owned()]);
+        let Err(erreur) = step
+            .run(
+                &run_info(),
+                json!({ "script": r#"import "m0" as m; #{}"# }),
+                no_inputs(),
+            )
+            .await
+        else {
+            panic!("la chaîne de 40 imports imbriqués devait échouer sur la profondeur");
+        };
+        assert!(!erreur.retryable, "profondeur dépassée : jamais retryable");
+        assert!(
+            erreur.message.contains("imports trop profonds"),
+            "message attendu porteur de « imports trop profonds » : {:#?}",
+            erreur.message
         );
 
         let _ = std::fs::remove_dir_all(&base);
