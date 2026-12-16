@@ -220,7 +220,7 @@ Must:
     (`vynil_core::prometheus::prometheus_module`, `vynil_core::loki::loki_module`), avant les closures de `with_setup` ; second appel : remplace ; sans appel : module absent ; aucune politique d'accès ;
     le client est toujours fourni par l'application ; ni URL ni jeton dans une trace ou une erreur de ce fichier.
 
-  **Amendement 2026-12-16 (`diag`, DSD `miryad-core/workflow`)** — sous `#[cfg(feature = "diag")]` (ce fichier ne compile que sous `workflow` : les deux features demandées ensemble) :
+  **Amendement 2026-12-16 (`diag`, DSD `miryad-core/lymaille#DEC-38`)** — sous `#[cfg(feature = "diag")]` (ce fichier ne compile que sous `workflow` : les deux features demandées ensemble) :
     `#[must_use] pub fn with_diag(mut self, client: vynil_core::diag::DiagClient) -> Self` : à chaque `run`, le moteur de script reçoit le module statique `diag` (`vynil_core::diag::diag_module(client.clone())`),
     enregistré **avant** les closures de `with_setup` (l'application peut donc le remplacer). Un second appel remplace le premier. Sans appel, aucun module `diag` : le comportement est inchangé.
     Aucune politique d'accès : comme `with_setup`, c'est un choix de l'application au montage. Tout auteur d'un script de workflow lit alors l'API de diagnostic avec l'identité du client fourni.

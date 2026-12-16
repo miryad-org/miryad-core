@@ -172,7 +172,7 @@ pub fn check_write(caller: &CallerPrincipal, id: &str) -> Result<IdKind, Lymaill
 /// ajouté par une montée de `lymaille` ou par l'unification de features est donc fermé d'office.
 /// Seule exception : `feeds` est retiré sous la feature `lymaille-feeds`, où sa politique
 /// appartient à `./upstream.sdd` (`AdminOnly` par défaut, appliquée à l'assemblage). `resources`,
-/// les modules d'hôte et les modules amont `prometheus`/`loki` n'y figurent jamais : ces derniers
+/// les modules d'hôte et les modules amont `prometheus`/`loki`/`diag` n'y figurent jamais : ces derniers
 /// ont leur propre politique d'accès.
 #[must_use]
 pub(crate) fn raw_admin_only_modules() -> Vec<String> {
@@ -654,7 +654,7 @@ mod tests {
                  feature `lymaille-feeds` (liste rendue : {liste:?})"
             );
         }
-        for exclu in ["resources", "prometheus", "loki"] {
+        for exclu in ["resources", "prometheus", "loki", "diag"] {
             assert!(
                 !liste.iter().any(|presente| presente == exclu),
                 "`{exclu}` n'a pas sa politique propre : il ne figure jamais dans la liste \

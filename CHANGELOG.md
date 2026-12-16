@@ -17,6 +17,8 @@ connecteurs `prometheus`, `loki` et `diag` branchés selon les features demandé
   `idle_ttl` reste.
 - **Enums d'erreur exhaustifs, variantes neuves** : `MatrixError` (`MRD-MATRIX-011` à `015`) et `DashboardsError` (`WriteRefused`). Un `match`
   sans bras `_` doit les traiter.
+- **`lymaille`, `SessionEventKind`** : `TurnEnded` gagne le champ `code` (#124), `Script` les champs `script` et `script_truncated` (#125). Un
+  hôte qui construit ces variantes, ou les filtre sans `..`, doit les ajouter.
 
 ### `prometheus`, `loki`, `diag`
 

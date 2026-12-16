@@ -276,7 +276,7 @@ impl RhaiStep {
     }
 
     /// Monte le module statique `diag` du script (amendement 2026-12-16, DSD
-    /// `miryad-core/workflow`) : à **chaque** `run`, le moteur neuf reçoit
+    /// `miryad-core/lymaille#DEC-38`) : à **chaque** `run`, le moteur neuf reçoit
     /// `vynil_core::diag::diag_module(client)` (fonction `get_item`), enregistré **avant** les
     /// closures de [`Self::with_setup`] — l'application peut donc le remplacer. Un second appel
     /// remplace le premier ; sans appel, aucun module `diag` : le comportement est inchangé.
