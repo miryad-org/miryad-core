@@ -17,6 +17,11 @@ References:
   ./definitions/context_type.sdd — colonne `script_grants`
 
 Must:
+  **Amendement 2026-12-16 (`prometheus`, `loki`, `diag` dans les scripts, DSD `lymaille#DEC-38`, `dashboards#DEC-7`)** : `ScriptDeps::with_upstream(self, upstream: Arc<UpstreamModules>) -> Self` (`#[must_use]`) ;
+    sans appel, aucun client : comportement inchangé, et aucun appelant existant de `ScriptDeps::new` ne change. Au point 3, un module `prometheus`, `loki` ou `diag` (sa feature compilée) est monté sur le moteur du script
+    si et seulement si `script_grants.modules` le nomme **et** qu'un client est fourni. Un module demandé dont la politique est `AdminOnly`, pour un spectateur non admin (principal du point 1), fait échouer `run` par
+    `Forbidden("upstream module unavailable")` avant toute évaluation. Nommé sans client : sans effet. Aucune revalidation par appel (`OI-16`). `feeds` n'est pas monté par ce chemin.
+    Quand un client est fourni, un module d'hôte du même nom ne le remplace pas : `run` échoue par `Forbidden("upstream module unavailable")` (échec fermé, comme à l'assemblage).
   **Amendement du 2026-12-03 (DSD `scripts-hote#DEC-7`)** : les modules d'hôte d'un script sont montés avec `HostCall::new(subject)` — **jamais** de session : un script de widget n'a pas d'interface à piloter. Adaptation faite par la case H1 de ./host_module.sdd ; le `Scenario` « un script ne reçoit aucune session » la verrouille.
   `pub struct ScriptLimits { pub max_duration: Duration, pub max_operations: u64, pub max_result_bytes: usize }`, `Default` = 5 s, 1 000 000 opérations, 256 KiB (`FR-7`, arbitrage 2026-11-11) ;
     `Clone`, `Debug`. L'application les relève ou les resserre.
@@ -96,6 +101,8 @@ Tasks:
     ../mcp_mount.sdd (bump au commit final de la branche).)
   [x] #120 (2026-12-12) : résolveur factice et gestionnaires `print`/`debug` neutres sur le moteur du script ; les deux `Scenario`, tests d'abord.
     Validé 2026-12-12 (synthèse validator PASS après un FAIL corrigé — forme tableau d'un toolset non contrôlée à la sauvegarde — : mutations discriminantes, `cargo test` sur les quatre profils, clippy quatre profils, `cargo hack`, `cargo tree`, `specdd lint`, banc PostgreSQL `lymaille::` et `workflow::`).
+
+  [ ] `prometheus`, `loki`, `diag` (2026-12-16, tâche D1 de /miryad-core.sdd, après ./upstream.sdd) : les quatre `Scenario` « module amont dans un script » en tests, vus échouer, puis ./script_runner.rs.
 
 Done when:
   Les `Scenario` sont verts sous `lymaille` ; la spec est relue et approuvée avant ./script_runner.rs.
@@ -184,3 +191,23 @@ Scenario: un script ne reçoit aucune session
   Given un module d'hôte accordé dont la fonction `where()` rend `"none"` sans session et l'identifiant sinon
   When un script l'appelle par `ScriptRunner::run`
   Then le résultat est `"none"`
+
+Scenario: un module amont accordé par le type de contexte est monté dans le script (features diag et lymaille)
+  Given un client diag `Authenticated`, un type de contexte dont `script_grants.modules` nomme `diag`, et un script qui appelle `diag::get_item` avec un genre hors de la liste fermée
+  When `run` est appelé
+  Then il échoue en `ScriptFailed` portant l'erreur de validation locale du client diag : le module est bien monté
+
+Scenario: un module amont non accordé n'est pas monté (features diag et lymaille)
+  Given le même client, un type de contexte dont `script_grants.modules` est vide, et le même script
+  When `run` est appelé
+  Then il échoue en `ScriptFailed` parce que le module `diag` est introuvable
+
+Scenario: un module amont AdminOnly est refusé à un spectateur non admin (features diag et lymaille)
+  Given un client diag `AdminOnly` accordé par le type de contexte
+  When `run` est appelé par un non-admin, puis par un admin
+  Then le premier échoue en `Forbidden` sans évaluation, le second évalue le script
+
+Scenario: un module d'hôte ne remplace pas un module amont (features diag et lymaille)
+  Given un client diag et un module d'hôte nommé `diag`, tous deux accordés
+  When `run` est appelé
+  Then il échoue en `Forbidden` sans évaluation

@@ -322,17 +322,17 @@ Scenario: la même omission vaut pour un non-admin (2026-11-23)
   When `assemble_session` est appelé
   Then l'assemblage réussit avec le même avis, jamais `Forbidden` (le refus ne vise que les modules réservés admin)
 
-Scenario: un module amont AdminOnly est refusé à un non-admin (2026-11-23, feature lymaille-prometheus)
+Scenario: un module amont AdminOnly est refusé à un non-admin (2026-11-23, feature prometheus)
   Given `UpstreamModules::with_prometheus(client, HostAccess::AdminOnly)`, un toolset actif qui déclare `prometheus` en dépendance dans le contexte lié, et un appelant non-admin
   When `assemble_session` est appelé
   Then `Forbidden` nommant `prometheus`, sans source de toolset ; avec un appelant admin l'assemblage réussit et `prometheus` n'est jamais présenté tel quel (appelable seulement depuis le toolset)
 
-Scenario: un module amont Authenticated est accordé à un non-admin (2026-11-23, feature lymaille-prometheus)
+Scenario: un module amont Authenticated est accordé à un non-admin (2026-11-23, feature prometheus)
   Given `with_prometheus(client, HostAccess::Authenticated)` et le même toolset dans le contexte d'un appelant non-admin
   When `assemble_session` est appelé
   Then l'assemblage réussit, aucun refus
 
-Scenario: un module d'hôte du nom d'un module amont échoue fermé (2026-11-23, feature lymaille-prometheus)
+Scenario: un module d'hôte du nom d'un module amont échoue fermé (2026-11-23, feature prometheus)
   Given `with_prometheus(client, …)` et un `HostModule` de l'hôte enregistré sous le nom `prometheus`
   When `assemble_session` est appelé
   Then l'assemblage échoue en « host module name invalid or taken: prometheus » — le module amont n'est pas remplacé en silence

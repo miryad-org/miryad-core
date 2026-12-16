@@ -109,6 +109,12 @@ Fournir à une application hôte le backend générique d'un tableau de bord dé
     - **Consequences:** la forme de `screen` reste opaque à la crate (`DEC-1`) ; c'est l'hôte qui refuse une chaîne mal formée.
     - **Source:** user instruction, 2026-12-13 (issue #115)
 
+- **DEC-7 - `prometheus`, `loki` et `diag` dans les widgets scriptés** (2026-12-16 ; `miryad-core/lymaille#DEC-38`)
+    - **Context:** ces features se branchent selon la combinaison demandée ; un widget scripté s'exécute par `ScriptRunner`, sous `lymaille`.
+    - **Decision:** avec `dashboards`, `lymaille` et `<f>`, le script d'un widget reçoit le module `<f>` si les `script_grants` du type de contexte le nomment et que l'hôte a fourni un client ; la politique `AdminOnly` s'applique au spectateur.
+    - **Consequences:** sans `lymaille` il n'y a pas de widget scripté, donc pas de croisement. Le client garde l'identité de l'application ; une entrée de cache reste propre à son spectateur (`FR-8`).
+    - **Source:** user instruction, 2026-12-16
+
 ## Acceptance Criteria
 
 - **AC-1:** Une définition valide s'écrit, se relit et se sérialise de façon stable ; une définition de plus de 24 widgets, de plus de 64 Kio, à coordonnées hors grille ou à identifiants dupliqués est refusée par une erreur `MRD-DASHBOARDS-*`.

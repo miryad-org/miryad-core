@@ -669,6 +669,12 @@ recouper avec leurs tests nommés avant la release.
     - **Consequences:** les outils d'un run de workflow dépendent de son propriétaire. Une panne de l'hôte est un échec fermé.
     - **Source:** user instruction, 2026-12-13
 
+- **DEC-38 - `prometheus`, `loki`, `diag` : une feature par capacité, branchée selon la combinaison ; client fourni par l'application** (2026-12-16 ; amende `DEC-33`, `DEC-34`)
+    - **Context:** `vynil-core` 0.10.3 et `lymaille` 0.7.2 ajoutent `diag`, client de lecture de l'API de diagnostic des instances vynil. Le client porte l'identité Kubernetes que l'hôte lui donne ; `AssembleDeps` est construit une fois au montage.
+    - **Decision:** `prometheus`, `loki` et `diag`, nommées comme en amont, qui n'activent ni `lymaille` ni `workflow` ; `lymaille-prometheus` et `lymaille-loki` sont supprimées sans alias, `lymaille-feeds` garde son nom (`feeds` désigne la veille de flux de miryad). Avec `lymaille` : `UpstreamModules::with_<f>(client, access)`, politique obligatoire. Avec `workflow` : `RhaiStep::with_<f>(client)`, sans politique, comme `with_setup`. Le client est toujours fourni par l'application.
+    - **Alternatives:** sous-feature `lymaille-diag` sur le modèle de `DEC-33` (écartée par l'utilisateur : le nom suit l'amont) ; alias `lymaille-prometheus` / `lymaille-loki` (écartés par l'utilisateur) ; client par utilisateur, pour que le RBAC de l'apiserver s'applique à chacun (écarté pour l'instant : les tours automatiques, watchers et workflows n'ont pas de jeton utilisateur ; reste ajoutable sans rupture) ; `AdminOnly` imposé (écarté, comme en `DEC-34`).
+    - **Consequences:** quiconque la politique admet lit avec les droits du client de l'application. Limites de `DEC-34` inchangées : pas de revalidation par appel, politique non contrôlée à la sauvegarde, `ScriptRunner` (donc les widgets scriptés) les monte selon `script_grants` (`dashboards#DEC-7`). Tout auteur d'un script de workflow lit avec l'identité du client donné à `RhaiStep`.
+    - **Source:** user instruction, 2026-12-16
 - **DEC-37 - Le plafond de sessions ouvertes est supprimé** (2026-12-12 ; issues #126, #127)
     - **Context:** `max_open_per_user` comptait des sessions chargées qui ne coûtent presque rien, se contournait par `resume`, ne bornait pas les tours simultanés et refusait un client qui ouvre une session par écran.
     - **Decision:** `Limits::max_open_per_user` et le refus `too many open sessions` sont retirés (rupture de configuration, 0.6.0). `idle_ttl` reste.

@@ -1,4 +1,4 @@
-Spec: upstream — modules amont `prometheus`, `loki` et `feeds` : client fourni au montage, accès choisi par l'hôte
+Spec: upstream — modules amont `prometheus`, `loki`, `diag` et `feeds` : client fourni au montage, accès choisi par l'hôte
 
 Purpose:
   Porter les trois modules de `vynil-core` que `lymaille` 0.4.0 expose sous feature et qui ne sont pas des `HostModule` : `prometheus` et `loki` (connecteurs de lecture, chacun sur un
@@ -7,6 +7,18 @@ Purpose:
     politique que l'hôte a choisie (DSD `miryad-core/lymaille#DEC-34`). Aucune logique de requête, de pagination ni de rendu : tout est dans `vynil-core`. Fichier neuf, conception.
   Risque porté : avec un client unique, tout principal qui peut déclarer `prometheus` ou `loki` en dépendance d'un toolset lit les mêmes métriques et logs ; `feeds` fait récupérer par le serveur
     des URL fournies par un script. D'où `AdminOnly` par défaut pour `feeds` et un choix **explicite** de l'hôte pour `prometheus` et `loki`.
+
+  **Amendement 2026-12-16 (`diag`, DSD `miryad-core/lymaille#DEC-38`)** : un quatrième module, `diag` (`lymaille` 0.7.2, `vynil-core` 0.10.3 : lecture de l'API de diagnostic des instances vynil), suit le régime de
+    `prometheus` et `loki` : client construit par l'application, politique obligatoire. Différence : le client porte une **identité** Kubernetes (`kube::Client`), unique pour l'application ; le RBAC de l'apiserver
+    ne distingue donc pas les utilisateurs, et la politique `HostAccess` est la seule barrière de ce côté de miryad. La feature s'appelle `diag`, comme en amont, et non `lymaille-diag` : le relais `lymaille` naît de la combinaison
+    `diag` + `lymaille`. Partout où cette spec dit « les trois modules », lire quatre.
+
+  **Amendement 2026-12-16 (noms des features, DSD `miryad-core/lymaille#DEC-38`)** : `lymaille-prometheus` et `lymaille-loki` sont **remplacées, sans alias**, par `prometheus` et `loki`, qui suivent la même règle que `diag` :
+    le relais décrit ici naît de la combinaison avec `lymaille`. `lymaille-feeds` garde son nom (`feeds` est la feature de veille de flux de miryad).
+
+  **Amendement 2026-12-16 (scripts, DSD `dashboards#DEC-7`)** : `ScriptRunner` devient un consommateur ; l'exclusion « Monter un module amont dans un script » du `Must not` est levée pour `prometheus`, `loki` et `diag`
+    (contrat du montage dans ./script_runner.sdd). `pub(crate) fn script_module(&self, name: &str) -> Option<(rhai::Module, HostAccess)>`, pure : le module et la politique du client fourni pour ce nom parmi ces trois,
+    `None` sinon (`feeds` compris).
 
 Owns:
   ./upstream.rs
@@ -24,16 +36,20 @@ Must:
     de `feeds` (`HostAccess`, défaut `AdminOnly`, sous `lymaille-feeds`). `Default` ne porte aucun client : une application qui n'en fournit pas ne change en rien. `impl Debug` **manuel** : ne montre que les
     noms des modules présents et leur politique, jamais l'URL ni le jeton d'un client.
   Constructeurs de construction, chacun `#[must_use]`, par valeur (`self -> Self`) : `with_prometheus(self, client: vynil_core::query_client::QueryClient, access: HostAccess) -> Self`
-    (`#[cfg(feature = "lymaille-prometheus")]`), `with_loki(self, client: vynil_core::query_client::QueryClient, access: HostAccess) -> Self` (`#[cfg(feature = "lymaille-loki")]`) et
+    (`#[cfg(feature = "prometheus")]`), `with_loki(self, client: vynil_core::query_client::QueryClient, access: HostAccess) -> Self` (`#[cfg(feature = "loki")]`) et
     `with_feeds_access(self, access: HostAccess) -> Self` (`#[cfg(feature = "lymaille-feeds")]`). La politique est un **paramètre obligatoire** pour `prometheus` et `loki` : aucun défaut implicite pour des
     données d'exploitation. Un second appel du même constructeur **remplace** le premier (comme `lymaille`), sans erreur.
+  **Amendement 2026-12-16 (`diag`)** : sous `#[cfg(feature = "diag")]` (ce fichier ne compile que sous `lymaille` : les deux features demandées ensemble), un champ `Option<(vynil_core::diag::DiagClient, HostAccess)>` et le constructeur
+    `#[must_use] with_diag(self, client: vynil_core::diag::DiagClient, access: HostAccess) -> Self` (politique obligatoire, un second appel remplace le premier). `apply` appelle `capabilities.with_diag(client.clone())`
+    (`DiagClient` est `Clone`) ; `reserved_names()` contient `"diag"` si un client est présent en `AdminOnly` ; `Debug` montre le nom et la politique seuls. L'ordre d'enregistrement vaut pour `diag` : un
+    `HostModule` de l'hôte nommé `diag` échoue fermé quand un client est fourni.
   `apply(&self, capabilities: Capabilities) -> Capabilities` — `pub(crate)`, pure : pour chaque client présent, `capabilities.with_prometheus(client.clone())` / `with_loki(client.clone())` (`QueryClient` est
     `Clone` et bon marché) ; ne touche à rien d'autre (`feeds` est déjà au registre par `Capabilities::compiled()` quand la feature est compilée). Sans client, rend `capabilities` inchangé.
   `reserved_names(&self) -> Vec<&'static str>` — `pub(crate)`, pure : les noms des modules amont dont la politique vaut `AdminOnly` — `"prometheus"` et `"loki"` seulement si un client est présent, `"feeds"` dès que
     `lymaille-feeds` est compilée et que la politique de `feeds` est `AdminOnly` (y compris par défaut). Lue par `gather_capabilities` pour augmenter la liste réservée de `check_grants`, comme `HostModules::admin_only_names()`.
   **Ordre d'enregistrement (contrat pour les consommateurs)** : `Capabilities::compiled()`, puis `apply`, **puis** `resources` et les modules d'hôte. Un `HostModule` de l'hôte nommé `prometheus`, `loki` ou `feeds`
     échoue ainsi en « host module name invalid or taken » (échec fermé) au lieu de remplacer silencieusement le module amont (`with_prometheus` remplace sans erreur un module du même nom ajouté avant lui).
-  Compiler sous `#[cfg(feature = "lymaille")]` ; sans aucune des trois sous-features, la struct reste vide et `apply`/`reserved_names` sont l'identité et la liste vide : les consommateurs compilent identiquement sur
+  Compiler sous `#[cfg(feature = "lymaille")]` ; sans aucune des quatre sous-features, la struct reste vide et `apply`/`reserved_names` sont l'identité et la liste vide : les consommateurs compilent identiquement sur
     toutes les combinaisons.
 
 Must not:
@@ -48,7 +64,7 @@ Accepts:
   `with_prometheus`, `with_loki` : tout `QueryClient` déjà construit (la validité de sa configuration est celle de `vynil-core`, hors de ce fichier) et tout `HostAccess`.
 
 Returns:
-  `apply` : le registre `Capabilities` reçu, augmenté des modules des clients présents. `reserved_names` : une liste sans doublon, dans l'ordre `feeds`, `loki`, `prometheus`.
+  `apply` : le registre `Capabilities` reçu, augmenté des modules des clients présents. `reserved_names` : une liste sans doublon, dans l'ordre `diag`, `feeds`, `loki`, `prometheus`.
 
 Handles:
   Aucune erreur : toute la surface est infaillible (les seules erreurs de nom se produisent chez les consommateurs, par `with_module`, voir l'ordre ci-dessus).
@@ -56,6 +72,8 @@ Handles:
 Tasks:
   [x] Tests d'abord (un par `Scenario` ci-dessous ; les clients de test se construisent comme ceux des tests de `lymaille` 0.4.0 — URL et jeton, aucune connexion), puis ./upstream.rs. Après la tâche « Features `lymaille-prometheus`, `lymaille-loki` et `lymaille-feeds` » de /miryad-core.sdd et avant les tâches d'intégration de ./interactive/assemble.sdd et ../workflow/subagent_step.sdd. Les `Scenario` sous feature (`prometheus`, `loki`, `feeds`) ne tournent que sur leur combinaison.
     Validé 2026-12-06 (synthèse validator PASS sur deux passes, aucun écart bloquant ; la seconde après `vynil-core` 0.10.1 — qui lève le défaut amont de `feeds` sous `feed-rs` 3.1 — rejoue ce qui n'avait jamais compilé). Les huit `Scenario` sont verts : `lymaille`, `lymaille-prometheus`, `lymaille-loki`, leur union, `lymaille-feeds` et `--all-features` (les huit tests, dont « feeds est AdminOnly par défaut et reste réglable » et « la liste réservée est triée et sans doublon ») ; clippy `-D warnings` sur chaque combinaison et sur `complet`, `vanyline` actuel, `defaut`, `socle` ; fmt ; `cargo doc` sans erreur dans `upstream.rs` ni `mod.rs` ; `cargo tree` (`feed-rs` présent avec `lymaille-feeds`, absent avec `lymaille` seul, `sea-orm` absent sans `db`) ; `specdd lint` 0 erreur. Les `#[allow(dead_code)]` et `unused_self` provisoires (consommateurs `assemble` et `subagent_step`, étapes 3 et 4 de L1) restent jusqu'à ces étapes et sont retirés avec elles.
+  [ ] `diag` (2026-12-16) : tests des trois `Scenario` `diag` et du `Scenario` « liste réservée » amendé, vus échouer, puis ./upstream.rs. Après la tâche D1 (étape 1) de /miryad-core.sdd. Les clients de test se
+    construisent sans réseau : `vynil_core::diag::bearer_client(&kube::Config::new(<URL http>), <jeton>)` puis `DiagClient::new(client, DiagConfig::default())`, sous `#[tokio::test]`, sans aucune requête.
 
 Done when:
   Les `Scenario` sont verts sur chaque combinaison de features de ./../../tooling.sdd ; la spec est relue et approuvée avant ./upstream.rs.
@@ -65,17 +83,17 @@ Scenario: sans client ni politique, rien ne change
   When `apply` est appelé
   Then le registre est identique (mêmes noms) et `reserved_names()` ne contient ni `prometheus` ni `loki`
 
-Scenario: un client prometheus entre au registre sous la politique de l'hôte (feature lymaille-prometheus)
+Scenario: un client prometheus entre au registre sous la politique de l'hôte (feature prometheus)
   Given `with_prometheus(client, HostAccess::Authenticated)`
   When `apply` est appelé
   Then le registre contient le module `prometheus` et `reserved_names()` ne le contient pas
 
-Scenario: prometheus AdminOnly est réservé (feature lymaille-prometheus)
+Scenario: prometheus AdminOnly est réservé (feature prometheus)
   Given `with_prometheus(client, HostAccess::AdminOnly)`
   When `reserved_names()` est appelé
   Then la liste contient `"prometheus"`
 
-Scenario: loki suit la même règle (feature lymaille-loki)
+Scenario: loki suit la même règle (feature loki)
   Given `with_loki(client, HostAccess::AdminOnly)` puis, sur une autre instance, `with_loki(client, HostAccess::Authenticated)`
   When `apply` et `reserved_names()` sont appelés
   Then le registre contient `loki` dans les deux cas, `reserved_names()` le contient seulement dans le premier
@@ -96,6 +114,21 @@ Scenario: le Debug ne révèle ni URL ni jeton
   Then le texte contient `prometheus` et la politique, mais ni l'URL ni le jeton
 
 Scenario: la liste réservée est triée et sans doublon
-  Given les trois modules fournis en `AdminOnly` (toutes sous-features compilées)
+  Given les quatre modules fournis en `AdminOnly` (toutes sous-features compilées)
   When `reserved_names()` est appelé
-  Then `["feeds", "loki", "prometheus"]`
+  Then `["diag", "feeds", "loki", "prometheus"]`
+
+Scenario: un client diag entre au registre sous la politique de l'hôte (features diag et lymaille)
+  Given `with_diag(client, HostAccess::Authenticated)`
+  When `apply` est appelé
+  Then le registre contient le module `diag` et `reserved_names()` ne le contient pas
+
+Scenario: diag AdminOnly est réservé (features diag et lymaille)
+  Given `with_diag(client, HostAccess::AdminOnly)`
+  When `reserved_names()` est appelé
+  Then la liste contient `"diag"`
+
+Scenario: le Debug ne révèle ni URL ni jeton du client diag (features diag et lymaille)
+  Given un `UpstreamModules` portant un client diag d'URL `http://apiserver.interne.example` et de jeton `s3cr3t-token`
+  When il est formaté par `{:?}`
+  Then le texte contient `diag` et la politique, mais ni l'URL ni le jeton
