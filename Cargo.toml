@@ -198,6 +198,9 @@ dashboards = ["db", "dep:jsonschema", "dep:ts-rs"]
 [dev-dependencies]
 # Construction des clients `diag` des tests (`kube::Config`), sans réseau.
 kube = { version = "4.2.1", default-features = false, features = ["client"] }
+# `k8s-openapi` exige une version choisie : sans `diag`, seule cette ligne en donne une aux compilations de tests (la même
+# `latest` que `vynil-core`, donc sans conflit avec lui).
+k8s-openapi = { version = "0.28.0", default-features = false, features = ["latest"] }
 sea-orm = { version = "2", features = ["sqlx-sqlite", "sqlx-postgres", "runtime-tokio-rustls", "macros", "mock"] }
 # Sonde `has_table`/`has_column` contractuelle des tests de migration — la dispatch de
 # `SchemaManager` est compilée sous la feature `sqlx-sqlite` de sea-orm-migration (défaut `cli` seul

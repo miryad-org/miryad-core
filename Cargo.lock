@@ -4351,6 +4351,7 @@ dependencies = [
  "hmac 0.13.0",
  "ipnet",
  "jsonschema 0.65.0",
+ "k8s-openapi",
  "kube",
  "lymaille",
  "matrix-sdk",
