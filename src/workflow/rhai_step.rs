@@ -31,6 +31,12 @@
 //! [`RhaiStep::with_setup`] (issue sebt3/miryad-core#27) : l'application empile des closures
 //! qui, à chaque exécution, enregistrent leurs fonctions hôte sur le moteur neuf — jamais un
 //! besoin additionnel codé en dur ici.
+//! Sous les features `prometheus`, `loki` et `diag` (amendements 2026-12-16, DSD
+//! `miryad-core/lymaille#DEC-38`), l'application monte à chaque exécution les modules statiques
+//! correspondants — `RhaiStep::with_prometheus`, `RhaiStep::with_loki`, `RhaiStep::with_diag` —
+//! avec un client qu'elle fournit toujours : enregistrés avant les closures de `with_setup`
+//! (qu'ils peuvent remplacer), jamais construits ni configurés par la crate, et ni URL ni jeton
+//! dans une trace ou une erreur de ce fichier. La liste blanche des registrars est inchangée.
 //!
 //! [`MiryadWorkflowStep`]: super::step::MiryadWorkflowStep
 //! [`StepError`]: super::step::StepError
@@ -145,11 +151,26 @@ struct RhaiConfig {
 /// L'application consommatrice enregistre elle-même cette instance dans son
 /// `super::step::StepRegistry` (aucun auto-enregistrement). Deux champs, posés à la construction
 /// et jamais réécrits : `resolver_path` (chemins recherchés par les `import` Rhai) et `setups`
-/// (fermetures d'extension posées par [`Self::with_setup`], vides par défaut). Aucun `Script` n'y
+/// (fermetures d'extension posées par [`Self::with_setup`], vides par défaut). Sous les features
+/// `prometheus`, `loki` et `diag` (amendements 2026-12-16), un champ optionnel par capacité : un
+/// client fourni par l'application, posé par `Self::with_prometheus`, `Self::with_loki` ou
+/// `Self::with_diag`, absent par défaut — un second appel remplace le premier. Aucun `Script` n'y
 /// survit entre deux appels — chaque `run` construit son moteur neuf.
 pub struct RhaiStep {
     resolver_path: Vec<String>,
     setups: Vec<Arc<SetupFn>>,
+    /// Client `prometheus` fourni par l'application, monté à chaque `run` par
+    /// `Self::with_prometheus` (amendement 2026-12-16) ; `None` par défaut : module absent.
+    #[cfg(feature = "prometheus")]
+    prometheus: Option<vynil_core::query_client::QueryClient>,
+    /// Client `loki` fourni par l'application, monté à chaque `run` par `Self::with_loki`
+    /// (amendement 2026-12-16) ; `None` par défaut : module absent.
+    #[cfg(feature = "loki")]
+    loki: Option<vynil_core::query_client::QueryClient>,
+    /// Client `diag` fourni par l'application, identité comprise, monté à chaque `run` par
+    /// `Self::with_diag` (amendement 2026-12-16) ; `None` par défaut : module absent.
+    #[cfg(feature = "diag")]
+    diag: Option<vynil_core::diag::DiagClient>,
 }
 
 impl RhaiStep {
@@ -163,6 +184,12 @@ impl RhaiStep {
         Self {
             resolver_path,
             setups: Vec::new(),
+            #[cfg(feature = "prometheus")]
+            prometheus: None,
+            #[cfg(feature = "loki")]
+            loki: None,
+            #[cfg(feature = "diag")]
+            diag: None,
         }
     }
 
@@ -215,6 +242,54 @@ impl RhaiStep {
         self.setups.push(Arc::new(f));
         self
     }
+
+    /// Monte le module statique `prometheus` du script (amendement 2026-12-16, DSD
+    /// `miryad-core/lymaille#DEC-38`) : à **chaque** `run`, le moteur neuf reçoit
+    /// `vynil_core::prometheus::prometheus_module(client)` (fonctions `query` et `query_range`),
+    /// enregistré **avant** les closures de [`Self::with_setup`] — l'application peut donc le
+    /// remplacer. Un second appel remplace le premier ; sans appel, le module est absent et un
+    /// script qui l'appelle échoue (fonction introuvable). Aucune politique d'accès : comme
+    /// `with_setup`, c'est un choix de l'application au montage, et le client est toujours fourni
+    /// par elle — la crate n'en construit ni URL ni identité. Ni URL ni jeton n'apparaît dans une
+    /// trace ou une erreur de ce fichier.
+    #[cfg(feature = "prometheus")]
+    #[must_use]
+    pub fn with_prometheus(mut self, client: vynil_core::query_client::QueryClient) -> Self {
+        self.prometheus = Some(client);
+        self
+    }
+
+    /// Monte le module statique `loki` du script (amendement 2026-12-16, DSD
+    /// `miryad-core/lymaille#DEC-38`) : à **chaque** `run`, le moteur neuf reçoit
+    /// `vynil_core::loki::loki_module(client)` (fonction `query_range`), enregistré **avant** les
+    /// closures de [`Self::with_setup`] — l'application peut donc le remplacer. Un second appel
+    /// remplace le premier ; sans appel, le module est absent et un script qui l'appelle échoue
+    /// (fonction introuvable). Aucune politique d'accès : comme `with_setup`, c'est un choix de
+    /// l'application au montage, et le client est toujours fourni par elle — la crate n'en
+    /// construit ni URL ni identité. Ni URL ni jeton n'apparaît dans une trace ou une erreur de
+    /// ce fichier.
+    #[cfg(feature = "loki")]
+    #[must_use]
+    pub fn with_loki(mut self, client: vynil_core::query_client::QueryClient) -> Self {
+        self.loki = Some(client);
+        self
+    }
+
+    /// Monte le module statique `diag` du script (amendement 2026-12-16, DSD
+    /// `miryad-core/lymaille#DEC-38`) : à **chaque** `run`, le moteur neuf reçoit
+    /// `vynil_core::diag::diag_module(client)` (fonction `get_item`), enregistré **avant** les
+    /// closures de [`Self::with_setup`] — l'application peut donc le remplacer. Un second appel
+    /// remplace le premier ; sans appel, aucun module `diag` : le comportement est inchangé.
+    /// Aucune politique d'accès : comme `with_setup`, c'est un choix de l'application au montage ;
+    /// tout auteur d'un script de workflow lit alors l'API de diagnostic avec l'identité du client
+    /// fourni. La construction ne fait aucune E/S ; ni URL ni jeton n'apparaît dans une trace ou
+    /// une erreur de ce fichier.
+    #[cfg(feature = "diag")]
+    #[must_use]
+    pub fn with_diag(mut self, client: vynil_core::diag::DiagClient) -> Self {
+        self.diag = Some(client);
+        self
+    }
 }
 
 /// Aucun chemin de résolution par défaut, aucune closure de setup : les capacités d'`import` et
@@ -225,6 +300,12 @@ impl Default for RhaiStep {
         Self {
             resolver_path: Vec::new(),
             setups: Vec::new(),
+            #[cfg(feature = "prometheus")]
+            prometheus: None,
+            #[cfg(feature = "loki")]
+            loki: None,
+            #[cfg(feature = "diag")]
+            diag: None,
         }
     }
 }
@@ -507,6 +588,66 @@ fn register_script_output(engine: &mut Engine, run: &RunInfo) {
     });
 }
 
+/// Évalue un `Script` déjà préparé dans le **fil dédié** à pile dimensionnée
+/// (`./rhai_step.sdd` « Fil d'exécution du script », 2026-11-01, arbitrage
+/// `dsd/miryad-core/workflow.md` `OI-9` rendu, `DEC-10`) : annulation coopérative
+/// (`on_progress` lit le jeton, `cancel::scope` s'ouvre DANS le fil), puis jointure par canal
+/// `mpsc` — une panique du fil d'évaluation ferme le canal sans valeur
+/// ([`EvalThreadError::ChannelClosed`]). Extraction hors de la closure bloquante de `run` pour la
+/// limite `too_many_lines` du harnais (`tooling.sdd`), comportement strictement inchangé : le code
+/// est déplacé tel quel ; les Scenario « un script qui dépasse `timeout_secs` est interrompu »,
+/// « un script bloqué dans `sleep` rend le timeout sans attendre le fil », « `sleep(INT)` est
+/// interrompu par l'annulation » et « une récursion jusqu'au plafond ne fait pas avorter le
+/// processus » le verrouillent.
+fn evaluer_dans_fil_dedie(
+    mut script: Script,
+    script_source: String,
+    eval_token: CancelToken,
+) -> Result<Result<Value, vynil_core::Error>, EvalThreadError> {
+    // Annulation coopérative (« Durée d'exécution », `FR-18`) : `on_progress` est appelé
+    // à chaque point d'opération (arête arrière de boucle, rhai 1.26.1 `Op::Tick`) et
+    // rend Some(valeur) pour mettre fin à l'évaluation dès que le jeton est annulé —
+    // `ErrorTerminated`, le fil s'arrête de lui-même peu après. Le contrôle du plafond
+    // d'opérations est opéré par le moteur avant ce rappel (rhai `track_operation`) :
+    // `on_progress` n'empiète jamais sur `MAX_OPERATIONS` ni sur sa surcharge par une
+    // closure de `setups`.
+    let progress_token = eval_token.clone();
+    script.engine.on_progress(move |_operations: u64| {
+        progress_token
+            .is_cancelled()
+            .then(|| Dynamic::from("cancelled: timeout_secs reached"))
+    });
+    // Fil d'exécution (`./rhai_step.sdd` « Fil d'exécution du script », 2026-11-01,
+    // arbitrage `OI-9` rendu, `DEC-10`) : l'évaluation passe dans un **fil dédié** à pile
+    // de `SCRIPT_STACK_SIZE`, créé ici — dans le `spawn_blocking` appelant — et joint par canal
+    // `mpsc`, afin que `set_max_call_levels(512)` s'épuise avant la pile native (mesure
+    // A6 : avortement dès 144 niveaux en debug sur la pile de ~2 Mio). Le moteur et le
+    // `Scope` (`Script`) passent par mouvement (`Send`, vérifié à la compilation) ; le
+    // jeton d'annulation est un clone partageant le même drapeau (`Send + Sync`) ; les
+    // closures de `setups` et leur contexte runtime restent sur CE fil (`JoinError`
+    // inchangé). `cancel::scope` s'ouvre DANS le fil d'évaluation : le jeton de
+    // `vynil_core::cancel` est porté par le thread-local du fil qui ouvre la portée.
+    let (sender, receiver) = mpsc::channel::<Result<Value, vynil_core::Error>>();
+    let scope_token = eval_token;
+    let eval_thread = std::thread::Builder::new()
+        .stack_size(SCRIPT_STACK_SIZE)
+        .spawn(move || {
+            // Étape 5 — l'évaluation s'exécute dans la portée d'annulation de
+            // `vynil-core` : les appels natifs bloquants qui liraient le jeton rendent
+            // `Error::Cancelled` en 25 ms environ. La `Map` JSON est rendue telle quelle.
+            let rendu = cancel::scope(&scope_token, || script.eval_map_json(&script_source));
+            // Une panique n'atteint pas cet envoi : le sender tombe avec le unwind et le
+            // canal se ferme sans valeur (étape 4).
+            let _ = sender.send(rendu);
+        })
+        .map_err(EvalThreadError::Spawn)?;
+    // Jointure par canal : une valeur reçue prouve que le fil a fini d'émettre ; un canal
+    // fermé sans valeur est sa panique — jamais un panic qui remonte (`Handles`). Le
+    // `JoinHandle` n'est pas joint, la jointure du canal le rend redondant.
+    drop(eval_thread);
+    receiver.recv().map_err(EvalThreadError::ChannelClosed)
+}
+
 #[async_trait::async_trait]
 impl MiryadWorkflowStep for RhaiStep {
     fn kind(&self) -> &'static str {
@@ -547,6 +688,14 @@ impl MiryadWorkflowStep for RhaiStep {
         // exécution — aucun état ne survit d'un `run` à l'autre.
         let resolver_path = self.resolver_path.clone();
         let setups = self.setups.clone();
+        // Clients des modules montés par l'application (amendements 2026-12-16) : clonés avant le
+        // `move`, comme `resolver_path` et `setups` — la tâche bloquante ne doit rien à `&self`.
+        #[cfg(feature = "prometheus")]
+        let prometheus = self.prometheus.clone();
+        #[cfg(feature = "loki")]
+        let loki = self.loki.clone();
+        #[cfg(feature = "diag")]
+        let diag = self.diag.clone();
         let run = run.clone();
         // Jeton d'annulation coopérative (« Durée d'exécution », `FR-18`) : le clone lu dans le
         // fil par `on_progress` et par le `cancel::scope` de l'évaluation ; l'original, annulé à
@@ -591,6 +740,30 @@ impl MiryadWorkflowStep for RhaiStep {
                 .register_fn("render", move |template: String| -> RhaiRes<String> {
                     render_str(&template, &render_run, &render_inputs).map_err(|e| rhai_err_str(e.message))
                 });
+            // Modules statiques montés par l'application (amendements 2026-12-16, DSD
+            // `miryad-core/lymaille#DEC-38`) : enregistrés AVANT les closures de `setups` —
+            // l'application peut donc les remplacer. Le client stocké est monté à chaque
+            // exécution (moteur neuf à chaque `run`) ; la crate n'y ajoute aucune politique
+            // d'accès, et ni URL ni jeton n'apparaît dans une trace ou une erreur de ce fichier.
+            #[cfg(feature = "prometheus")]
+            if let Some(client) = prometheus {
+                script.engine.register_static_module(
+                    "prometheus",
+                    rhai::Shared::new(vynil_core::prometheus::prometheus_module(client)),
+                );
+            }
+            #[cfg(feature = "loki")]
+            if let Some(client) = loki {
+                script
+                    .engine
+                    .register_static_module("loki", rhai::Shared::new(vynil_core::loki::loki_module(client)));
+            }
+            #[cfg(feature = "diag")]
+            if let Some(client) = diag {
+                script
+                    .engine
+                    .register_static_module("diag", rhai::Shared::new(vynil_core::diag::diag_module(client)));
+            }
             // Closures d'extension (`with_setup`, #27) : après les `set_dynamic`, avant
             // l'évaluation — elles voient `inputs`/`config` posés et peuvent enregistrer des
             // fonctions hôte sur `script.engine`. Ordre d'enregistrement ; la première qui
@@ -599,49 +772,10 @@ impl MiryadWorkflowStep for RhaiStep {
             for setup in &setups {
                 setup(&mut script, &config, &inputs);
             }
-            // Annulation coopérative (« Durée d'exécution », `FR-18`) : `on_progress` est appelé
-            // à chaque point d'opération (arête arrière de boucle, rhai 1.26.1 `Op::Tick`) et
-            // rend Some(valeur) pour mettre fin à l'évaluation dès que le jeton est annulé —
-            // `ErrorTerminated`, le fil s'arrête de lui-même peu après. Le contrôle du plafond
-            // d'opérations est opéré par le moteur avant ce rappel (rhai `track_operation`) :
-            // `on_progress` n'empiète jamais sur `MAX_OPERATIONS` ni sur sa surcharge par une
-            // closure de `setups`.
-            let progress_token = eval_token.clone();
-            script.engine.on_progress(move |_operations: u64| {
-                progress_token
-                    .is_cancelled()
-                    .then(|| Dynamic::from("cancelled: timeout_secs reached"))
-            });
-            // Fil d'exécution (`./rhai_step.sdd` « Fil d'exécution du script », 2026-11-01,
-            // arbitrage `OI-9` rendu, `DEC-10`) : l'évaluation passe dans un **fil dédié** à pile
-            // de `SCRIPT_STACK_SIZE`, créé ici — dans le `spawn_blocking` — et joint par canal
-            // `mpsc`, afin que `set_max_call_levels(512)` s'épuise avant la pile native (mesure
-            // A6 : avortement dès 144 niveaux en debug sur la pile de ~2 Mio). Le moteur et le
-            // `Scope` (`Script`) passent par mouvement (`Send`, vérifié à la compilation) ; le
-            // jeton d'annulation est un clone partageant le même drapeau (`Send + Sync`) ; les
-            // closures de `setups` et leur contexte runtime restent sur CE fil (`JoinError`
-            // inchangé). `cancel::scope` s'ouvre DANS le fil d'évaluation : le jeton de
-            // `vynil_core::cancel` est porté par le thread-local du fil qui ouvre la portée.
-            let (sender, receiver) = mpsc::channel::<Result<Value, vynil_core::Error>>();
-            let script_source = rhai_config.script;
-            let scope_token = eval_token;
-            let eval_thread = std::thread::Builder::new()
-                .stack_size(SCRIPT_STACK_SIZE)
-                .spawn(move || {
-                    // Étape 5 — l'évaluation s'exécute dans la portée d'annulation de
-                    // `vynil-core` : les appels natifs bloquants qui liraient le jeton rendent
-                    // `Error::Cancelled` en 25 ms environ. La `Map` JSON est rendue telle quelle.
-                    let rendu = cancel::scope(&scope_token, || script.eval_map_json(&script_source));
-                    // Une panique n'atteint pas cet envoi : le sender tombe avec le unwind et le
-                    // canal se ferme sans valeur (étape 4).
-                    let _ = sender.send(rendu);
-                })
-                .map_err(EvalThreadError::Spawn)?;
-            // Jointure par canal : une valeur reçue prouve que le fil a fini d'émettre ; un canal
-            // fermé sans valeur est sa panique — jamais un panic qui remonte (`Handles`). Le
-            // `JoinHandle` n'est pas joint, la jointure du canal le rend redondant.
-            drop(eval_thread);
-            receiver.recv().map_err(EvalThreadError::ChannelClosed)
+            // Évaluation dans le fil dédié (`./rhai_step.sdd` « Fil d'exécution du script » ;
+            // extraction pour la limite `too_many_lines` du harnais — comportement strictement
+            // inchangé, la doc et les `Scenario` sont sur la fonction).
+            evaluer_dans_fil_dedie(script, rhai_config.script, eval_token)
         });
         // Le futur de la tâche bloquante est attendu sous le plafond de durée (« Durée
         // d'exécution ») : à l'expiration, `run` annule le jeton et rend IMMÉDIATEMENT le rendu
@@ -2144,6 +2278,205 @@ import_template("zz_module_absent", #{});
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Scenario « sans `with_prometheus` ni `with_loki`, aucun de ces modules » (amendement
+    /// 2026-12-16) : invariance — [`RhaiStep::default`] ne monte aucun module ; un script qui
+    /// appelle une requête `prometheus`, puis une de `loki`, échoue chacune parce que le module
+    /// est introuvable. Test d'invariance : vert d'emblée par nature (le Scenario décrit une
+    /// invariance, précédent #27), il verrouille l'absence de module par défaut — un montage
+    /// silencieux par la crate le ferait rougir.
+    #[cfg(all(feature = "prometheus", feature = "loki"))]
+    #[tokio::test]
+    async fn sans_with_prometheus_ni_with_loki_aucun_deces_modules() {
+        let step = RhaiStep::default();
+        for (script, module) in [
+            (r#"#{ v: prometheus::query("up", 0) }"#, "prometheus"),
+            (
+                r#"#{ v: loki::query_range("{job=\"miryad\"}", 0, 1000, 10, "forward") }"#,
+                "loki",
+            ),
+        ] {
+            let Err(erreur) = step
+                .run(&run_info(), json!({ "script": script }), no_inputs())
+                .await
+            else {
+                panic!("`{script}` doit échouer : aucun module n'est monté par défaut");
+            };
+            assert!(!erreur.retryable, "module introuvable : jamais retryable");
+            assert!(
+                erreur.message.to_lowercase().contains("not found"),
+                "erreur « introuvable » attendue pour `{module}` : {:#?}",
+                erreur.message
+            );
+            assert!(
+                erreur.message.contains(module),
+                "l'erreur doit désigner `{module}` : {:#?}",
+                erreur.message
+            );
+        }
+    }
+
+    /// Scenario « sans `with_diag`, aucun module `diag` » (amendement 2026-12-16) : invariance —
+    /// le même script que le Scenario « `with_diag` monte le module `diag` » (un `genre` hors de
+    /// la liste fermée) échoue ici parce que le module `diag` est introuvable, jamais par une
+    /// validation du client (qui exigerait un module monté). Vert d'emblée par nature, comme
+    /// ci-dessus.
+    #[cfg(feature = "diag")]
+    #[tokio::test]
+    async fn sans_with_diag_aucun_module_diag() {
+        let Err(erreur) = RhaiStep::default()
+            .run(
+                &run_info(),
+                json!({ "script": r#"#{ v: diag::get_item("genre-inexistant", "ns", "nom", "state") }"# }),
+                no_inputs(),
+            )
+            .await
+        else {
+            panic!("sans `with_diag`, `diag::get_item` doit échouer");
+        };
+        assert!(!erreur.retryable, "module introuvable : jamais retryable");
+        assert!(
+            erreur.message.to_lowercase().contains("not found"),
+            "erreur « introuvable » attendue pour `diag` : {:#?}",
+            erreur.message
+        );
+        assert!(
+            erreur.message.contains("diag"),
+            "l'erreur doit désigner `diag` : {:#?}",
+            erreur.message
+        );
+    }
+
+    /// Client de test des Scenario « `with_prometheus` monte le module `prometheus` » et «
+    /// `with_loki` monte le module `loki` » (amendement 2026-12-16) : URL `http://127.0.0.1:1` —
+    /// port fermé, connexion refusée immédiatement, aucun serveur. La construction ne peut pas
+    /// échouer (URL absolue valide, aucune CA) ; un échec ici serait un bug du test lui-même.
+    #[cfg(any(feature = "prometheus", feature = "loki"))]
+    fn query_client_connexion_refusee() -> vynil_core::query_client::QueryClient {
+        let config = vynil_core::query_client::QueryClientConfig {
+            base_url: "http://127.0.0.1:1".to_string(),
+            auth: vynil_core::query_client::QueryAuth::Bearer("jeton-de-test".to_string()),
+            ..vynil_core::query_client::QueryClientConfig::default()
+        };
+        vynil_core::query_client::QueryClient::new(config)
+            .expect("client de test : URL absolue valide, la construction ne peut pas échouer")
+    }
+
+    /// Client diag de test sans réseau (amendement 2026-12-16, Scenario « `with_diag` monte le
+    /// module `diag` ») : `bearer_client` sur une `kube::Config` d'URL `http://` — le script du
+    /// Scenario échoue sur la validation locale (`DIAGC-001`) avant toute requête, ce client
+    /// n'atteint donc jamais le réseau. `bearer_client` exige un runtime tokio courant
+    /// (`#[tokio::test]` le fournit).
+    #[cfg(feature = "diag")]
+    fn diag_client_sans_reseau() -> vynil_core::diag::DiagClient {
+        let kube_config = kube::Config::new("http://127.0.0.1:1".parse().expect("URL de test valide"));
+        let kube_client = vynil_core::diag::bearer_client(&kube_config, "jeton")
+            .expect("client diag de test : runtime tokio courant, jeton non vide");
+        vynil_core::diag::DiagClient::new(kube_client, vynil_core::diag::DiagConfig::default())
+    }
+
+    /// Scenario « `with_prometheus` monte le module `prometheus` » (amendement 2026-12-16) : le
+    /// module est monté à chaque `run` — l'appel du script atteint le noyau HTTP et échoue sur la
+    /// connexion refusée (erreur typée `QUERY-008`, « source unreachable »), **non** sur un module
+    /// introuvable (qui prouverait que le module n'est jamais monté).
+    #[cfg(feature = "prometheus")]
+    #[tokio::test]
+    async fn with_prometheus_monte_le_module_prometheus() {
+        // Identité client globale de `vynil-core` : contrat amont — l'application hôte la pose
+        // au démarrage, avant toute requête HTTP (`client_name.sdd`, sans fallback embarqué).
+        // Idempotente entre tests parallèles : `OnceLock::set`, le premier appel gagne.
+        vynil_core::set_client_name(|| "miryad-core-tests".to_string());
+        let step = RhaiStep::default().with_prometheus(query_client_connexion_refusee());
+        let Err(erreur) = step
+            .run(
+                &run_info(),
+                json!({ "script": r#"#{ v: prometheus::query("up", 0) }"# }),
+                no_inputs(),
+            )
+            .await
+        else {
+            panic!("une requête vers un port fermé devait échouer");
+        };
+        assert!(!erreur.retryable, "échec de requête : jamais retryable");
+        assert!(
+            erreur.message.contains("QUERY-008"),
+            "échec typé de connexion refusée (`QUERY-008`) attendu : {:#?}",
+            erreur.message
+        );
+        assert!(
+            !erreur.message.to_lowercase().contains("not found"),
+            "l'échec doit être la connexion refusée, non un module introuvable : {:#?}",
+            erreur.message
+        );
+    }
+
+    /// Scenario « `with_loki` monte le module `loki` » (amendement 2026-12-16) : même preuve que
+    /// pour `prometheus` — la requête `query_range` du module atteint le noyau HTTP et échoue sur
+    /// la connexion refusée (`QUERY-008`), non sur un module introuvable.
+    #[cfg(feature = "loki")]
+    #[tokio::test]
+    async fn with_loki_monte_le_module_loki() {
+        // Identité client globale de `vynil-core` : même contrat amont que dans le test
+        // `prometheus` (pose au démarrage, idempotente entre tests parallèles).
+        vynil_core::set_client_name(|| "miryad-core-tests".to_string());
+        let step = RhaiStep::default().with_loki(query_client_connexion_refusee());
+        let Err(erreur) = step
+            .run(
+                &run_info(),
+                json!({ "script": r#"#{ v: loki::query_range("{job=\"miryad\"}", 0, 1000, 10, "forward") }"# }),
+                no_inputs(),
+            )
+            .await
+        else {
+            panic!("une requête vers un port fermé devait échouer");
+        };
+        assert!(!erreur.retryable, "échec de requête : jamais retryable");
+        assert!(
+            erreur.message.contains("QUERY-008"),
+            "échec typé de connexion refusée (`QUERY-008`) attendu : {:#?}",
+            erreur.message
+        );
+        assert!(
+            !erreur.message.to_lowercase().contains("not found"),
+            "l'échec doit être la connexion refusée, non un module introuvable : {:#?}",
+            erreur.message
+        );
+    }
+
+    /// Scenario « `with_diag` monte le module `diag` » (amendement 2026-12-16, features `diag`
+    /// et `workflow`) : l'appel `diag::get_item` du script avec un `genre` hors de la liste
+    /// fermée échoue sur la **validation locale** du client diag (`DIAGC-001`, « unknown kind »),
+    /// sans aucune requête réseau — preuve que le module est bien monté (un module absent échouerait
+    /// sur « introuvable », un client non monté n'aurait aucune validation à rendre).
+    #[cfg(feature = "diag")]
+    #[tokio::test]
+    async fn with_diag_monte_le_module_diag() {
+        let step = RhaiStep::default().with_diag(diag_client_sans_reseau());
+        let Err(erreur) = step
+            .run(
+                &run_info(),
+                json!({ "script": r#"#{ v: diag::get_item("genre-inexistant", "ns", "nom", "state") }"# }),
+                no_inputs(),
+            )
+            .await
+        else {
+            panic!("un genre hors de la liste fermée devait échouer");
+        };
+        assert!(
+            !erreur.retryable,
+            "validation locale déterministe : jamais retryable"
+        );
+        assert!(
+            erreur.message.contains("DIAGC-001"),
+            "erreur de validation locale du client diag (`DIAGC-001`) attendue : {:#?}",
+            erreur.message
+        );
+        assert!(
+            erreur.message.contains("unknown kind"),
+            "le message doit désigner le genre refusé : {:#?}",
+            erreur.message
+        );
     }
 
     /// Un événement `tracing` capturé : niveau et champs rendus (`message`, `run_key`, `step_id`).

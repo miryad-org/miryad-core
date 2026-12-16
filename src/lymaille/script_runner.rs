@@ -5,7 +5,9 @@
 //! **type du contexte** (colonne `script_grants`, `lymaille#DEC-28`) intersectée avec le principal
 //! relu à chaque appel de module (`FR-4`, `FR-5`). Les modules montés sont exactement ceux de
 //! l'assemblage de session restreints aux droits : `resources` (avec écritures, sans journal), les
-//! modules d'hôte nommés et les rôles MCP des toolsets accordés — ni les modules natifs de
+//! modules d'hôte nommés, les modules amont `prometheus`, `loki` et `diag` nommés **et** dont un
+//! client est fourni (amendement 2026-12-16, DSD `lymaille#DEC-38` et `dashboards#DEC-7`) et les
+//! rôles MCP des toolsets accordés — ni les modules natifs de
 //! `lymaille`, ni `fs`/`shell`, ni la configuration (DSD `DEC-3` révisé, `OI-5`). Le moteur est un
 //! `rhai::Engine` dédié (`DEC-6`) qui évalue sur un thread dédié — le pont
 //! `vynil_core::rt::block_on` des modules enrobés l'exige — sous plafonds de durée, d'opérations et
@@ -30,6 +32,10 @@ use crate::lymaille::definitions::{catalog_context, context_type, user_context};
 use crate::lymaille::error::LymailleError;
 use crate::lymaille::host::{LymailleHost, SharedHost};
 use crate::lymaille::host_module::{HostCall, HostModules, HostSelect, mount_host_modules};
+// Amendement 2026-12-16 (DSD `lymaille#DEC-38`, `dashboards#DEC-7`) : la politique des modules
+// amont scriptés se compare à `HostAccess::AdminOnly` — même `any` que `script_module`.
+#[cfg(any(feature = "prometheus", feature = "loki", feature = "diag"))]
+use crate::lymaille::host_module::HostAccess;
 use crate::lymaille::identity::{CallerPrincipal, IdKind, caller_of, classify};
 use crate::lymaille::install_crypto_provider;
 use crate::lymaille::interactive::assemble::{role_requirements, toolset_context_roles};
@@ -38,6 +44,7 @@ use crate::lymaille::resource_module::{ResourceRegistry, dynamic_to_json, resour
 use crate::lymaille::secret::SecretResolver;
 use crate::lymaille::store::LymailleStores;
 use crate::lymaille::store::db_text;
+use crate::lymaille::upstream::UpstreamModules;
 
 /// Limites d'une exécution (`Must`, arbitrage du 2026-11-11, DSD `scripts-hote#FR-7`) : durée,
 /// opérations Rhai et taille sérialisée du résultat. `Default` = 5 s, 1 000 000 opérations,
@@ -86,6 +93,11 @@ pub struct ScriptDeps {
     /// comme dans `AssembleDeps` : la couture n'est pas une surface publique, les tests injectent
     /// un espion.
     pub(crate) mcp: Arc<dyn McpConnectorFactory>,
+    /// Modules amont `prometheus`, `loki` et `diag` fournis par l'application
+    /// (`../upstream.rs`, amendement 2026-12-16, DSD `lymaille#DEC-38` et `dashboards#DEC-7`) :
+    /// par défaut aucun client — sans [`Self::with_upstream`], aucun module amont n'est monté
+    /// dans les scripts (comportement inchangé).
+    pub upstream: Arc<UpstreamModules>,
 }
 
 impl ScriptDeps {
@@ -106,7 +118,19 @@ impl ScriptDeps {
             clock: Arc::new(SystemClock::new()),
             host: None,
             mcp: Arc::new(RmcpConnectorFactory),
+            upstream: Arc::default(),
         }
+    }
+
+    /// Les modules amont de l'application (amendement 2026-12-16, DSD `lymaille#DEC-38`,
+    /// `dashboards#DEC-7`) : un module `prometheus`, `loki` ou `diag` est monté dans un script
+    /// si et seulement si `script_grants.modules` le nomme **et** que le client correspondant
+    /// est fourni ici. Sans appel, aucun client : comportement inchangé, aucun appelant
+    /// existant de [`Self::new`] ne change.
+    #[must_use]
+    pub fn with_upstream(mut self, upstream: Arc<UpstreamModules>) -> Self {
+        self.upstream = upstream;
+        self
     }
 }
 
@@ -142,7 +166,9 @@ impl ScriptRunner {
     /// - `LymailleError::UnknownSubject` : `subject` sans compte local.
     /// - `LymailleError::Forbidden` : contexte ou type absent, sans version active, ou
     ///   `script_grants` illisible (`"script grants unavailable"`) ; rôle **requis** refusé
-    ///   (`"mcp server unavailable"`).
+    ///   (`"mcp server unavailable"`) ; module amont `AdminOnly` pour un spectateur non admin ou
+    ///   en collision avec un module d'hôte du même nom (`"upstream module unavailable"`,
+    ///   amendement 2026-12-16).
     /// - `LymailleError::ScriptTimeout` / `ScriptOperationLimit` / `ScriptResultTooLarge` :
     ///   dépassements typés (`AC-5`).
     /// - `LymailleError::ScriptFailed` : le script a échoué — message Rhai sans le source, sans
@@ -226,6 +252,11 @@ impl ScriptRunner {
         let _registered = engine.register_static_module("resources", Arc::new(resources));
         // Noms déjà accordés, pour la garde de collision de `../mcp_mount.rs`.
         let mut disabled: Vec<String> = vec!["resources".to_owned()];
+        // Amendement 2026-12-16 (DSD `lymaille#DEC-38`, `dashboards#DEC-7`) : les modules amont
+        // `prometheus`, `loki` et `diag` nommés par `script_grants.modules` et dont un client est
+        // fourni — avant les modules d'hôte, dont un du même nom ne remplace jamais un amont.
+        #[cfg(any(feature = "prometheus", feature = "loki", feature = "diag"))]
+        self.mount_upstream_modules(&mut engine, &caller, &grants.modules, &mut disabled)?;
         for (name, module) in mount_host_modules(
             &self.deps.host_modules,
             self.deps.db.clone(),
@@ -357,6 +388,41 @@ impl ScriptRunner {
         }
         Ok(())
     }
+
+    /// Montage des modules amont scriptés (amendement 2026-12-16, DSD `lymaille#DEC-38`,
+    /// `dashboards#DEC-7`) : pour chaque nom de `script_grants.modules`, le module Rhai et la
+    /// politique de l'hôte rendus par [`UpstreamModules::script_module`] (`../upstream.rs`). Un
+    /// nom sans client fourni est sans effet ; `feeds` n'est jamais monté par ce chemin. La
+    /// politique est lue **une fois** sur le principal de l'étape 1 (`OI-16` : aucune
+    /// revalidation par appel) : `AdminOnly` pour un spectateur non admin fait échouer `run`
+    /// avant toute évaluation. Un module d'hôte du même nom ne remplace jamais un module amont
+    /// fourni — échec fermé, comme à l'assemblage.
+    #[cfg(any(feature = "prometheus", feature = "loki", feature = "diag"))]
+    fn mount_upstream_modules(
+        &self,
+        engine: &mut Engine,
+        caller: &CallerPrincipal,
+        modules: &BTreeSet<String>,
+        disabled: &mut Vec<String>,
+    ) -> Result<(), LymailleError> {
+        for name in modules {
+            let Some((module, access)) = self.deps.upstream.script_module(name) else {
+                // Nommé sans client : sans effet.
+                continue;
+            };
+            if access == HostAccess::AdminOnly && !caller.is_admin {
+                return Err(upstream_unavailable());
+            }
+            if self.deps.host_modules.get(name).is_some() {
+                // Échec fermé : un `HostModule` de l'hôte nommé comme un amont fourni ne le
+                // remplace pas (même refus qu'à l'assemblage, message propre au script).
+                return Err(upstream_unavailable());
+            }
+            let _registered = engine.register_static_module(name.as_str(), Arc::new(module));
+            disabled.push(name.clone());
+        }
+        Ok(())
+    }
 }
 
 /// Les droits du script : `script_grants` de la version **active** du type du contexte, jamais un
@@ -381,6 +447,13 @@ struct McpMountArgs<'a> {
 /// Texte fixe de l'échec fermé : aucun droit sans type lisible (`Must`).
 fn grants_unavailable() -> LymailleError {
     LymailleError::Forbidden("script grants unavailable".to_owned())
+}
+
+/// Texte fixe du refus des modules amont scriptés (amendement 2026-12-16, `Must`) : politique
+/// `AdminOnly` pour un spectateur non admin, ou collision avec un module d'hôte du même nom.
+#[cfg(any(feature = "prometheus", feature = "loki", feature = "diag"))]
+fn upstream_unavailable() -> LymailleError {
+    LymailleError::Forbidden("upstream module unavailable".to_owned())
 }
 
 /// Erreur d'un store de définitions (`ToolsetsError`) — même traduction qu'à l'assemblage.

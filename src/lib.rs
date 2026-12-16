@@ -108,6 +108,9 @@
 //! | `db` *(default)* | Entités `MiryadResource`, comptes locaux, RBAC, migrations internes, tokens API ; active `sea-orm` | `sea-orm`, `sea-orm-migration` |
 //! | `mcp` | Serveur MCP JSON-RPC sur `/mcp` (implique `db`) | `vynil-core` (Handlebars) |
 //! | `workflow` | Moteur de workflow DAG sur Restate (implique `db`) — **aucune** route sur le `axum::Router` de l'app (services liés par l'app elle-même, `Endpoint::builder()` ; voir `dsd/miryad-core/workflow.md`) | `restate-sdk`, `uuid`, `tokio`, `vynil-core` (`rhai`) |
+//! | `prometheus` | Lecture Prometheus : avec `workflow`, `RhaiStep::with_prometheus` ; avec `lymaille`, `UpstreamModules::with_prometheus` et scripts de `ScriptRunner` | `vynil-core` |
+//! | `loki` | Lecture Loki, mêmes branchements (`with_loki`) | `vynil-core` |
+//! | `diag` | Lecture de l'API de diagnostic des instances vynil, mêmes branchements (`with_diag`) ; le client porte une identité unique pour l'application | `vynil-core`, `kube`, `k8s-openapi` |
 //! | `systemone` | Client HTTP vers l'API System One (`POST /v1/systemone`) — **aucune** route, aucun état | aucune (`reqwest` déjà présent) |
 //! | `matrix` | Client Matrix de bot sur `matrix-sdk` 0.18 (E2EE, store `SeaORM`), hors défaut ; implique `db` | `matrix-sdk`, `matrix-sdk-crypto`, `matrix-sdk-store-encryption`, `zeroize`, `tokio` |
 //! | `lymaille` | Hôte de la bibliothèque `lymaille` : stores `SeaORM` de ses objets, module des ressources, kind `subagent` avec `workflow` ; implique `db` | `lymaille`, `rhai`, `rustls`, `zeroize`, `tokio`, `vynil-core` |
@@ -118,8 +121,8 @@
 //! | `feeds` | Flux Atom et RSS : abonnements, récupération gardée, entrées dédoublonnées ; surfaces REST et MCP fournies par la crate ; hors défaut, implique `triggers` (donc `events`, `workflow` et `db`) | `feed-rs`, `ipnet` |
 //! | `embedding` | Plongaisons sémantiques : colonnes `vector`, réconciliation par step et recherche exacte sans index ; surfaces REST et MCP fournies par la crate ; hors défaut, implique `triggers` (donc `events`, `workflow` et `db`) ; exige PostgreSQL et `pgvector` | `sea-orm/sqlx-postgres` |
 //!
-//! Voir aussi la bibliothèque [`dsd/`](https://github.com/sebt3/miryad-core/tree/main/dsd) : le Domain
-//! [`miryad-core`](https://github.com/sebt3/miryad-core/blob/main/dsd/miryad-core.md) et une Solution par
+//! Voir aussi la bibliothèque [`dsd/`](https://github.com/miryad-org/miryad-core/tree/main/dsd) : le Domain
+//! [`miryad-core`](https://github.com/miryad-org/miryad-core/blob/main/dsd/miryad-core.md) et une Solution par
 //! surface (architecture, décisions, points ouverts).
 //!
 //! ## Conventions
@@ -153,6 +156,10 @@
         clippy::panic_in_result_fn
     )
 )]
+
+// `prometheus`, `loki` et `diag` demandées seules ne font que relayer `vynil-core` à l'hôte (DSD `lymaille` `DEC-38`).
+#[cfg(any(feature = "prometheus", feature = "loki", feature = "diag"))]
+use vynil_core as _;
 
 /// Authentification OIDC, cookies de session, tokens API et extracteurs axum.
 ///

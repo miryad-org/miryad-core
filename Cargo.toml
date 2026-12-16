@@ -1,10 +1,10 @@
 [package]
 name = "miryad-core"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2024"
 description = "Moteur générique (auth OIDC, RBAC, REST/MCP, workflow) derrière le template d'application miryad — une ligne de trait par entité, tout le reste est fourni"
 license = "BSD-3-Clause AND Apache-2.0"
-repository = "https://github.com/sebt3/miryad-core"
+repository = "https://github.com/miryad-org/miryad-core"
 documentation = "https://docs.rs/miryad-core"
 readme = "README.md"
 keywords = ["axum", "sea-orm", "rbac", "oidc", "crud"]
@@ -71,7 +71,7 @@ hex = { version = "0.4", optional = true }
 chrono = { version = "0.4", optional = true }
 utoipa = "6"
 utoipa-swagger-ui = { version = "10", optional = true, features = ["axum", "vendored"] }
-vynil-core = { version = "0.10.1", default-features = false, features = ["hbs"], optional = true }
+vynil-core = { version = "0.10.3", default-features = false, features = ["hbs"], optional = true }
 # Validation des arguments des outils MCP applicatifs (src/mcp/app_tool.sdd, DSD `mcp#DEC-3`) : `default-features = false`
 # retire `resolve-http` et `resolve-file` (aucune résolution de `$ref` distante ou de fichier). Cargo unifie les features :
 # `lymaille` tire la même crate avec ses features par défaut, d'où le récupérateur de `$ref` qui refuse tout (spec).
@@ -91,7 +91,7 @@ zeroize = { version = "1.9.1", optional = true }
 # (`mcp-http`, `rig`) ; `fs` et `shell` ne sont jamais activés (relais de `vynil-core`, DSD `OI-1`).
 # La feature amont `ts-rs` (montée 0.3.0, mod.sdd amendement 2026-11-13) dérive `TS` sur les types de
 # définition ; elle ne tire `ts-rs` dans le graphe que sous notre feature `lymaille`.
-lymaille = { version = "0.7.0", optional = true, features = ["ts-rs"] }
+lymaille = { version = "0.7.2", optional = true, features = ["ts-rs"] }
 # Provider `ring` du provider TLS de src/lymaille/tls.sdd (DSD `DEC-4`) ; `rustls` est déjà dans
 # le graphe via `reqwest`, aucune dépendance de fond nouvelle.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"], optional = true }
@@ -162,12 +162,14 @@ lymaille = ["db", "dep:lymaille", "dep:rustls", "dep:zeroize", "dep:tokio", "dep
 lymaille-pg = ["lymaille", "sea-orm/sqlx-postgres"]
 # Relais des modules amont de `lymaille` (DSD `lymaille` `DEC-33`, `DEC-34`), modèle de `lymaille-pg` :
 # une sous-feature par capacité amont, hors `default`, sans logique propre au-delà de ce que l'amont expose.
-# Métriques : relais `prometheus` de `lymaille` (client `QueryClient` fourni au montage par l'hôte).
-lymaille-prometheus = ["lymaille", "lymaille/prometheus", "vynil-core/prometheus"]
-# Logs : relais `loki` de `lymaille` (client `QueryClient` fourni au montage par l'hôte).
-lymaille-loki = ["lymaille", "lymaille/loki", "vynil-core/loki"]
 # Flux Atom/RSS : relais `feeds` de `lymaille` (récupération gardée côté serveur, accès `AdminOnly` par défaut).
 lymaille-feeds = ["lymaille", "lymaille/feeds", "vynil-core/feeds"]
+# `prometheus`, `loki`, `diag` (DSD `lymaille` `DEC-38`) : nommées comme en amont, la combinaison décide de ce qui est
+# branché. Seule, chacune n'active que `vynil-core` ; `lymaille?/` ajoute le relais quand l'hôte demande aussi `lymaille` ;
+# les steps `rhai` sous `workflow` se branchent par `cfg`.
+prometheus = ["dep:vynil-core", "vynil-core/prometheus", "lymaille?/prometheus"]
+loki = ["dep:vynil-core", "vynil-core/loki", "lymaille?/loki"]
+diag = ["dep:vynil-core", "vynil-core/diag", "lymaille?/diag"]
 # Six features neuves de l'amendement 2026-11-24 de tooling.sdd (DSD `miryad-core` `DEC-2`), toutes
 # hors `default`, chaîne d'implications arbitrée. Vide de code pour l'instant : les modules viennent
 # par leurs propres tâches ; ces combinaisons compilent comme avant l'amendement.
@@ -194,6 +196,11 @@ embedding = ["triggers", "sea-orm/sqlx-postgres", "lymaille?/embedder"]
 dashboards = ["db", "dep:jsonschema", "dep:ts-rs"]
 
 [dev-dependencies]
+# Construction des clients `diag` des tests (`kube::Config`), sans réseau.
+kube = { version = "4.2.1", default-features = false, features = ["client"] }
+# `k8s-openapi` exige une version choisie : sans `diag`, seule cette ligne en donne une aux compilations de tests (la même
+# `latest` que `vynil-core`, donc sans conflit avec lui).
+k8s-openapi = { version = "0.28.0", default-features = false, features = ["latest"] }
 sea-orm = { version = "2", features = ["sqlx-sqlite", "sqlx-postgres", "runtime-tokio-rustls", "macros", "mock"] }
 # Sonde `has_table`/`has_column` contractuelle des tests de migration — la dispatch de
 # `SchemaManager` est compilée sous la feature `sqlx-sqlite` de sea-orm-migration (défaut `cli` seul

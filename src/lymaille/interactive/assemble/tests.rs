@@ -6603,7 +6603,7 @@ async fn le_raisonnement_rejoue_entre_dans_le_resume() {
 /// Un `vynil_core::query_client::QueryClient` de style hôte : URL et jeton porteur, rien de
 /// lu du processus, aucune connexion (le client ne fait que valider sa configuration) — même
 /// construction que les tests de `../upstream.rs`.
-#[cfg(feature = "lymaille-prometheus")]
+#[cfg(feature = "prometheus")]
 fn query_client(base_url: &str, token: &str) -> vynil_core::query_client::QueryClient {
     use vynil_core::query_client::{QueryAuth, QueryClient, QueryClientConfig};
     let config = QueryClientConfig {
@@ -6617,7 +6617,7 @@ fn query_client(base_url: &str, token: &str) -> vynil_core::query_client::QueryC
 /// Toolset de fixture qui déclare `prometheus` en dépendance et importe son module : l'import
 /// ne réussit que si le module amont est au registre `Capabilities` (DEC-32) — un module
 /// absent du registre omet le toolset en avis, comme `G_fantome`.
-#[cfg(feature = "lymaille-prometheus")]
+#[cfg(feature = "prometheus")]
 fn toolset_amont(name: &str) -> Toolset {
     toolset_depends(
         name,
@@ -6627,10 +6627,10 @@ fn toolset_amont(name: &str) -> Toolset {
 }
 
 /// Scenario « un module amont `AdminOnly` est refusé à un non-admin » (2026-11-23, DSD
-/// `lymaille` `DEC-34`, feature `lymaille-prometheus`) : `Forbidden` nommant `prometheus`,
+/// `lymaille` `DEC-34`, feature `prometheus`) : `Forbidden` nommant `prometheus`,
 /// sans source de toolset ; avec un appelant admin l'assemblage réussit et `prometheus`
 /// n'est jamais présenté tel quel — appelable seulement depuis le toolset qui le déclare.
-#[cfg(feature = "lymaille-prometheus")]
+#[cfg(feature = "prometheus")]
 #[tokio::test(flavor = "multi_thread")]
 async fn un_module_amont_admin_only_est_refuse_a_un_non_admin() {
     let db = db_test().await;
@@ -6700,10 +6700,10 @@ async fn un_module_amont_admin_only_est_refuse_a_un_non_admin() {
 }
 
 /// Scenario « un module amont Authenticated est accordé à un non-admin » (2026-11-23, DSD
-/// `lymaille` `DEC-34`, feature `lymaille-prometheus`) : la politique `Authenticated` ne
+/// `lymaille` `DEC-34`, feature `prometheus`) : la politique `Authenticated` ne
 /// réserve pas le module — l'assemblage d'un non-admin réussit, aucun refus, et le toolset
 /// qui le déclare l'appelle depuis son propre module.
-#[cfg(feature = "lymaille-prometheus")]
+#[cfg(feature = "prometheus")]
 #[tokio::test(flavor = "multi_thread")]
 async fn un_module_amont_authenticated_est_accorde_a_un_non_admin() {
     let db = db_test().await;
@@ -6740,10 +6740,10 @@ async fn un_module_amont_authenticated_est_accorde_a_un_non_admin() {
 }
 
 /// Scenario « un module d'hôte du nom d'un module amont échoue fermé » (2026-11-23, DSD
-/// `lymaille` `DEC-34`, feature `lymaille-prometheus`) : l'ordre d'enregistrement du contrat
+/// `lymaille` `DEC-34`, feature `prometheus`) : l'ordre d'enregistrement du contrat
 /// (`compiled()`, `apply`, `resources`, modules d'hôte) fait échouer un `HostModule` nommé
 /// `prometheus` au lieu de remplacer silencieusement le module amont.
-#[cfg(feature = "lymaille-prometheus")]
+#[cfg(feature = "prometheus")]
 #[tokio::test(flavor = "multi_thread")]
 async fn un_module_hote_du_nom_dun_module_amont_echoue_ferme() {
     let db = db_test().await;

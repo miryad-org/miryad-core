@@ -355,7 +355,7 @@ Scenario: un toolset à dépendance réservée admin échoue sans exécution (20
   When le step s'exécute
   Then `StepError` non retryable nommant le module, avant tout tour d'inférence
 
-Scenario: un toolset à dépendance amont AdminOnly échoue sans exécution pour un non-admin (2026-11-23, feature lymaille-prometheus)
+Scenario: un toolset à dépendance amont AdminOnly échoue sans exécution pour un non-admin (2026-11-23, feature prometheus)
   Given `SubagentDeps` avec `upstream` portant `with_prometheus(client, HostAccess::AdminOnly)`, un toolset du contexte du step qui déclare `prometheus`, et un déclencheur non-admin
   When le step `subagent` s'exécute
   Then `StepError` non retryable nommant `prometheus`, aucune inférence lancée (même forme que le `Scenario` « un toolset à dépendance réservée admin échoue sans exécution »)

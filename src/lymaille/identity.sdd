@@ -28,7 +28,7 @@ Must:
   `pub(crate) fn raw_admin_only_modules() -> Vec<String>` (amendement 2026-12-12, issue #118, DSD `lymaille#DEC-35` ; remplace la constante `ADMIN_ONLY_MODULES`, vide) : les capacités brutes
     qu'un non-admin ne peut pas déclarer en dépendance d'un toolset **dont il est propriétaire**. La liste est **tous les noms** de `lymaille::Capabilities::compiled()`, lus à l'appel : aucun nom n'est
     écrit en dur, un module ajouté par une montée de `lymaille` ou par l'unification de features est donc fermé d'office. Seule exception : `feeds` est retiré sous la feature `lymaille-feeds`, où sa
-    politique appartient à ./upstream.sdd (`AdminOnly` par défaut, appliquée à l'assemblage). `resources`, les modules d'hôte et les modules amont `prometheus`/`loki` n'y figurent jamais : les deux
+    politique appartient à ./upstream.sdd (`AdminOnly` par défaut, appliquée à l'assemblage). `resources`, les modules d'hôte et les modules amont `prometheus`/`loki`/`diag` n'y figurent jamais : les trois
     derniers ont leur propre politique d'accès. **Seule** source de cette liste dans la crate (assemblage, activation, step `subagent`, hooks de sauvegarde) ; aucun autre fichier n'en déclare une copie.
   `pub async fn caller_of<C: ConnectionTrait>(db: &C, subject: &str) -> Result<CallerPrincipal, LymailleError>` (amendement 2026-11-11, `hooks-async#DEC-7`) : le corps de `resolve`, sur une connexion
     générique (un hook reçoit `&impl ConnectionTrait`, pas la `DatabaseConnection` d'`Identity`) ; mêmes erreurs. `Identity::resolve` y délègue.
@@ -153,7 +153,7 @@ Scenario: caller_of rend le principal de resolve sur une connexion générique
 Scenario: tout module brut de lymaille est réservé à l'admin
   Given la liste rendue par `raw_admin_only_modules()`
   When on la compare aux noms de `Capabilities::compiled()`
-  Then elle contient `host` et chaque autre nom compilé, `feeds` excepté sous la feature `lymaille-feeds`, et ni `resources`, ni `prometheus`, ni `loki`
+  Then elle contient `host` et chaque autre nom compilé, `feeds` excepté sous la feature `lymaille-feeds`, et ni `resources`, ni `prometheus`, ni `loki`, ni `diag`
 
 Scenario: la liste des modules réservés à l'admin n'a qu'une déclaration
   Given l'arbre `src/` après consolidation

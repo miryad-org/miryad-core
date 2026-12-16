@@ -9,6 +9,8 @@ use crate::lymaille::secret::SecretResolver;
 use crate::lymaille::store::test_support::{
     grants, inserer_contexte, inserer_serveur, inserer_toolset_actif, inserer_type, test_db, toolset,
 };
+#[cfg(feature = "diag")]
+use crate::lymaille::upstream::UpstreamModules;
 use crate::resource::{AccessPolicy, MiryadResource};
 use crate::users::group;
 use crate::users::membership::sync_group_memberships;
@@ -330,6 +332,7 @@ fn deps_with(
         clock: Arc::new(SystemClock::new()),
         host: None,
         mcp,
+        upstream: Arc::default(),
     }
 }
 
@@ -1050,6 +1053,7 @@ fn deps_with_host(
         clock: Arc::new(SystemClock::new()),
         host: Some(host),
         mcp,
+        upstream: Arc::default(),
     }
 }
 
@@ -1601,4 +1605,196 @@ async fn print_et_debug_n_ecrivent_rien() {
     let rendu = std::fs::read_to_string(&chemin).expect("la valeur rendue est écrite par l'enfant");
     assert_eq!(rendu.trim(), "42", "la valeur du script est rendue");
     let _ = std::fs::remove_dir_all(&dossier);
+}
+
+// ── Amendement 2026-12-16 : modules amont `prometheus`, `loki`, `diag` dans les scripts ────
+
+/// Client diag de test sans réseau (amendement 2026-12-16, motif des tests de
+/// `../workflow/rhai_step.rs`, `diag_client_sans_reseau`) : `bearer_client` sur une
+/// `kube::Config` d'URL `http://127.0.0.1:1` — la validation locale du client (`DIAGC-001`)
+/// échoue avant toute requête, ce client n'atteint donc jamais le réseau. `bearer_client`
+/// exige un runtime tokio courant (les `#[tokio::test]` ci-dessous le fournissent).
+#[cfg(feature = "diag")]
+fn diag_client_sans_reseau() -> vynil_core::diag::DiagClient {
+    let kube_config = kube::Config::new("http://127.0.0.1:1".parse().expect("URL de test valide"));
+    let kube_client = vynil_core::diag::bearer_client(&kube_config, "jeton")
+        .expect("client diag de test : runtime tokio courant, jeton non vide");
+    vynil_core::diag::DiagClient::new(kube_client, vynil_core::diag::DiagConfig::default())
+}
+
+/// Le script des quatre Scenario amont : un appel `diag::get_item` avec un genre hors de la
+/// liste fermée — monté, il échoue sur la validation locale du client (`DIAGC-001`,
+/// « unknown kind ») ; absent, il échoue sur le module introuvable.
+#[cfg(feature = "diag")]
+const SCRIPT_DIAG: &str = r#"diag::get_item("genre-inexistant", "ns", "nom", "state")"#;
+
+/// Scenario « un module amont accordé par le type de contexte est monté dans le script »
+/// (amendement 2026-12-16, features `diag` et `lymaille`) : client diag `Authenticated`
+/// fourni, `script_grants.modules` nomme `diag` — l'appel du script échoue sur la
+/// validation locale du client (`DIAGC-001`, « unknown kind ») : le module est bien monté
+/// (un module absent échouerait sur « introuvable », sans validation aucune à rendre).
+#[cfg(feature = "diag")]
+#[tokio::test(flavor = "multi_thread")]
+async fn un_module_amont_accorde_par_le_type_de_contexte_est_monte_dans_le_script() {
+    let db = db_test().await;
+    compte(&db, "alice", false).await;
+    inserer_type(&db, "G_t_diag", grants(&[], &["diag"]), true).await;
+    inserer_contexte(&db, "G_diagctx", Some("G_t_diag"), &[]).await;
+    let upstream =
+        Arc::new(UpstreamModules::default().with_diag(diag_client_sans_reseau(), HostAccess::Authenticated));
+    let deps = deps_with(
+        db.clone(),
+        empty_registry(),
+        empty_host_registry(),
+        SpyFactory::new(),
+    )
+    .with_upstream(upstream);
+    let runner = ScriptRunner::new(deps);
+
+    let refus = runner
+        .run("G_diagctx", "alice", SCRIPT_DIAG, &ScriptLimits::default(), None)
+        .await
+        .expect_err("la validation locale du client diag échoue le script");
+    match &refus {
+        LymailleError::ScriptFailed(message) => {
+            assert!(
+                message.contains("DIAGC-001") && message.contains("unknown kind"),
+                "l'erreur de validation locale du client diag est portée : {message}"
+            );
+        }
+        autre => panic!("`ScriptFailed` attendue, obtenu : {autre:?}"),
+    }
+}
+
+/// Scenario « un module amont non accordé n'est pas monté » (amendement 2026-12-16) : le
+/// même client fourni, un type dont `script_grants.modules` est vide — le même script
+/// échoue en `ScriptFailed` parce que le module `diag` est introuvable ; la validation
+/// locale du client, elle, n'est jamais atteinte.
+#[cfg(feature = "diag")]
+#[tokio::test(flavor = "multi_thread")]
+async fn un_module_amont_non_accorde_n_est_pas_monte() {
+    let db = db_test().await;
+    compte(&db, "alice", false).await;
+    inserer_type(&db, "G_t_diag", grants(&[], &[]), true).await;
+    inserer_contexte(&db, "G_diagctx", Some("G_t_diag"), &[]).await;
+    let upstream =
+        Arc::new(UpstreamModules::default().with_diag(diag_client_sans_reseau(), HostAccess::Authenticated));
+    let deps = deps_with(
+        db.clone(),
+        empty_registry(),
+        empty_host_registry(),
+        SpyFactory::new(),
+    )
+    .with_upstream(upstream);
+    let runner = ScriptRunner::new(deps);
+
+    let refus = runner
+        .run("G_diagctx", "alice", SCRIPT_DIAG, &ScriptLimits::default(), None)
+        .await
+        .expect_err("le module amont non accordé est introuvable");
+    match &refus {
+        LymailleError::ScriptFailed(message) => {
+            assert!(
+                message.contains("diag") && !message.contains("DIAGC-001"),
+                "le module `diag` est introuvable et sa validation locale jamais atteinte : \
+                 {message}"
+            );
+        }
+        autre => panic!("`ScriptFailed` attendue, obtenu : {autre:?}"),
+    }
+}
+
+/// Scenario « un module amont `AdminOnly` est refusé à un spectateur non admin »
+/// (amendement 2026-12-16) : client diag `AdminOnly` accordé par le type de contexte —
+/// un non-admin fait échouer `run` en `Forbidden("upstream module unavailable")` avant
+/// toute évaluation ; un admin évalue le script (la validation locale du client y échoue :
+/// le module est monté pour lui).
+#[cfg(feature = "diag")]
+#[tokio::test(flavor = "multi_thread")]
+async fn un_module_amont_admin_only_est_refuse_a_un_spectateur_non_admin() {
+    let db = db_test().await;
+    compte(&db, "alice", false).await;
+    compte(&db, "carol", true).await;
+    inserer_type(&db, "G_t_diag", grants(&[], &["diag"]), true).await;
+    inserer_contexte(&db, "G_diagctx", Some("G_t_diag"), &[]).await;
+    let upstream =
+        Arc::new(UpstreamModules::default().with_diag(diag_client_sans_reseau(), HostAccess::AdminOnly));
+    let deps = deps_with(
+        db.clone(),
+        empty_registry(),
+        empty_host_registry(),
+        SpyFactory::new(),
+    )
+    .with_upstream(upstream);
+    let runner = ScriptRunner::new(deps);
+    let limites = ScriptLimits::default();
+
+    let refus = runner
+        .run("G_diagctx", "alice", SCRIPT_DIAG, &limites, None)
+        .await
+        .expect_err("le non-admin ne passe pas la politique AdminOnly");
+    match &refus {
+        LymailleError::Forbidden(message) => {
+            assert_eq!(message, "upstream module unavailable");
+        }
+        autre => panic!("`Forbidden` attendue, obtenu : {autre:?}"),
+    }
+
+    // L'admin évalue le script : le module est monté pour lui, la validation locale du
+    // client diag échoue le script — jamais `Forbidden`.
+    let rendu = runner
+        .run("G_diagctx", "carol", SCRIPT_DIAG, &limites, None)
+        .await;
+    match rendu {
+        Err(LymailleError::ScriptFailed(message)) => {
+            assert!(
+                message.contains("DIAGC-001"),
+                "le module est monté et évalué pour l'admin : {message}"
+            );
+        }
+        autre => panic!("`ScriptFailed` attendue pour l'admin, obtenu : {autre:?}"),
+    }
+}
+
+/// Scenario « un module d'hôte ne remplace pas un module amont » (amendement 2026-12-16) :
+/// un client diag fourni (politique `Authenticated`, pour isoler la règle de collision de
+/// la règle `AdminOnly`) et un module d'hôte nommé `diag`, tous deux accordés — `run`
+/// échoue en `Forbidden("upstream module unavailable")` sans évaluation (échec fermé,
+/// comme à l'assemblage : un `HostModule` de l'hôte nommé comme un amont fourni échoue
+/// au lieu de remplacer silencieusement le module amont).
+#[cfg(feature = "diag")]
+#[tokio::test(flavor = "multi_thread")]
+async fn un_module_hote_ne_remplace_pas_un_module_amont() {
+    let db = db_test().await;
+    compte(&db, "alice", false).await;
+    inserer_type(&db, "G_t_diag", grants(&[], &["diag"]), true).await;
+    inserer_contexte(&db, "G_diagctx", Some("G_t_diag"), &[]).await;
+    let mut registres = HostModules::new();
+    registres
+        .register(Arc::new(ModuleFixture {
+            name: "diag",
+            access: HostAccess::Authenticated,
+        }))
+        .expect("le module d'hôte nommé diag se registre");
+    let upstream =
+        Arc::new(UpstreamModules::default().with_diag(diag_client_sans_reseau(), HostAccess::Authenticated));
+    let deps = deps_with(
+        db.clone(),
+        empty_registry(),
+        Arc::new(registres),
+        SpyFactory::new(),
+    )
+    .with_upstream(upstream);
+    let runner = ScriptRunner::new(deps);
+
+    let refus = runner
+        .run("G_diagctx", "alice", SCRIPT_DIAG, &ScriptLimits::default(), None)
+        .await
+        .expect_err("le module d'hôte ne remplace pas le module amont");
+    match &refus {
+        LymailleError::Forbidden(message) => {
+            assert_eq!(message, "upstream module unavailable");
+        }
+        autre => panic!("`Forbidden` attendue, obtenu : {autre:?}"),
+    }
 }

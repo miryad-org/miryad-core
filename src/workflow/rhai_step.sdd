@@ -215,7 +215,19 @@ Must:
     `vynil_core::engine` ne ré-exporte pas. `/Cargo.toml` déclare `rhai = { version = "1", optional = true }`, activée par la
     feature `workflow` ; cargo unifie avec la version et les features de `vynil-core`.
 
+  **Amendement 2026-12-16 (`prometheus`, `loki`, DSD `miryad-core/lymaille#DEC-38`)** — même règle que `diag` ci-dessous, sous `#[cfg(feature = "prometheus")]` et `#[cfg(feature = "loki")]` :
+    `#[must_use] pub fn with_prometheus(mut self, client: vynil_core::query_client::QueryClient) -> Self` et `with_loki` (même signature) montent à chaque `run` le module statique `prometheus` / `loki`
+    (`vynil_core::prometheus::prometheus_module`, `vynil_core::loki::loki_module`), avant les closures de `with_setup` ; second appel : remplace ; sans appel : module absent ; aucune politique d'accès ;
+    le client est toujours fourni par l'application ; ni URL ni jeton dans une trace ou une erreur de ce fichier.
+
+  **Amendement 2026-12-16 (`diag`, DSD `miryad-core/lymaille#DEC-38`)** — sous `#[cfg(feature = "diag")]` (ce fichier ne compile que sous `workflow` : les deux features demandées ensemble) :
+    `#[must_use] pub fn with_diag(mut self, client: vynil_core::diag::DiagClient) -> Self` : à chaque `run`, le moteur de script reçoit le module statique `diag` (`vynil_core::diag::diag_module(client.clone())`),
+    enregistré **avant** les closures de `with_setup` (l'application peut donc le remplacer). Un second appel remplace le premier. Sans appel, aucun module `diag` : le comportement est inchangé.
+    Aucune politique d'accès : comme `with_setup`, c'est un choix de l'application au montage. Tout auteur d'un script de workflow lit alors l'API de diagnostic avec l'identité du client fourni.
+    La construction ne fait aucune E/S ; ni URL ni jeton n'apparaît dans une trace ou une erreur de ce fichier.
+
 Must not:
+  Construire un `DiagClient` ni lire une configuration Kubernetes (`Client::try_default` compris) : le client est toujours fourni par l'application (amendement 2026-12-16).
   Écrire sur `stdout` depuis un script (`print`, `debug`) ; résoudre un module dont le fichier réel est hors de toute entrée
     de `resolver_path` ; citer un chemin du système de fichiers du serveur dans un message d'erreur d'import.
   Appeler `Script::eval_map_json` (ou toute méthode de `Script`) directement dans le corps `async` de
@@ -325,6 +337,11 @@ Tasks:
     Réalisé 2026-10-04 (commit c491a08, validator PASS) : impl adapté (`_run` ignoré), helper
     `run_info()` au littéral de la tâche, vingt sites de tests migrés, les quinze tests préexistants
     verts à l'identique — aucun changement d'observable.
+  [x] `prometheus` et `loki` (2026-12-16), avec la case `diag` : tests des trois `Scenario` « prometheus / loki », vus échouer, puis @RhaiStep::with_prometheus et @RhaiStep::with_loki. Clients de test : URL `http://127.0.0.1:1`, sous runtime tokio.
+    Validé 2026-12-16 (validator Sonnet : batterie complète verte sur ab9ce15 — socle 194, defaut 647, vanyline 2545, monitoring-bot 1253, complet 2627, 0 échec ; clippy cinq profils, `cargo hack --each-feature`, fmt, contrôles `cargo tree`, `specdd lint` ; deux écarts soldés en 93833fb et contre-validés PASS. Non joués : bancs PostgreSQL et E2E).
+  [x] `diag` (2026-12-16), après l'étape 1 de la tâche D1 de /miryad-core.sdd : tests des deux `Scenario` `diag`, vus échouer, puis @RhaiStep::with_diag. Client de test sans réseau (`vynil_core::diag::bearer_client`
+    sur une `kube::Config` d'URL `http://`, sous runtime tokio).
+    Validé 2026-12-16 (validator Sonnet : batterie complète verte sur ab9ce15 — socle 194, defaut 647, vanyline 2545, monitoring-bot 1253, complet 2627, 0 échec ; clippy cinq profils, `cargo hack --each-feature`, fmt, contrôles `cargo tree`, `specdd lint` ; deux écarts soldés en 93833fb et contre-validés PASS. Non joués : bancs PostgreSQL et E2E).
   [x] #27 `with_setup` (2026-10-04) : ajouter `setups`, `with_setup`, l'appel des closures dans le
     `spawn_blocking` (`Must`) ; rustdoc de `with_setup` (synchronicité des fonctions Rhai,
     `block_on` + runtime multi-thread, surcharge de `MAX_OPERATIONS`) ; en-tête de module de
@@ -592,3 +609,28 @@ Scenario: l'ordre des racines et les imports imbriqués sont conservés (2026-12
   Given deux racines portant chacune `commun.rhai`, et un module de la seconde qui importe `"../x"`
   When le script importe `commun`, puis ce module
   Then `commun` est celui de la première racine, et l'import imbriqué est refusé
+
+Scenario: with_diag monte le module diag (features diag et workflow)
+  Given un `RhaiStep::default().with_diag(client)`
+  When un script appelle `diag::get_item` avec un genre hors de la liste fermée
+  Then l'erreur est celle de validation locale du client diag (code `DIAGC-…`), sans aucune requête réseau : le module est bien monté
+
+Scenario: sans with_diag, aucun module diag (features diag et workflow)
+  Given un `RhaiStep::default()`
+  When le même script est exécuté
+  Then il échoue parce que le module `diag` est introuvable
+
+Scenario: with_prometheus monte le module prometheus (features prometheus et workflow)
+  Given un `RhaiStep::default().with_prometheus(client)` dont l'URL est `http://127.0.0.1:1`
+  When un script appelle une requête du module `prometheus`
+  Then il échoue sur la connexion refusée et non sur un module introuvable
+
+Scenario: with_loki monte le module loki (features loki et workflow)
+  Given un `RhaiStep::default().with_loki(client)` dont l'URL est `http://127.0.0.1:1`
+  When un script appelle une requête du module `loki`
+  Then il échoue sur la connexion refusée et non sur un module introuvable
+
+Scenario: sans with_prometheus ni with_loki, aucun de ces modules (features prometheus, loki et workflow)
+  Given un `RhaiStep::default()`
+  When un script appelle une requête de `prometheus`, puis un autre de `loki`
+  Then chacun échoue parce que le module est introuvable

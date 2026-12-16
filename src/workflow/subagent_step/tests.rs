@@ -2,7 +2,7 @@ use super::*;
 
 use crate::lymaille::definitions::mcp_server;
 use crate::lymaille::host::{HostError, LymailleHost, McpDecision, McpGrant, McpRequest};
-#[cfg(feature = "lymaille-prometheus")]
+#[cfg(feature = "prometheus")]
 use crate::lymaille::host_module::HostAccess;
 use crate::lymaille::mcp_mount::{DynMcpAuth, DynMcpConnector};
 use crate::lymaille::store::test_support::test_db;
@@ -2903,7 +2903,7 @@ async fn un_toolset_du_catalogue_dependant_dun_module_brut_passe_au_step_pour_un
 /// lu du processus, aucune connexion (le client ne fait que valider sa configuration) — même
 /// construction que les tests de `../lymaille/upstream.rs` et de
 /// `../lymaille/interactive/assemble.rs`.
-#[cfg(feature = "lymaille-prometheus")]
+#[cfg(feature = "prometheus")]
 fn query_client(base_url: &str, token: &str) -> vynil_core::query_client::QueryClient {
     use vynil_core::query_client::{QueryAuth, QueryClient, QueryClientConfig};
     let config = QueryClientConfig {
@@ -2915,12 +2915,12 @@ fn query_client(base_url: &str, token: &str) -> vynil_core::query_client::QueryC
 }
 
 /// Scenario « un toolset à dépendance amont `AdminOnly` échoue sans exécution pour un non-admin »
-/// (2026-11-23, DSD `lymaille` `DEC-34`, feature `lymaille-prometheus`) : `upstream` porte un
+/// (2026-11-23, DSD `lymaille` `DEC-34`, feature `prometheus`) : `upstream` porte un
 /// client `prometheus` en `HostAccess::AdminOnly` et un toolset du contexte déclare
 /// `prometheus` — sous un déclencheur non-admin le step échoue d'un `StepError` non retryable
 /// nommant le module, avant tout tour d'inférence (même forme que le `Scenario` « un toolset à
 /// dépendance réservée admin échoue sans exécution »).
-#[cfg(feature = "lymaille-prometheus")]
+#[cfg(feature = "prometheus")]
 #[tokio::test(flavor = "multi_thread")]
 async fn un_toolset_a_dependance_amont_admin_only_echoue_sans_execution_pour_un_non_admin() {
     let db = test_db().await;
