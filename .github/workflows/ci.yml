@@ -24,7 +24,7 @@ jobs:
           - name: vanyline
             args: "--no-default-features --features swagger-ui,workflow,mcp,lymaille,matrix,dashboards,events,triggers,notifications,feeds,embedding,lymaille-feeds"
           - name: monitoring-bot
-            args: "--no-default-features --features static-frontend,db,workflow,mcp,matrix"
+            args: "--no-default-features --features static-frontend,db,workflow,mcp,matrix,prometheus,loki,diag"
           - name: complet
             args: "--all-features"
     steps:
@@ -68,7 +68,7 @@ jobs:
           - name: vanyline
             args: "--no-default-features --features swagger-ui,workflow,mcp,lymaille,matrix,dashboards,events,triggers,notifications,feeds,embedding,lymaille-feeds"
           - name: monitoring-bot
-            args: "--no-default-features --features static-frontend,db,workflow,mcp,matrix"
+            args: "--no-default-features --features static-frontend,db,workflow,mcp,matrix,prometheus,loki,diag"
           - name: complet
             args: "--all-features"
     steps:
@@ -210,14 +210,16 @@ jobs:
           if [ -z "$out" ]; then echo "lymaille-feeds ne tire pas feed-rs : sortie vide" ; exit 1 ; fi
           echo "$out"
 
-      - name: les relais prometheus et loki n'entrent que par leurs features
+      - name: prometheus, loki et diag n'entrent que par leurs features, sans activer lymaille
         shell: bash
         run: |
           base=$(cargo tree --no-default-features --features lymaille -e features -i vynil-core)
-          for f in prometheus loki; do
-            if echo "$base" | grep -q "feature \"$f\""; then echo "vynil-core/$f est résolu sous lymaille seule (il n'entre que par lymaille-$f)" ; exit 1 ; fi
-            with=$(cargo tree --no-default-features --features "lymaille-$f" -e features -i vynil-core)
-            if ! echo "$with" | grep -q "feature \"$f\""; then echo "lymaille-$f ne résout pas vynil-core/$f" ; exit 1 ; fi
+          for f in prometheus loki diag; do
+            if echo "$base" | grep -q "feature \"$f\""; then echo "vynil-core/$f est résolu sous lymaille seule (il n'entre que par la feature $f)" ; exit 1 ; fi
+            with=$(cargo tree --no-default-features --features "lymaille,$f" -e features -i vynil-core)
+            if ! echo "$with" | grep -q "feature \"$f\""; then echo "la feature $f ne résout pas vynil-core/$f" ; exit 1 ; fi
+            alone=$(cargo tree --no-default-features --features "$f" -e normal -i lymaille 2>/dev/null) || true
+            if [ -n "$alone" ]; then echo "la feature $f active lymaille :" ; echo "$alone" ; exit 1 ; fi
           done
 
   banc-pg:

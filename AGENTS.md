@@ -74,7 +74,7 @@ La batterie (définie par `tooling.sdd`, amendement « 2026-11-27 (profils suppo
 par `validator`) teste **cinq profils**, chacun en `cargo test` et en
 `cargo clippy --all-targets -- -D warnings` : `socle` (`--no-default-features`), `defaut` (sans
 option), `vanyline` (`--no-default-features --features swagger-ui,workflow,mcp,lymaille,matrix,dashboards,events,triggers,notifications,feeds,embedding,lymaille-feeds`)
-`monitoring-bot` (`--no-default-features --features static-frontend,db,workflow,mcp,matrix`) et `complet` (`--all-features`). Les autres combinaisons ne sont plus testées ; chaque feature
+`monitoring-bot` (`--no-default-features --features static-frontend,db,workflow,mcp,matrix,prometheus,loki,diag`) et `complet` (`--all-features`). Les autres combinaisons ne sont plus testées ; chaque feature
 reste **compilée et lintée seule**, bibliothèque seule et donc sans features de
 dev-dependencies : `cargo hack --each-feature clippy -- -D warnings`. Sont conservés :
 `cargo fmt --check`, tous les contrôles `cargo tree` en vigueur et `specdd lint`.
@@ -93,13 +93,13 @@ La batterie complète :
 cargo test --no-default-features          # socle
 cargo test                               # defaut
 cargo test --no-default-features --features swagger-ui,workflow,mcp,lymaille,matrix,dashboards,events,triggers,notifications,feeds,embedding,lymaille-feeds   # vanyline
-cargo test --no-default-features --features static-frontend,db,workflow,mcp,matrix   # monitoring-bot
+cargo test --no-default-features --features static-frontend,db,workflow,mcp,matrix,prometheus,loki,diag   # monitoring-bot
 cargo test --all-features                # complet
 # clippy — cinq profils
 cargo clippy --no-default-features --all-targets -- -D warnings                 # socle
 cargo clippy --all-targets -- -D warnings                                        # defaut
 cargo clippy --no-default-features --features swagger-ui,workflow,mcp,lymaille,matrix,dashboards,events,triggers,notifications,feeds,embedding,lymaille-feeds --all-targets -- -D warnings   # vanyline
-cargo clippy --no-default-features --features static-frontend,db,workflow,mcp,matrix --all-targets -- -D warnings   # monitoring-bot
+cargo clippy --no-default-features --features static-frontend,db,workflow,mcp,matrix,prometheus,loki,diag --all-targets -- -D warnings   # monitoring-bot
 cargo clippy --all-features --all-targets -- -D warnings                         # complet
 # chaque feature seule, bibliothèque seule (sans features de dev-dependencies)
 cargo hack --each-feature clippy -- -D warnings
@@ -122,8 +122,12 @@ cargo tree --no-default-features --features feeds -e normal -i feed-rs
 cargo tree --no-default-features --features lymaille -e normal -i feed-rs
 cargo tree --no-default-features --features lymaille-feeds -e normal -i feed-rs
 cargo tree --no-default-features --features lymaille -e features -i vynil-core
-cargo tree --no-default-features --features lymaille-prometheus -e features -i vynil-core
-cargo tree --no-default-features --features lymaille-loki -e features -i vynil-core
+cargo tree --no-default-features --features lymaille,prometheus -e features -i vynil-core
+cargo tree --no-default-features --features lymaille,loki -e features -i vynil-core
+cargo tree --no-default-features --features lymaille,diag -e features -i vynil-core
+cargo tree --no-default-features --features prometheus -e normal -i lymaille
+cargo tree --no-default-features --features loki -e normal -i lymaille
+cargo tree --no-default-features --features diag -e normal -i lymaille
 npx specdd lint
 ```
 
@@ -144,7 +148,7 @@ Même convention encore pour les non-fuites des six features neuves (amendement 
 
 Même convention pour `feed-rs` (amendement 2026-11-27 `feeds` de `tooling.sdd`, DSD `miryad-core/feeds` `DEC-8`) : `cargo tree --no-default-features -e normal -i feed-rs` doit rendre une **sortie stdout vide** (le test est la stdout vide, pas le code de sortie) — la crate n'entre dans le graphe que par la feature `feeds` (`feeds = ["triggers", "dep:feed-rs", "dep:ipnet", "tokio/net"]`, livrée par la case F1 de `src/feeds/error.sdd`) ; `cargo tree --no-default-features --features feeds -e normal -i feed-rs` doit imprimer une ligne.
 
-Même convention pour les relais amont de `lymaille` (amendement 2026-12-06 de `tooling.sdd`, DSD `lymaille` `DEC-33`, `DEC-34`) : `cargo tree --no-default-features --features lymaille -e normal -i feed-rs` doit rendre une **sortie stdout vide** et `cargo tree --no-default-features --features lymaille-feeds -e normal -i feed-rs` doit imprimer une ligne (`feed-rs` n'entre que par `feeds` ou `lymaille-feeds`) ; `prometheus` et `loki` n'ayant pas de crate témoin propre, le contrôle porte sur les features résolues de `vynil-core` : `cargo tree --no-default-features --features lymaille -e features -i vynil-core` ne liste ni `feature "prometheus"` ni `feature "loki"`, et la même commande avec `--features lymaille-prometheus` (resp. `lymaille-loki`) liste `feature "prometheus"` (resp. `feature "loki"`). Le profil `vanyline` ajoute `lymaille-feeds` (amendement du profil du 2026-12-06 : l'hôte requiert le relais `feeds`).
+Même convention pour les relais amont de `lymaille` (amendement 2026-12-06 de `tooling.sdd`, DSD `lymaille` `DEC-33`, `DEC-34`) : `cargo tree --no-default-features --features lymaille -e normal -i feed-rs` doit rendre une **sortie stdout vide** et `cargo tree --no-default-features --features lymaille-feeds -e normal -i feed-rs` doit imprimer une ligne (`feed-rs` n'entre que par `feeds` ou `lymaille-feeds`) . Amendement 2026-12-16 (`lymaille#DEC-38`) : `prometheus`, `loki` et `diag` n'ayant pas de crate témoin propre, le contrôle porte sur les features résolues de `vynil-core` : `cargo tree --no-default-features --features lymaille -e features -i vynil-core` ne liste ni `feature "prometheus"`, ni `feature "loki"`, ni `feature "diag"`, et la même commande avec `--features lymaille,<f>` liste `feature "<f>"` ; `cargo tree --no-default-features --features <f> -e normal -i lymaille` rend une sortie stdout vide (`<f>` seule n'active pas `lymaille`). Le profil `vanyline` ajoute `lymaille-feeds` (amendement du profil du 2026-12-06 : l'hôte requiert le relais `feeds`).
 
 Le harnais doit tourner sur **les cinq profils comme sur la passe `cargo hack`** : des lints
 `pedantic` (`must_use_candidate`, `missing_errors_doc`) dépendent du graphe de features et peuvent
