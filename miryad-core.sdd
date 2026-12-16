@@ -483,6 +483,7 @@ Tasks:
     dérivent `ToSchema` suivent, MSRV 1.88), les montées `openidconnect` 4.1, `jsonschema` 0.65, `rand` 0.10, `hmac` 0.13, `sha2` 0.11 (empreintes de tokens inchangées), `zip` 9, les features `prometheus`, `loki`, `diag` — **rupture** : `lymaille-prometheus` et `lymaille-loki` disparaissent —
     (`diag` : identité unique par application ; `k8s-openapi` avec la feature `latest` entre dans le graphe). Batterie complète de ./tooling.sdd par `validator`. **Ni push ni tag** sans accord explicite : le tag publie.
     Validé 2026-12-16 (validator Sonnet : batterie complète verte sur ab9ce15 — socle 194, defaut 647, vanyline 2545, monitoring-bot 1253, complet 2627, 0 échec ; clippy cinq profils, `cargo hack --each-feature`, fmt, contrôles `cargo tree`, `specdd lint` ; deux écarts soldés en 93833fb et contre-validés PASS. Non joués : bancs PostgreSQL et E2E).
+  [x] R7 — Harnais Restate (2026-12-16) : au premier tag `v0.6.0`, un conteneur de `tests/workflow_restate.rs` n'a pas répondu en 60 s (run 49844258831), journal perdu ; non reproduit (40 passages du test, 12 de la suite). Cause supposée, non prouvée : collision de port entre `free_port` et le démarrage. Les deux bancs Restate détectent le conteneur arrêté, impriment son journal et relancent sur des ports neufs, trois essais au plus. Vérifié par collision provoquée (`RT0004`, second essai vert), 25 et 6 tests verts.
 
 Done when:
   Chaque fichier de `src/` est couvert par une spec `.sdd` relue et approuvée par Sébastien, sans

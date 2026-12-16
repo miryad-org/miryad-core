@@ -86,7 +86,7 @@ impl Drop for RestateConteneur {
 /// Conteneur `restate-server` jetable, réseau hôte ; rend ses ports ingress et admin, plus un
 /// port applicatif **non bindé** que la pile du test lie elle-même (pour pouvoir la relier après
 /// une interruption de service — scénarios de suspension).
-fn lancer_conteneur() -> (RestateConteneur, u16, u16, u16) {
+fn lancer_une_fois() -> (RestateConteneur, u16, u16, u16) {
     let (ingress, admin, node, app) = (libre_port(), libre_port(), libre_port(), libre_port());
     let nom = format!("miryad-periodic-test-{app}");
     let lance = Command::new("podman")
@@ -110,6 +110,46 @@ fn lancer_conteneur() -> (RestateConteneur, u16, u16, u16) {
         String::from_utf8_lossy(&lance.stderr)
     );
     (RestateConteneur { nom }, ingress, admin, app)
+}
+
+/// Lance Restate et attend son admin API. `libre_port` libère chaque port avant que le serveur ne
+/// le prenne : un conteneur mort ou muet est journalisé puis relancé sur des ports neufs, trois
+/// essais au plus.
+async fn lancer_conteneur() -> (RestateConteneur, u16, u16, u16) {
+    let http = reqwest::Client::new();
+    for essai in 1..=3 {
+        let (conteneur, ingress, admin, app) = lancer_une_fois();
+        let sante = format!("http://127.0.0.1:{admin}/health");
+        let echeance = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::time::Instant::now() < echeance {
+            if http
+                .get(&sante)
+                .send()
+                .await
+                .is_ok_and(|r| r.status().is_success())
+            {
+                return (conteneur, ingress, admin, app);
+            }
+            let etat = Command::new("podman")
+                .args(["inspect", "-f", "{{.State.Running}}", &conteneur.nom])
+                .output();
+            if etat.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "false") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        if let Ok(journal) = Command::new("podman")
+            .args(["logs", "--tail", "50", &conteneur.nom])
+            .output()
+        {
+            println!(
+                "Restate indisponible (essai {essai}/3, ingress {ingress}, admin {admin}) :\n{}{}",
+                String::from_utf8_lossy(&journal.stdout),
+                String::from_utf8_lossy(&journal.stderr)
+            );
+        }
+    }
+    panic!("Restate n'a démarré à aucun des trois essais (journaux ci-dessus)");
 }
 
 // ——— Tâche de fixture ———
@@ -197,7 +237,7 @@ impl Pile {
         let mut jobs = PeriodicJobs::default();
         jobs.register(job)
             .expect("la fixture s'enregistre sous « sonde »");
-        let (conteneur, ingress, admin, app) = lancer_conteneur();
+        let (conteneur, ingress, admin, app) = lancer_conteneur().await;
         let mut pile = Self {
             _conteneur: conteneur,
             config: WorkflowConfig {

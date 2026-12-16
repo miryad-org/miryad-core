@@ -120,7 +120,7 @@ impl Drop for RestateContainer {
 /// pour la preuve de reprise (`mode_service_restate`). Extraite de `Stack::start_with_options`
 /// le 2026-11-06 pour que le test de reprise (tâche `subagent_step.sdd`, DSD `lymaille#AC-10`)
 /// partage le conteneur sans partager l'endpoint.
-fn lancer_conteneur() -> (RestateContainer, u16, u16, u16) {
+fn lancer_une_fois() -> (RestateContainer, u16, u16, u16) {
     let (ingress, admin, node, app) = (free_port(), free_port(), free_port(), free_port());
     let name = format!("miryad-restate-test-{app}");
     let started = Command::new("podman")
@@ -144,6 +144,46 @@ fn lancer_conteneur() -> (RestateContainer, u16, u16, u16) {
         String::from_utf8_lossy(&started.stderr)
     );
     (RestateContainer { name }, ingress, admin, app)
+}
+
+/// Lance Restate et attend son admin API. `free_port` libère chaque port avant que le serveur ne
+/// le prenne : un conteneur mort ou muet est journalisé puis relancé sur des ports neufs, trois
+/// essais au plus.
+async fn lancer_conteneur() -> (RestateContainer, u16, u16, u16) {
+    let http = reqwest::Client::new();
+    for essai in 1..=3 {
+        let (conteneur, ingress, admin, app) = lancer_une_fois();
+        let sante = format!("http://127.0.0.1:{admin}/health");
+        let echeance = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::time::Instant::now() < echeance {
+            if http
+                .get(&sante)
+                .send()
+                .await
+                .is_ok_and(|r| r.status().is_success())
+            {
+                return (conteneur, ingress, admin, app);
+            }
+            let etat = Command::new("podman")
+                .args(["inspect", "-f", "{{.State.Running}}", &conteneur.name])
+                .output();
+            if etat.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "false") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        if let Ok(journal) = Command::new("podman")
+            .args(["logs", "--tail", "50", &conteneur.name])
+            .output()
+        {
+            println!(
+                "Restate indisponible (essai {essai}/3, ingress {ingress}, admin {admin}) :\n{}{}",
+                String::from_utf8_lossy(&journal.stdout),
+                String::from_utf8_lossy(&journal.stderr)
+            );
+        }
+    }
+    panic!("Restate n'a démarré à aucun des trois essais (journaux ci-dessus)");
 }
 
 /// Journal partagé des exécutions de steps (`start:<id>`, `end:<id>`), dans l'ordre observé.
@@ -618,7 +658,7 @@ impl Stack {
     /// Pile complète avec les options de service `options` posées au `bind()` du
     /// `StepDispatcher` (spike `OI-11` : bornes de handler relevées).
     async fn start_with_options(max_depth: u32, options: restate_sdk::endpoint::ServiceOptions) -> Self {
-        let (container, ingress, admin, app) = lancer_conteneur();
+        let (container, ingress, admin, app) = lancer_conteneur().await;
 
         let log: Log = Arc::default();
         let flaky_calls = Arc::new(AtomicUsize::new(0));
@@ -1324,7 +1364,7 @@ async fn mode_service_restate() {
 #[tokio::test]
 #[ignore = "exige podman et l'image restate ; relance le binaire de test en sous-processus"]
 async fn reprise_apres_kill_du_service_sur_step_subagent() {
-    let (_container, ingress, admin, app) = lancer_conteneur();
+    let (_container, ingress, admin, app) = lancer_conteneur().await;
     let http = reqwest::Client::new();
     let config = WorkflowConfig {
         admin_url: format!("http://127.0.0.1:{admin}"),
@@ -1916,7 +1956,7 @@ async fn un_awakeable_rejeté_fait_échouer_le_step_sans_retry() {
 #[tokio::test]
 #[ignore = "exige podman et l'image restate ; relance le binaire de test en sous-processus"]
 async fn l_identifiant_d_awakeable_survit_au_rejeu_du_parent() {
-    let (_container, ingress, admin, app) = lancer_conteneur();
+    let (_container, ingress, admin, app) = lancer_conteneur().await;
     let http = reqwest::Client::new();
     let config = WorkflowConfig {
         admin_url: format!("http://127.0.0.1:{admin}"),
