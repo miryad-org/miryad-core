@@ -192,6 +192,7 @@ mod tests {
             clock: Arc::new(SystemClock::new()),
             host: None,
             mcp: Arc::new(RmcpConnectorFactory),
+            upstream: Arc::default(),
         }
     }
 

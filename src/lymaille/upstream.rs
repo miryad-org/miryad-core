@@ -209,7 +209,6 @@ impl UpstreamModules {
     /// que le module de l'amont sur le client déjà fourni, aucune requête, aucune configuration
     /// lue du processus.
     #[cfg(any(feature = "prometheus", feature = "loki", feature = "diag"))]
-    #[allow(dead_code)] // ./upstream.sdd amendement 2026-12-16 (scripts) : consommé par ./script_runner.sdd, tâche suivante hors lot — provisoire jusqu'à elle.
     pub(crate) fn script_module(&self, name: &str) -> Option<(rhai::Module, HostAccess)> {
         #[cfg(feature = "prometheus")]
         if name == "prometheus" {
