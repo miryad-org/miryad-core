@@ -3,6 +3,64 @@
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/). L'API reste
 instable avant `1.0` : un changement de version mineure peut être cassant.
 
+## [0.6.0] — 2026-12-16
+
+Correctifs et ouvertures demandés par les hôtes, durcissement des steps `rhai`, erreurs Matrix exploitables, montée des dépendances, et les
+connecteurs `prometheus`, `loki` et `diag` branchés selon les features demandées. Le dépôt passe à `github.com/miryad-org/miryad-core`.
+
+### Ruptures
+
+- **Features `lymaille-prometheus` et `lymaille-loki` supprimées, sans alias** : demander `prometheus` / `loki` avec `lymaille`.
+  `lymaille-feeds` ne change pas.
+- **`utoipa` 6 et `utoipa-swagger-ui` 10** (#34, #104) : une application qui dérive `ToSchema` doit monter avec la crate (MSRV 1.88).
+- **`lymaille`, `Limits::max_open_per_user` retiré**, avec le refus `403 too many open sessions` (#126, #127, DSD `lymaille#DEC-37`).
+  `idle_ttl` reste.
+- **Enums d'erreur exhaustifs, variantes neuves** : `MatrixError` (`MRD-MATRIX-011` à `015`) et `DashboardsError` (`WriteRefused`). Un `match`
+  sans bras `_` doit les traiter.
+
+### `prometheus`, `loki`, `diag`
+
+Une feature par capacité, nommée comme dans `vynil-core` et `lymaille`, hors `default`. Seule, elle n'active que `vynil-core` (ni `lymaille`
+ni `workflow`). `diag` est neuve : lecture de l'API de diagnostic des instances vynil.
+
+- avec `workflow` : `RhaiStep::with_prometheus`, `with_loki`, `with_diag` montent le module dans les scripts de workflow. **Aucune politique
+  d'accès** : tout auteur d'un script de workflow lit avec l'identité du client fourni.
+- avec `lymaille` : `UpstreamModules::with_prometheus`, `with_loki`, `with_diag` (politique `HostAccess` obligatoire) pour les sessions et le step
+  `subagent`, et `ScriptDeps::with_upstream` pour les scripts de `ScriptRunner`, widgets scriptés compris (module monté si les `script_grants`
+  du type de contexte le nomment).
+
+Le client est toujours fourni par l'application, unique pour elle : le RBAC de l'apiserver ne distingue pas les utilisateurs d'un client
+`diag`. `diag` tire `k8s-openapi` avec la feature `latest` (comme la feature `k8s` de `vynil-core`) : un hôte qui fige une version
+antérieure de Kubernetes ne compilerait pas.
+
+### Ajouts
+
+- `lymaille` : la liste des conversations rend `context` et `updated_at` et se filtre par `?context=` (#114) ; l'historique rend un seul
+  `turn_ended` par tour (#122) ; un échec d'assemblage porte un `code` (#124) ; l'événement `script` porte le source exécuté, masqué et borné
+  (#125) ; `LymailleHost::context_toolsets` ajoute des toolsets à un contexte stocké selon l'appelant (#116, défaut : aucun) ; la création
+  d'une ressource n'exige plus `id`, `created_at` ni les colonnes dérivées (#128).
+- `dashboards` : `DashboardsConfig::with_write_check`, contrôle de l'écran à la création avec l'identité de l'appelant (#115).
+- `matrix` : `MatrixClient::reset_store` ; `validate_user_id` et `validate_room_id` (#132) ; renouvellement de la session importée (#133).
+
+### Corrections
+
+- Les agents enregistrés par `lymaille` 0.3 ne restent plus sans toolset après migration (#119).
+- Les tableaux de bord d'un utilisateur supprimé sont supprimés avec lui, les orphelins existants purgés (#121).
+- La liste de conversations d'un administrateur filtre par sujet avant d'appliquer la limite (#123).
+- `matrix` : les erreurs transitoires du SDK sont rejouables (#129) ; jeton refusé, salon inaccessible ou seulement invité et magasin de
+  chiffrement désaccordé sont distingués (#130, #131).
+- `auth` : `ensure_token` rattrape la collision entre réplicas qui démarrent ensemble (#134).
+
+### Sécurité et durcissement
+
+- Steps `rhai` (#137) : `print` et `debug` partent dans les traces, bornés ; les imports sont confinés au `resolver_path` (ni chemin absolu
+  sortant, ni lien symbolique sortant) ; un cycle ou une chaîne trop profonde d'imports rend une erreur au lieu d'abattre le processus.
+
+### Dépendances
+
+`lymaille` 0.7.2 (qui épingle `rmcp` 3.12.1), `vynil-core` 0.10.3, `openidconnect` 4.1, `jsonschema` 0.65, `rand` 0.10, `hmac` 0.13,
+`sha2` 0.11 (les empreintes de tokens déjà en base restent valides), `zip` 9.
+
 ## [0.5.1] — 2026-12-12
 
 Correctif de sécurité. Les hôtes en 0.5.0 sont invités à monter.

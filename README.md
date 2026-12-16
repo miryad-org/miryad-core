@@ -72,6 +72,9 @@ let app = axum::Router::new()
 | `db` *(default)* | Entités `MiryadResource`, comptes locaux, RBAC, migrations, tokens API — active `sea-orm` | `sea-orm`, `sea-orm-migration`, `hmac`, `sha2`, `rand`, `chrono`, `hex` |
 | `mcp` | Serveur MCP JSON-RPC (implique `db`) | `vynil-core` |
 | `workflow` | Moteur de workflow (DAG, Restate, steps Rhai, templating Handlebars central) ; implique `db` | `restate-sdk`, `vynil-core`, `tokio`, `uuid` |
+| `prometheus` | Lecture Prometheus : avec `workflow`, `RhaiStep::with_prometheus` ; avec `lymaille`, `UpstreamModules::with_prometheus` et scripts de `ScriptRunner` | `vynil-core` |
+| `loki` | Lecture Loki, mêmes branchements (`with_loki`) | `vynil-core` |
+| `diag` | Lecture de l'API de diagnostic des instances vynil, mêmes branchements (`with_diag`) ; le client porte une identité unique pour l'application | `vynil-core`, `kube`, `k8s-openapi` |
 | `systemone` | Client System One (`POST /v1/systemone`) ; kind de workflow `systemone` avec `workflow` | aucune |
 | `matrix` | Client Matrix de bot (E2EE, store SeaORM), hors défaut ; implique `db` | `matrix-sdk`, `matrix-sdk-crypto`, `matrix-sdk-store-encryption`, `zeroize`, `tokio` |
 | `lymaille` | Hôte de la bibliothèque `lymaille` (0.7.0) : stores SeaORM de ses objets, module des ressources, mémoire des sessions (`memory_session`, `memory_user`), outil `skill` et `session_context()`, kind `subagent` avec `workflow` ; avec `workflow`, délégation dans les sessions interactives (sous-agents, watchers, minuteurs ; **un seul réplica**, voir le CHANGELOG) ; implique `db` | `lymaille`, `rhai`, `rustls`, `zeroize`, `tokio`, `vynil-core` |
