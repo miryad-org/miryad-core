@@ -118,8 +118,8 @@
 //! | `feeds` | Flux Atom et RSS : abonnements, récupération gardée, entrées dédoublonnées ; surfaces REST et MCP fournies par la crate ; hors défaut, implique `triggers` (donc `events`, `workflow` et `db`) | `feed-rs`, `ipnet` |
 //! | `embedding` | Plongaisons sémantiques : colonnes `vector`, réconciliation par step et recherche exacte sans index ; surfaces REST et MCP fournies par la crate ; hors défaut, implique `triggers` (donc `events`, `workflow` et `db`) ; exige PostgreSQL et `pgvector` | `sea-orm/sqlx-postgres` |
 //!
-//! Voir aussi la bibliothèque [`dsd/`](https://github.com/sebt3/miryad-core/tree/main/dsd) : le Domain
-//! [`miryad-core`](https://github.com/sebt3/miryad-core/blob/main/dsd/miryad-core.md) et une Solution par
+//! Voir aussi la bibliothèque [`dsd/`](https://github.com/miryad-org/miryad-core/tree/main/dsd) : le Domain
+//! [`miryad-core`](https://github.com/miryad-org/miryad-core/blob/main/dsd/miryad-core.md) et une Solution par
 //! surface (architecture, décisions, points ouverts).
 //!
 //! ## Conventions
