@@ -102,7 +102,8 @@ Tasks:
   [x] #120 (2026-12-12) : résolveur factice et gestionnaires `print`/`debug` neutres sur le moteur du script ; les deux `Scenario`, tests d'abord.
     Validé 2026-12-12 (synthèse validator PASS après un FAIL corrigé — forme tableau d'un toolset non contrôlée à la sauvegarde — : mutations discriminantes, `cargo test` sur les quatre profils, clippy quatre profils, `cargo hack`, `cargo tree`, `specdd lint`, banc PostgreSQL `lymaille::` et `workflow::`).
 
-  [ ] `prometheus`, `loki`, `diag` (2026-12-16, tâche D1 de /miryad-core.sdd, après ./upstream.sdd) : les quatre `Scenario` « module amont dans un script » en tests, vus échouer, puis ./script_runner.rs.
+  [x] `prometheus`, `loki`, `diag` (2026-12-16, tâche D1 de /miryad-core.sdd, après ./upstream.sdd) : les quatre `Scenario` « module amont dans un script » en tests, vus échouer, puis ./script_runner.rs.
+    Validé 2026-12-16 (validator Sonnet : batterie complète verte sur ab9ce15 — socle 194, defaut 647, vanyline 2545, monitoring-bot 1253, complet 2627, 0 échec ; clippy cinq profils, `cargo hack --each-feature`, fmt, contrôles `cargo tree`, `specdd lint` ; deux écarts soldés en 93833fb et contre-validés PASS. Non joués : bancs PostgreSQL et E2E).
 
 Done when:
   Les `Scenario` sont verts sous `lymaille` ; la spec est relue et approuvée avant ./script_runner.rs.

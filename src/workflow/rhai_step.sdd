@@ -337,9 +337,11 @@ Tasks:
     Réalisé 2026-10-04 (commit c491a08, validator PASS) : impl adapté (`_run` ignoré), helper
     `run_info()` au littéral de la tâche, vingt sites de tests migrés, les quinze tests préexistants
     verts à l'identique — aucun changement d'observable.
-  [ ] `prometheus` et `loki` (2026-12-16), avec la case `diag` : tests des trois `Scenario` « prometheus / loki », vus échouer, puis @RhaiStep::with_prometheus et @RhaiStep::with_loki. Clients de test : URL `http://127.0.0.1:1`, sous runtime tokio.
-  [ ] `diag` (2026-12-16), après l'étape 1 de la tâche D1 de /miryad-core.sdd : tests des deux `Scenario` `diag`, vus échouer, puis @RhaiStep::with_diag. Client de test sans réseau (`vynil_core::diag::bearer_client`
+  [x] `prometheus` et `loki` (2026-12-16), avec la case `diag` : tests des trois `Scenario` « prometheus / loki », vus échouer, puis @RhaiStep::with_prometheus et @RhaiStep::with_loki. Clients de test : URL `http://127.0.0.1:1`, sous runtime tokio.
+    Validé 2026-12-16 (validator Sonnet : batterie complète verte sur ab9ce15 — socle 194, defaut 647, vanyline 2545, monitoring-bot 1253, complet 2627, 0 échec ; clippy cinq profils, `cargo hack --each-feature`, fmt, contrôles `cargo tree`, `specdd lint` ; deux écarts soldés en 93833fb et contre-validés PASS. Non joués : bancs PostgreSQL et E2E).
+  [x] `diag` (2026-12-16), après l'étape 1 de la tâche D1 de /miryad-core.sdd : tests des deux `Scenario` `diag`, vus échouer, puis @RhaiStep::with_diag. Client de test sans réseau (`vynil_core::diag::bearer_client`
     sur une `kube::Config` d'URL `http://`, sous runtime tokio).
+    Validé 2026-12-16 (validator Sonnet : batterie complète verte sur ab9ce15 — socle 194, defaut 647, vanyline 2545, monitoring-bot 1253, complet 2627, 0 échec ; clippy cinq profils, `cargo hack --each-feature`, fmt, contrôles `cargo tree`, `specdd lint` ; deux écarts soldés en 93833fb et contre-validés PASS. Non joués : bancs PostgreSQL et E2E).
   [x] #27 `with_setup` (2026-10-04) : ajouter `setups`, `with_setup`, l'appel des closures dans le
     `spawn_blocking` (`Must`) ; rustdoc de `with_setup` (synchronicité des fonctions Rhai,
     `block_on` + runtime multi-thread, surcharge de `MAX_OPERATIONS`) ; en-tête de module de

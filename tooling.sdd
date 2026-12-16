@@ -227,11 +227,12 @@ Tasks:
     Validé 2026-11-29 (case E1, synthèse validator PASS : ligne posée conforme au byte près ; @tokio porte déjà @« time », clause sans objet ; aucune @pgvector au @graphe ; @tree @sqlx-postgres une ligne et @lymaille stdout @vides sous @--features @embedding ; clippy @embedding et @embedding,lymaille @-D @warnings @rc @0).
   [x] Lot correctif C3, case K4 (avec ./src/embedding/error.sdd, une case et un commit pour les deux) : appliquer l'amendement 2026-11-30 (manifest) dans `./Cargo.toml` ; `cargo clippy` ne rend plus `redundant_homepage`.
     Validé 2026-11-30 (relecture et vérification par le primary, hors de l'implémenteur) : `homepage` retiré, commentaire complété ; aucun `redundant_homepage` ; fmt, tests `complet` 2197/0 et `defaut` 631/0, clippy `complet`, `defaut` et `embedding`, `specdd lint` rc 0.
-  [ ] Amendement 2026-12-16 (`prometheus`, `loki`, `diag` ; tâche D1 de `./miryad-core.sdd`, DSD `lymaille#DEC-38`) : ces trois features remplacent `lymaille-prometheus` / `lymaille-loki` (et leurs contrôles de graphe).
+  [x] Amendement 2026-12-16 (`prometheus`, `loki`, `diag` ; tâche D1 de `./miryad-core.sdd`, DSD `lymaille#DEC-38`) : ces trois features remplacent `lymaille-prometheus` / `lymaille-loki` (et leurs contrôles de graphe).
     Le profil `monitoring-bot` les gagne toutes trois : `static-frontend,db,workflow,mcp,matrix,prometheus,loki,diag`. Les autres profils ne changent pas ; chaque feature est aussi lintée seule par `cargo hack --each-feature` et
     testée dans `complet`. Contrôles de graphe, pour chaque `<f>` des trois : `--no-default-features --features lymaille -e features -i vynil-core` ne liste pas `feature "<f>"` ; la même commande avec `--features lymaille,<f>` la liste ;
     `--no-default-features --features <f> -e normal -i lymaille` rend une **sortie stdout vide**. Reporté dans `./AGENTS.md`, `./.github/workflows/ci.yml`, `./.github/workflows/workflows.sdd` et
     `./.opencode/agents/validator.md` (accord explicite requis, fichiers hors `Owns`).
+    Validé 2026-12-16 (validator Sonnet : batterie complète verte sur ab9ce15 — socle 194, defaut 647, vanyline 2545, monitoring-bot 1253, complet 2627, 0 échec ; clippy cinq profils, `cargo hack --each-feature`, fmt, contrôles `cargo tree`, `specdd lint` ; deux écarts soldés en 93833fb et contre-validés PASS. Non joués : bancs PostgreSQL et E2E).
 
 Done when:
   `cargo clippy --all-targets -- -D warnings`, la même commande sur chacune des combinaisons de
