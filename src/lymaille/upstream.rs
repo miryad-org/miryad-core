@@ -21,11 +21,7 @@ use ::lymaille::Capabilities;
 
 // Sans aucune des trois sous-features, aucun champ ni méthode ne référence `HostAccess` :
 // l'import porte le même `any` que les champs de la struct.
-#[cfg(any(
-    feature = "lymaille-prometheus",
-    feature = "lymaille-loki",
-    feature = "lymaille-feeds"
-))]
+#[cfg(any(feature = "prometheus", feature = "loki", feature = "lymaille-feeds"))]
 use crate::lymaille::host_module::HostAccess;
 
 /// Les modules amont `prometheus`, `loki` et `feeds` de `vynil-core` relayés par `lymaille` : les
@@ -35,11 +31,11 @@ use crate::lymaille::host_module::HostAccess;
 /// modules présents et leur politique, jamais l'URL ni le jeton d'un client.
 #[derive(Clone, Default)]
 pub struct UpstreamModules {
-    /// Client `prometheus` et politique de l'hôte (feature `lymaille-prometheus`).
-    #[cfg(feature = "lymaille-prometheus")]
+    /// Client `prometheus` et politique de l'hôte (feature `prometheus`).
+    #[cfg(feature = "prometheus")]
     prometheus: Option<(vynil_core::query_client::QueryClient, HostAccess)>,
-    /// Client `loki` et politique de l'hôte (feature `lymaille-loki`).
-    #[cfg(feature = "lymaille-loki")]
+    /// Client `loki` et politique de l'hôte (feature `loki`).
+    #[cfg(feature = "loki")]
     loki: Option<(vynil_core::query_client::QueryClient, HostAccess)>,
     /// Politique de `feeds` ; `None` est le défaut `AdminOnly` (feature `lymaille-feeds`).
     #[cfg(feature = "lymaille-feeds")]
@@ -52,7 +48,7 @@ impl UpstreamModules {
     /// `access` est la politique de l'hôte — paramètre **obligatoire** : aucun défaut implicite
     /// pour des données d'exploitation. Un second appel du même constructeur **remplace** le
     /// premier, sans erreur (comme `lymaille`).
-    #[cfg(feature = "lymaille-prometheus")]
+    #[cfg(feature = "prometheus")]
     #[must_use]
     pub fn with_prometheus(
         mut self,
@@ -68,7 +64,7 @@ impl UpstreamModules {
     /// `access` est la politique de l'hôte — paramètre **obligatoire** : aucun défaut implicite
     /// pour des données d'exploitation. Un second appel du même constructeur **remplace** le
     /// premier, sans erreur (comme `lymaille`).
-    #[cfg(feature = "lymaille-loki")]
+    #[cfg(feature = "loki")]
     #[must_use]
     pub fn with_loki(mut self, client: vynil_core::query_client::QueryClient, access: HostAccess) -> Self {
         self.loki = Some((client, access));
@@ -93,19 +89,19 @@ impl UpstreamModules {
     /// Ordre d'enregistrement (contrat pour les consommateurs) : `Capabilities::compiled()`,
     /// puis `apply`, puis `resources` et les modules d'hôte.
     #[cfg_attr(
-        not(any(feature = "lymaille-prometheus", feature = "lymaille-loki")),
+        not(any(feature = "prometheus", feature = "loki")),
         allow(clippy::unused_self)
     )] // ./upstream.sdd `Must` : sans aucune des deux features client, `apply` est l'identité — `self` n'a rien à lire.
     pub(crate) fn apply(&self, capabilities: Capabilities) -> Capabilities {
         // Ombres successives plutôt qu'un `mut` : sans aucune sous-feature le corps est
         // l'identité, et un `mut` jamais muté avertirait sous `lymaille` seul.
-        #[cfg(feature = "lymaille-prometheus")]
+        #[cfg(feature = "prometheus")]
         let capabilities = if let Some((client, _)) = self.prometheus.as_ref() {
             capabilities.with_prometheus(client.clone())
         } else {
             capabilities
         };
-        #[cfg(feature = "lymaille-loki")]
+        #[cfg(feature = "loki")]
         let capabilities = if let Some((client, _)) = self.loki.as_ref() {
             capabilities.with_loki(client.clone())
         } else {
@@ -117,11 +113,7 @@ impl UpstreamModules {
     /// Les noms des modules amont dont la politique vaut [`HostAccess::AdminOnly`], dans l'ordre
     /// `feeds`, `loki`, `prometheus`, sans doublon. Lue par l'assemblage pour augmenter la liste
     /// réservée de `check_grants`, comme `HostModules::admin_only_names()`.
-    #[cfg(not(any(
-        feature = "lymaille-prometheus",
-        feature = "lymaille-loki",
-        feature = "lymaille-feeds"
-    )))]
+    #[cfg(not(any(feature = "prometheus", feature = "loki", feature = "lymaille-feeds")))]
     #[allow(clippy::unused_self)] // ./upstream.sdd `Must` : cette variante n'existe que sans aucune des trois sous-features — la liste est vide, `self` n'a rien à lire.
     pub(crate) fn reserved_names(&self) -> Vec<&'static str> {
         // Sans aucune des trois sous-features, la liste réservée est vide (identité de la
@@ -132,18 +124,14 @@ impl UpstreamModules {
     /// Les noms des modules amont dont la politique vaut [`HostAccess::AdminOnly`], dans l'ordre
     /// `feeds`, `loki`, `prometheus`, sans doublon. Lue par l'assemblage pour augmenter la liste
     /// réservée de `check_grants`, comme `HostModules::admin_only_names()`.
-    #[cfg(any(
-        feature = "lymaille-prometheus",
-        feature = "lymaille-loki",
-        feature = "lymaille-feeds"
-    ))]
+    #[cfg(any(feature = "prometheus", feature = "loki", feature = "lymaille-feeds"))]
     pub(crate) fn reserved_names(&self) -> Vec<&'static str> {
         let mut names: Vec<&'static str> = Vec::new();
         #[cfg(feature = "lymaille-feeds")]
         if self.feeds_access.unwrap_or(HostAccess::AdminOnly) == HostAccess::AdminOnly {
             names.push("feeds");
         }
-        #[cfg(feature = "lymaille-loki")]
+        #[cfg(feature = "loki")]
         if self
             .loki
             .as_ref()
@@ -151,7 +139,7 @@ impl UpstreamModules {
         {
             names.push("loki");
         }
-        #[cfg(feature = "lymaille-prometheus")]
+        #[cfg(feature = "prometheus")]
         if self
             .prometheus
             .as_ref()
@@ -165,11 +153,7 @@ impl UpstreamModules {
 
 /// `Debug` manuel : seulement les noms des modules présents et leur politique — le `Debug` d'un
 /// `QueryClient` imprimerait son `base_url`, le client n'est donc jamais formaté.
-#[cfg(not(any(
-    feature = "lymaille-prometheus",
-    feature = "lymaille-loki",
-    feature = "lymaille-feeds"
-)))]
+#[cfg(not(any(feature = "prometheus", feature = "loki", feature = "lymaille-feeds")))]
 impl fmt::Debug for UpstreamModules {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // Sans aucune sous-feature, la struct ne porte rien à montrer.
@@ -179,11 +163,7 @@ impl fmt::Debug for UpstreamModules {
 
 /// `Debug` manuel : seulement les noms des modules présents et leur politique — le `Debug` d'un
 /// `QueryClient` imprimerait son `base_url`, le client n'est donc jamais formaté.
-#[cfg(any(
-    feature = "lymaille-prometheus",
-    feature = "lymaille-loki",
-    feature = "lymaille-feeds"
-))]
+#[cfg(any(feature = "prometheus", feature = "loki", feature = "lymaille-feeds"))]
 impl fmt::Debug for UpstreamModules {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut shown = f.debug_struct("UpstreamModules");
@@ -191,11 +171,11 @@ impl fmt::Debug for UpstreamModules {
         {
             shown.field("feeds", &self.feeds_access.unwrap_or(HostAccess::AdminOnly));
         }
-        #[cfg(feature = "lymaille-loki")]
+        #[cfg(feature = "loki")]
         if let Some((_, access)) = self.loki.as_ref() {
             shown.field("loki", access);
         }
-        #[cfg(feature = "lymaille-prometheus")]
+        #[cfg(feature = "prometheus")]
         if let Some((_, access)) = self.prometheus.as_ref() {
             shown.field("prometheus", access);
         }
@@ -207,18 +187,14 @@ impl fmt::Debug for UpstreamModules {
 mod tests {
     use super::UpstreamModules;
     // Même `any` que les champs de la struct : sans sous-feature, aucun test ne nomme `HostAccess`.
-    #[cfg(any(
-        feature = "lymaille-prometheus",
-        feature = "lymaille-loki",
-        feature = "lymaille-feeds"
-    ))]
+    #[cfg(any(feature = "prometheus", feature = "loki", feature = "lymaille-feeds"))]
     use crate::lymaille::host_module::HostAccess;
     use ::lymaille::Capabilities;
 
     /// Un `vynil_core::query_client::QueryClient` de style hôte : URL et jeton porteur, rien de
     /// lu du processus, aucune connexion (le client ne fait que valider sa configuration) — même
     /// construction que les tests de `lymaille` (`src/scratchpad/capabilities.rs`).
-    #[cfg(any(feature = "lymaille-prometheus", feature = "lymaille-loki"))]
+    #[cfg(any(feature = "prometheus", feature = "loki"))]
     fn query_client(base_url: &str, token: &str) -> vynil_core::query_client::QueryClient {
         use vynil_core::query_client::{QueryAuth, QueryClient, QueryClientConfig};
         let config = QueryClientConfig {
@@ -250,7 +226,7 @@ mod tests {
     /// Scenario « un client prometheus entre au registre sous la politique de l'hôte » : le
     /// registre contient le module `prometheus` et, sous [`HostAccess::Authenticated`],
     /// `reserved_names()` ne le contient pas.
-    #[cfg(feature = "lymaille-prometheus")]
+    #[cfg(feature = "prometheus")]
     #[test]
     fn un_client_prometheus_entre_au_registre_sous_la_politique_de_lhote() {
         let upstream = UpstreamModules::default().with_prometheus(
@@ -270,7 +246,7 @@ mod tests {
 
     /// Scenario « prometheus `AdminOnly` est réservé » : la liste contient `"prometheus"`
     /// (politique [`HostAccess::AdminOnly`]).
-    #[cfg(feature = "lymaille-prometheus")]
+    #[cfg(feature = "prometheus")]
     #[test]
     fn prometheus_admin_only_est_reserve() {
         let upstream = UpstreamModules::default().with_prometheus(
@@ -286,7 +262,7 @@ mod tests {
 
     /// Scenario « loki suit la même règle » : le registre contient `loki` dans les deux cas,
     /// `reserved_names()` ne le contient que sous [`HostAccess::AdminOnly`].
-    #[cfg(feature = "lymaille-loki")]
+    #[cfg(feature = "loki")]
     #[test]
     fn loki_suit_la_meme_regle() {
         let admin = UpstreamModules::default().with_loki(
@@ -334,7 +310,7 @@ mod tests {
     /// Scenario « un second appel remplace le premier » : le registre ne porte qu'un module
     /// `prometheus` (celui du second client, sans erreur) et `reserved_names()` ne le contient
     /// pas — la politique retenue est celle du second appel.
-    #[cfg(feature = "lymaille-prometheus")]
+    #[cfg(feature = "prometheus")]
     #[test]
     fn un_second_appel_remplace_le_premier() {
         let client_a = query_client("https://prom-a.example", "token-a");
@@ -369,7 +345,7 @@ mod tests {
 
     /// Scenario « le Debug ne révèle ni URL ni jeton » : le texte contient `prometheus` et la
     /// politique, mais ni l'URL ni le jeton du client.
-    #[cfg(feature = "lymaille-prometheus")]
+    #[cfg(feature = "prometheus")]
     #[test]
     fn le_debug_ne_revele_ni_url_ni_jeton() {
         let upstream = UpstreamModules::default().with_prometheus(
@@ -388,11 +364,7 @@ mod tests {
     }
 
     /// Scenario « la liste réservée est triée et sans doublon » (les trois sous-features compilées).
-    #[cfg(all(
-        feature = "lymaille-prometheus",
-        feature = "lymaille-loki",
-        feature = "lymaille-feeds"
-    ))]
+    #[cfg(all(feature = "prometheus", feature = "loki", feature = "lymaille-feeds"))]
     #[test]
     fn la_liste_reservee_est_triee_sans_doublon() {
         let upstream = UpstreamModules::default()

@@ -154,6 +154,10 @@
     )
 )]
 
+// `prometheus`, `loki` et `diag` demandées seules ne font que relayer `vynil-core` à l'hôte (DSD `lymaille` `DEC-38`).
+#[cfg(any(feature = "prometheus", feature = "loki", feature = "diag"))]
+use vynil_core as _;
+
 /// Authentification OIDC, cookies de session, tokens API et extracteurs axum.
 ///
 /// Point d'entrée principal : [`auth::MiryadAuthState`] + [`auth::auth_router`].
