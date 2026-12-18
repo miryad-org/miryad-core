@@ -115,7 +115,7 @@ subtle = { version = "2", optional = true }
 # (`Depends on: @getrandom` de src/lymaille/chat/link.sdd) ; version 0.3.4 déjà au graphe
 # (lymaille → jsonschema → ahash). `sha2` n'est pas ajouté ici : `db` (impliquée par `lymaille`)
 # active déjà `dep:sha2` (`src/lymaille/mod.sdd`, amendement lot 2).
-getrandom = { version = "0.3", optional = true }
+getrandom = { version = "0.4", optional = true }
 
 # Comparaison de versions supérieures du chemin de publication du catalogue
 # (`Depends on: @semver` de src/lymaille/store/publish.sdd, issue #73) ; 1.0.x déjà au graphe
