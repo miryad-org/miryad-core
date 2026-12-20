@@ -67,9 +67,13 @@ enum Failure {
     NotFound,
     /// `RestError::Forbidden` délégué — l'oracle d'existence de `rest::core` est préservé.
     Forbidden,
-    /// Corps de script refusé par la conversion en `E::Model` : champ inconnu, type invalide ou
-    /// forme non-objet (amendement lot 2).
+    /// Corps de script refusé par la conversion en `E::Model` : forme non-objet ou erreur serde
+    /// sans chemin exploitable (amendement lot 2).
     InvalidBody,
+    /// Champ absent de l'IR ou erreur serde `unknown field` : le chemin est rendu entre backticks.
+    UnknownField(String),
+    /// Autre erreur de forme serde avec un chemin de champ exploitable.
+    InvalidFieldShape(String),
     /// Violation de contrainte d'unicité en création, sans correspondance trouvée en relecture
     /// (amendement lot 2, fenêtre de crash).
     Conflict,
@@ -122,6 +126,10 @@ impl Failure {
             Self::NotFound => "not found".to_string(),
             Self::Forbidden => "forbidden".to_string(),
             Self::InvalidBody => "invalid body".to_string(),
+            Self::UnknownField(field) => format!("invalid body: unknown field `{field}`"),
+            Self::InvalidFieldShape(field) => {
+                format!("invalid body: field `{field}` has the wrong shape")
+            }
             // `UniqueViolation` est un marqueur de contrôle rattrapé par la relecture ; si elle
             // atteignait le script, le `conflict` est le seul rendu honnête.
             Self::Conflict | Self::UniqueViolation => "conflict".to_string(),
@@ -326,21 +334,41 @@ trait Writer: Send + Sync {
 
 struct WriterImpl<E>(std::marker::PhantomData<E>);
 
-/// Corps Rhai (déjà en JSON) converti en `E::Model` : un champ inconnu des champs de
-/// `resource_ir::<E>()` ou un type invalide au sens serde est `invalid body` — le texte serde
-/// part en trace, jamais au script.
+/// Corps Rhai (déjà en JSON) converti en `E::Model` : un champ absent de l'IR ou une erreur serde
+/// `unknown field` nomme le chemin entre backticks ; une autre erreur de forme nomme son chemin,
+/// sans valeur ni texte serde au script. Le détail serde part en trace.
 fn model_from_json<E: RestEntity>(body: &JsonValue) -> Result<E::Model, Failure> {
     let Some(object) = body.as_object() else {
         return Err(Failure::InvalidBody);
     };
     let ir = resource_ir::<E>();
-    if !object
+    if let Some(key) = object
         .keys()
-        .all(|key| ir.fields.iter().any(|field| &field.name == key))
+        .find(|key| !ir.fields.iter().any(|field| &field.name == *key))
     {
-        return Err(Failure::InvalidBody);
+        return Err(Failure::logged(
+            format!("unknown field `{key}`"),
+            Failure::UnknownField(key.clone()),
+        ));
     }
-    serde_json::from_value(body.clone()).map_err(|err| Failure::logged(err, Failure::InvalidBody))
+    serde_path_to_error::deserialize(body.clone()).map_err(|err| {
+        let path = err.path().to_string();
+        let unknown_field = err.inner().to_string().starts_with("unknown field");
+        let path_is_usable = path != "."
+            && !path.is_empty()
+            && err
+                .path()
+                .iter()
+                .all(|segment| !matches!(segment, serde_path_to_error::Segment::Unknown));
+        let failure = if !path_is_usable {
+            Failure::InvalidBody
+        } else if unknown_field {
+            Failure::UnknownField(path)
+        } else {
+            Failure::InvalidFieldShape(path)
+        };
+        Failure::logged(err, failure)
+    })
 }
 
 /// Nom de champ de la clé primaire (la comparaison de relecture l'ignore : la PK est retirée du

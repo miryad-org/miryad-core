@@ -60,6 +60,8 @@ rustls-pki-types = "1"
 cookie = { version = "0.18", features = ["private"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.157"
+# Chemin du champ fautif dans les corps Rhai (`src/lymaille/resource_module.sdd`, issue #143).
+serde_path_to_error = { version = "0.1", optional = true }
 async-trait = "0.1"
 thiserror = "2"
 tracing = "0.1"
@@ -156,7 +158,7 @@ matrix = ["db", "dep:matrix-sdk", "dep:matrix-sdk-crypto", "dep:matrix-sdk-store
 # `Depends on: @uuid` de `src/lymaille/interactive/manager.sdd`. `dep:subtle` et `dep:getrandom`
 # (amendement lot 2) : annuaire Matrix du pont — `Depends on` de `src/lymaille/chat/link.sdd` ;
 # `sha2` arrive par `db` (impliquée), `futures` et `uuid` sont déjà listés.
-lymaille = ["db", "dep:lymaille", "dep:rustls", "dep:zeroize", "dep:tokio", "dep:vynil-core", "dep:rhai", "dep:chrono", "dep:ts-rs", "dep:uuid", "dep:futures", "dep:subtle", "dep:getrandom", "dep:semver"]
+lymaille = ["db", "dep:lymaille", "dep:rustls", "dep:zeroize", "dep:tokio", "dep:vynil-core", "dep:rhai", "dep:chrono", "dep:ts-rs", "dep:uuid", "dep:futures", "dep:subtle", "dep:getrandom", "dep:semver", "dep:serde_path_to_error"]
 # Portes PostgreSQL du module `lymaille` (src/lymaille/mod.sdd, amendement #81 du 2026-11-14) :
 # seule combinaison qui met `sqlx-postgres` dans le graphe de compilation ; hors `default`.
 lymaille-pg = ["lymaille", "sea-orm/sqlx-postgres"]

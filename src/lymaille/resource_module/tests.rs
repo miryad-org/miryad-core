@@ -244,6 +244,106 @@ mod unique_res {
     }
 }
 
+/// Entité de test dont le champ `parent` est désérialisé par une structure imbriquée qui refuse
+/// les champs inconnus — fixture du Scenario #143 « un champ inconnu serde est localisé ».
+mod nested_unknown_res {
+    use super::*;
+
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Nested {
+        pub known: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Serialize, DeriveEntityModel)]
+    #[sea_orm(table_name = "llm_nested_unknown")]
+    pub struct Model {
+        #[sea_orm(primary_key)]
+        pub id: i32,
+        pub parent: Json,
+    }
+
+    #[derive(Deserialize)]
+    struct WireModel {
+        id: i32,
+        parent: Nested,
+    }
+
+    impl<'de> Deserialize<'de> for Model {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            let wire = WireModel::deserialize(deserializer)?;
+            let parent = serde_json::to_value(wire.parent).map_err(serde::de::Error::custom)?;
+            Ok(Self { id: wire.id, parent })
+        }
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+
+    impl MiryadResource for Entity {
+        fn resource_name() -> &'static str {
+            "nested_unknown_res"
+        }
+        fn read_policy() -> AccessPolicy {
+            AccessPolicy::Public
+        }
+        fn write_policy() -> AccessPolicy {
+            AccessPolicy::Public
+        }
+        fn owner_column() -> Option<Column> {
+            None
+        }
+    }
+}
+
+/// Entité de test dont le désérialiseur racine échoue sans consulter un champ — fixture du
+/// Scenario #143 « une erreur serde sans chemin reste générique ».
+mod root_error_res {
+    use super::*;
+
+    #[derive(Clone, Debug, PartialEq, Serialize, DeriveEntityModel)]
+    #[sea_orm(table_name = "llm_root_error")]
+    pub struct Model {
+        #[sea_orm(primary_key)]
+        pub id: i32,
+        pub title: String,
+    }
+
+    impl<'de> Deserialize<'de> for Model {
+        fn deserialize<D>(_deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            Err(serde::de::Error::custom("root failure"))
+        }
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+
+    impl MiryadResource for Entity {
+        fn resource_name() -> &'static str {
+            "root_error_res"
+        }
+        fn read_policy() -> AccessPolicy {
+            AccessPolicy::Public
+        }
+        fn write_policy() -> AccessPolicy {
+            AccessPolicy::Public
+        }
+        fn owner_column() -> Option<Column> {
+            None
+        }
+    }
+}
+
 /// Base migrée (`miryad_users` comprise, exigée par la chaîne déléguée ; sous `lymaille`, la
 /// migration `m20261104_000001` pose aussi la table du journal) — `./test_pg.sdd`, case W5 :
 /// SQLite mémoire ou schéma neuf du banc selon `MIRYAD_TEST_PG_URL`.
@@ -998,9 +1098,9 @@ async fn journaled_updates_and_deletes_replay_their_result() {
     );
 }
 
-// ——— Scenario : « un corps inconnu est refusé » ———
+// ——— Scenario #143 : « un corps inconnu est refusé » ———
 #[tokio::test(flavor = "multi_thread")]
-async fn un_corps_inconnu_donne_invalid_body() {
+async fn un_corps_inconnu_donne_unknown_field_localise() {
     let db = migrated_db().await;
     create_entity_table(&db, public_res::Entity).await;
     crate::users::resolve_user(&db, "alice", None)
@@ -1011,8 +1111,8 @@ async fn un_corps_inconnu_donne_invalid_body() {
     let message =
         error_text(engine.eval::<Dynamic>(r#"resources::create("public_res", #{ champ_inconnu: 1 })"#));
     assert_eq!(
-        message, "invalid body",
-        "un champ absent de l'IR est refusé avant toute écriture, sans texte serde au script"
+        message, "invalid body: unknown field `champ_inconnu`",
+        "le champ inconnu est nommé entre backticks, sans texte serde au script"
     );
     assert_eq!(
         public_res::Entity::find()
@@ -1022,6 +1122,111 @@ async fn un_corps_inconnu_donne_invalid_body() {
             .len(),
         0,
         "aucune ligne n'est créée par le refus"
+    );
+}
+
+// ——— Scenario #143 : « une forme de champ invalide est localisée » ———
+#[tokio::test(flavor = "multi_thread")]
+async fn une_forme_de_champ_invalide_est_localisee() {
+    let db = migrated_db().await;
+    create_entity_table(&db, public_res::Entity).await;
+    crate::users::resolve_user(&db, "alice", None)
+        .await
+        .expect("le compte local d'alice");
+    let engine = engine(public_and_secret_readers(), db.clone(), "alice");
+
+    let message = error_text(engine.eval::<Dynamic>(r#"resources::create("public_res", #{ title: 1 })"#));
+    assert_eq!(
+        message, "invalid body: field `title` has the wrong shape",
+        "le chemin du champ fautif est rendu entre backticks"
+    );
+    assert!(
+        !message.contains('1'),
+        "la valeur du corps ne doit jamais apparaître au script : {message}"
+    );
+    assert!(
+        !message.contains("invalid type"),
+        "le texte serde ne doit jamais apparaître au script : {message}"
+    );
+    assert_eq!(
+        public_res::Entity::find()
+            .all(&db)
+            .await
+            .expect("la table public est lisible")
+            .len(),
+        0,
+        "aucune ligne n'est créée par le refus"
+    );
+}
+
+// ——— Scenario #143 : « un corps non-objet garde le message général » ———
+#[tokio::test(flavor = "multi_thread")]
+async fn un_corps_non_objet_garde_invalid_body() {
+    let db = migrated_db().await;
+    create_entity_table(&db, public_res::Entity).await;
+
+    let error = model_from_json::<public_res::Entity>(&JsonValue::from(1))
+        .expect_err("un corps non-objet est refusé");
+    assert_eq!(error.message(), "invalid body");
+    assert_eq!(
+        public_res::Entity::find()
+            .all(&db)
+            .await
+            .expect("la table public est lisible")
+            .len(),
+        0,
+        "aucune ligne n'est créée par le refus"
+    );
+}
+
+// ——— Scenario #143 : « un champ inconnu serde est localisé » ———
+#[test]
+fn un_champ_inconnu_serde_imbrique_est_localise() {
+    let error = model_from_json::<nested_unknown_res::Entity>(&serde_json::json!({
+        "id": 0,
+        "parent": { "enfant": "valeur-secrete" }
+    }))
+    .expect_err("la clé inconnue dans la structure imbriquée est refusée");
+    let message = error.message();
+    assert_eq!(
+        message, "invalid body: unknown field `parent.enfant`",
+        "le chemin complet du champ inconnu est rendu entre backticks"
+    );
+    assert!(
+        !message.contains("valeur-secrete"),
+        "la valeur du corps ne doit jamais apparaître au script : {message}"
+    );
+    assert!(
+        !message.contains("expected"),
+        "le texte serde ne doit jamais apparaître au script : {message}"
+    );
+    assert!(
+        !message.contains("unknown field `enfant`"),
+        "seul le chemin localisé est rendu, pas le détail serde : {message}"
+    );
+}
+
+// ——— Scenario #143 : « une erreur serde sans chemin reste générique » ———
+#[test]
+fn une_erreur_serde_sans_chemin_reste_generique() {
+    let error = model_from_json::<root_error_res::Entity>(&serde_json::json!({
+        "id": 0,
+        "title": "valeur-racine-secrete"
+    }))
+    .expect_err("le désérialiseur racine doit échouer sans segment de champ");
+    let message = error.message();
+    assert_eq!(message, "invalid body");
+    assert!(
+        !message.contains("valeur-racine-secrete"),
+        "la valeur du corps ne doit jamais apparaître au script : {message}"
+    );
+    assert!(
+        !message.contains("root failure"),
+        "le texte serde ne doit jamais apparaître au script : {message}"
+    );
+    assert!(
+        !message.contains("expected"),
+        "aucun détail de forme serde n'est rendu au script : {message}"
     );
 }
 

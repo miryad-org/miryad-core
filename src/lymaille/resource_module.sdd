@@ -12,6 +12,10 @@ Purpose:
 Owns:
   ./resource_module.rs
 
+Can modify:
+  /Cargo.toml: dépendance optionnelle @serde_path_to_error pour l'issue #143
+  /Cargo.lock: verrouillage de cette dépendance optionnelle pour l'issue #143
+
 References:
   /dsd/miryad-core/lymaille.md — `FR-2`, `FR-4`, `DEC-3`, `DEC-15`, `OI-6`, `AC-3`
   ../mcp/registry.sdd — précédent : registre type-érasé `BTreeMap<&'static str, Box<dyn …>>` et délégation à `rest::core`
@@ -49,7 +53,10 @@ Must:
     Registre : `ResourceReaders` devient `ResourceRegistry` (alias `ResourceReaders` conservé, `#[deprecated]`) ; `register::<E>()` enregistre la lecture
       et l'écriture d'une entité ; `register_read_only::<E>()` n'enregistre que la lecture. Chaque écriture délègue à `rest::core::{create, update, delete}`
       (mêmes `write_policy`, `owner_column`, hooks que REST et MCP, **sans décision d'accès propre**), principal reconstruit à chaque appel, corps
-      `Map` Rhai converti en JSON puis en `E::Model` (champ inconnu ou type invalide → `invalid body`).
+      `Map` Rhai converti en JSON puis en @E::Model. Une clé absente de @resource_ir ou une erreur serde `unknown field` rend
+      `invalid body: unknown field <X>` où `<X>` est la clé ou le chemin du champ, entouré de backticks dans le message ; toute autre
+      erreur de forme serde rend `invalid body: field <X> has the wrong shape` avec le même chemin, sans valeur ni texte serde au script. Un corps non-objet,
+      ou une erreur serde sans chemin exploitable, rend `invalid body`.
     `pub fn resources_module(registry, db, subject, scope: Option<WriteScope>) -> rhai::Module` ; `scope = None` : session interactive, pas de
       journal ; `scope = Some(WriteScope { run_key, step_key })` : step batch, **idempotence** par ../store/write_journal.sdd.
     Fonctions ajoutées : `create(resource, body) -> Map`, `update(resource, id, body) -> Map`, `delete(resource, id) -> Map` (`#{ deleted: true }`).
@@ -74,6 +81,7 @@ Must:
     Une recherche ne consomme aucun crédit d'écriture.
 
 Must not:
+  Rendre le texte serde ou une valeur du corps au script ; conserver `invalid body` pour un corps non-objet ou une erreur sans chemin exploitable.
   Exposer une écriture qui ne passe pas par `rest::core` ; décider d'un accès par une règle propre au lieu de déléguer à `rest::core` ;
     mettre un principal en cache entre deux appels ; inclure le contenu d'une ligne dans un message d'erreur ou une trace.
   Enregistrer par défaut les tables internes de `lymaille` (`sessions`, `memories`…) : elles n'ont pas d'entité.
@@ -133,6 +141,9 @@ Tasks:
       [?] Option non-Map hors `#{}` : message « function not found » de Rhai, pas
           `invalid arguments` — le « type faux » est lu comme valeur fautive dans la
           carte. Choix provisoire : cette lecture, non testée hors ce cadre.
+
+  [x] #143 Distinguer champ inconnu et mauvaise forme dans @model_from_json : ajouter @serde_path_to_error en dépendance optionnelle lymaille dans /Cargo.toml et /Cargo.lock, convertir les Scenarios en tests nommés d'abord, puis implémenter le minimum dans ./resource_module.rs.
+    Validé 2026-12-20 (synthèse Claude PASS en deux passes : cinq Scenarios #143 couverts, tests complet/défaut, clippy des profils et cargo hack, fmt et specdd lint verts ; batterie complète du lot restante).
 
 Done when:
   Les `Scenario` sont verts sous `lymaille` ; la spec est relue et approuvée avant ./resource_module.rs.
@@ -200,7 +211,7 @@ Scenario: describe indique writable
 Scenario: un corps inconnu est refusé
   Given une ressource en écriture
   When le script appelle `create("res", #{ champ_inconnu: 1 })`
-  Then l'erreur est `invalid body` et aucune ligne n'est créée
+  Then l'erreur est `invalid body: unknown field <champ_inconnu>` (champ entre backticks dans le message) et aucune ligne n'est créée
 
 Scenario: une écriture batch sans subject échoue
   Given un `WriteScope` dont le déclencheur n'a pas de `subject`
@@ -216,3 +227,23 @@ Scenario: les refus de recherche sont fixes
   Given une ressource sans recherche et une ressource `AdminOnly` avec
   When un non-admin cherche dans chacune, dans une inconnue, puis avec l'option `offset`
   Then `unknown resource: …`, `forbidden`, `unknown resource: …`, `invalid arguments`
+
+Scenario: une forme de champ invalide est localisée (issue #143)
+  Given une ressource en écriture dont `title` est une chaîne
+  When le script appelle `create("res", #{ title: 1 })`
+  Then l'erreur est `invalid body: field <title> has the wrong shape` (champ entre backticks dans le message), sans la valeur `1`, et aucune ligne n'est créée
+
+Scenario: un corps non-objet garde le message général (issue #143)
+  Given un corps JSON non-objet
+  When @model_from_json est appelé pour une entité enregistrée
+  Then l'erreur est `invalid body` et aucune ligne n'est créée
+
+Scenario: un champ inconnu serde est localisé (issue #143)
+  Given une entité dont un champ imbriqué est une structure qui refuse les champs inconnus
+  When @model_from_json reçoit une clé inconnue dans cette structure imbriquée
+  Then l'erreur est `invalid body: unknown field <parent.enfant>` (chemin entre backticks dans le message), sans valeur ni texte serde au script
+
+Scenario: une erreur serde sans chemin reste générique (issue #143)
+  Given une entité dont le désérialiseur échoue à la racine sans segment de champ
+  When @model_from_json est appelé
+  Then l'erreur est `invalid body` et aucun texte serde n'est rendu au script
