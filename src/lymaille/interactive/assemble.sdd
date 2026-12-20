@@ -12,6 +12,11 @@ Purpose:
 Owns:
   ./assemble.rs
 
+Can modify:
+  ../chat/bridge/tests.rs: fixtures cfg(test) de @DynInference pour l'issue #147
+  ../http/routes/fix.rs: fixtures cfg(test) de @DynInference pour l'issue #147
+  ./manager/tests.rs: fixtures cfg(test) de @DynInference pour l'issue #147
+
 References:
   /dsd/miryad-core/lymaille.md — `FR-4`, `FR-9`, `FR-11`, `DEC-2`, `DEC-16`, `DEC-20`, `DEC-24`, `AC-8`, `AC-12`
   ../natives.sdd — `memory_modules`, `register_modules`, `SessionSkills`, `MEMORY_MODULE_NAMES`
@@ -95,7 +100,10 @@ Must:
   **Amendement 2026-12-13 (issue #124)** : un échec d'assemblage rend avec l'erreur **l'étape** qui l'a produit (type interne `pub(crate)`), lue par
     ./manager.sdd ; les fonctions publiques continuent de rendre `LymailleError`.
 
+  **Issue #147** : @DynInference expose @stream_dyn, qui délègue à @InferenceProvider::stream du provider sous-jacent ; @DynProvider implémente @InferenceProvider::stream par cet adaptateur. Les fragments sont transmis séparément, dans l'ordre d'émission, et la réponse ou l'erreur du provider est retournée sans transformation. @complete reste inchangé.
+
 Must not:
+  Ne pas grouper les fragments ni ajouter de fragment de synthèse dans @DynProvider ; ne pas modifier @complete.
   Monter un client MCP pour une session `Config` ; accorder un module que `check_grants` refuse ; utiliser un brouillon comme version active ;
     lire un contexte d'un autre utilisateur ; garder le jeton hors du tour ; inclure un prompt, un secret ou une URL dans une erreur.
 
@@ -223,6 +231,8 @@ Tasks:
     Validé 2026-12-12 (synthèse validator PASS après un FAIL corrigé — forme tableau d'un toolset non contrôlée à la sauvegarde — : mutations discriminantes, `cargo test` sur les quatre profils, clippy quatre profils, `cargo hack`, `cargo tree`, `specdd lint`, banc PostgreSQL `lymaille::` et `workflow::`).
   [x] Issue #116 : tests d'abord, puis la fonction d'ajout et son emploi ; après ../host.sdd. Validé 2026-12-14 (validator PASS, batterie complète et banc PostgreSQL).
   [x] Issue #124 : l'étape portée par l'erreur interne ; tests d'abord. Validé 2026-12-14 (validator PASS, batterie complète et banc PostgreSQL).
+  [x] #147 Déléguer @InferenceProvider::stream dans @DynProvider : convertir les deux Scenarios en tests nommés, les faire échouer pour le comportement manquant, puis implémenter le minimum dans ./assemble.rs et les fixtures cfg(test) listées dans Can modify.
+    Validé 2026-12-20 (synthèse Claude PASS : tests #147 et batterie de case verts ; rouge initial mesuré par implementer ; batterie complète du lot restante).
 
 Done when:
   Les `Scenario` sont verts sous `lymaille` ; la spec est relue et approuvée avant ./assemble.rs.
@@ -580,3 +590,15 @@ Scenario: un toolset ajouté reste soumis aux droits
   Given un toolset privé d'un non-admin dépendant de `host`, ajouté par l'hôte
   When un tour est assemblé
   Then il est refusé comme s'il était listé par le contexte
+
+Scenario: le stream délègue les fragments du provider (issue #147)
+  Given un provider factice qui émet `alpha`, `beta` puis `gamma` via @InferenceProvider::stream
+  When @DynProvider::stream est appelé sur l'adaptateur de la session
+  Then les callbacks reçoivent `alpha`, `beta` puis `gamma` séparément et dans cet ordre
+  And la réponse complète du provider est retournée sans transformation
+
+Scenario: une erreur du stream est propagée (issue #147)
+  Given un provider factice qui renvoie une @InferenceError sans émettre de fragment
+  When @DynProvider::stream est appelé
+  Then la même @InferenceError est rendue
+  And aucun callback n'est invoqué

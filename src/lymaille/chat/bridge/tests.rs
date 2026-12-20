@@ -192,6 +192,14 @@ impl DynInference for HangInference {
             }
         })
     }
+
+    fn stream_dyn<'a>(
+        &'a self,
+        request: ::lymaille::InferenceRequest,
+        _fragments: &'a mut (dyn FnMut(&str) + Send + 'a),
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<InferenceResponse, InferenceError>> + Send + 'a>> {
+        self.complete_dyn(request)
+    }
 }
 
 pub struct NoMcp;
