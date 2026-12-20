@@ -21,6 +21,15 @@ Purpose:
 Owns:
   ./subagent_step.rs
 
+Can modify:
+  ./subagent_step/tests.rs: fixtures cfg(test) de @DynInference pour l'issue #147
+  ../lymaille/driver/launcher.rs: fixtures cfg(test) de @DynInference pour l'issue #147
+  ../lymaille/driver/sessions.rs: fixtures cfg(test) de @DynInference pour l'issue #147
+  ../lymaille/interactive/assemble/tests.rs: fixtures cfg(test) de @DynInference pour l'issue #147
+  ../lymaille/interactive/manager/tests.rs: fixtures cfg(test) de @DynInference pour l'issue #147
+  ../lymaille/http/routes/fix.rs: fixtures cfg(test) de @DynInference pour l'issue #147
+  ../lymaille/http/sse.rs: module cfg(test) de @DynInference pour l'issue #147
+
 References:
   ./step.sdd — @MiryadWorkflowStep, @StepError, @RunInfo (`trigger`) ; ./template.sdd — rendu de `config` avant `run` ; ./dispatcher.sdd — `ctx.run`, `DEFAULT_LONG_CEILING_SECS`, `LONG_CEILING_MAX_SECS`,
     `recommended_options_for`, `handler_name` ; ../lymaille/host.sdd — @SharedHost ; ../lymaille/mcp_access.sdd — `resolve_role`
@@ -110,7 +119,10 @@ Must:
     ../lymaille/interactive/assemble.sdd et avec les mêmes règles (nom ajouté introuvable ignoré avec avis, droits inchangés). Un run délégué reçoit
     `ContextSource::Given(Option<ToolsetContext>)` : `None` (session parente sans contexte lié) ne consulte jamais l'hôte.
 
+  **Issue #147** : @DynInference expose @stream_dyn, qui délègue à @InferenceProvider::stream du provider sous-jacent ; @DynProvider implémente @InferenceProvider::stream par cet adaptateur. Les fragments sont transmis séparément, dans l'ordre d'émission, et la réponse ou l'erreur du provider est retournée sans transformation. @complete reste inchangé.
+
 Must not:
+  Ne pas grouper les fragments ni ajouter de fragment de synthèse dans @DynProvider ; ne pas modifier @complete.
   Utiliser un principal par défaut, ou le `subject` d'une autre source que `RunInfo::trigger` ; relire le `trigger` depuis `config` ou `inputs`.
   Rendre `retryable: true` après le début du run (étapes 9 à 11).
   Journaliser ou inclure dans une erreur ou une sortie le prompt, la tâche rendue, un secret, un message de session ou une ressource lue.
@@ -230,6 +242,8 @@ Tasks:
   [x] #118 (2026-12-12) : même règle de liste réservée que l'assemblage ; `Scenario` « un step subagent refuse … », test d'abord. Dépend de ../lymaille/identity.sdd.
     Validé 2026-12-12 (synthèse validator PASS après un FAIL corrigé — forme tableau d'un toolset non contrôlée à la sauvegarde — : mutations discriminantes, `cargo test` sur les quatre profils, clippy quatre profils, `cargo hack`, `cargo tree`, `specdd lint`, banc PostgreSQL `lymaille::` et `workflow::`).
   [x] Issue #116 : test d'abord, puis l'ajout ; après ../lymaille/interactive/assemble.sdd. Validé 2026-12-14 (validator PASS, batterie complète et banc PostgreSQL).
+  [x] #147 Déléguer @InferenceProvider::stream dans @DynProvider : convertir les deux Scenarios en tests nommés, les faire échouer pour le comportement manquant, puis implémenter le minimum dans ./subagent_step.rs et les fixtures cfg(test) listées dans Can modify.
+    Validé 2026-12-20 (synthèse Claude PASS : tests #147, cinq profils de tests et clippy, fmt et specdd lint verts ; rouge initial mesuré par implementer).
 
 Done when:
   Les `Scenario` unitaires sont verts sous `all(workflow, lymaille)` et `--all-features` ; les specs de ../lymaille/ sont approuvées avant
@@ -390,3 +404,15 @@ Scenario: un step de workflow voit les toolsets ajoutés pour son propriétaire
   Given un hôte qui ajoute `G_extra` au contexte des sous-agents pour `alice`
   When un run d'`alice` puis un run de `bob` exécutent le même step
   Then seul le sous-agent d'`alice` monte `G_extra`
+
+Scenario: le stream du sous-agent délègue les fragments du provider (issue #147)
+  Given un provider factice qui émet `alpha`, `beta` puis `gamma` via @InferenceProvider::stream
+  When @DynProvider::stream est appelé sur l'adaptateur du step
+  Then les callbacks reçoivent `alpha`, `beta` puis `gamma` séparément et dans cet ordre
+  And la réponse complète du provider est retournée sans transformation
+
+Scenario: une erreur du stream du sous-agent est propagée (issue #147)
+  Given un provider factice qui renvoie une @InferenceError sans émettre de fragment
+  When @DynProvider::stream est appelé
+  Then la même @InferenceError est rendue
+  And aucun callback n'est invoqué

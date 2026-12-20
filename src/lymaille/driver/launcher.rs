@@ -258,6 +258,14 @@ mod tests {
         ) -> Pin<Box<dyn Future<Output = Result<InferenceResponse, InferenceError>> + Send + '_>> {
             Box::pin(std::future::pending::<Result<InferenceResponse, InferenceError>>())
         }
+
+        fn stream_dyn<'a>(
+            &'a self,
+            request: InferenceRequest,
+            _fragments: &'a mut (dyn FnMut(&str) + Send + 'a),
+        ) -> Pin<Box<dyn Future<Output = Result<InferenceResponse, InferenceError>> + Send + 'a>> {
+            self.complete_dyn(request)
+        }
     }
 
     /// Fabrique du Scenario de l'annulation : une inférence qui ne revient jamais.
@@ -288,6 +296,19 @@ mod tests {
                 self.release.notified().await;
                 let inner: Arc<dyn DynInference> = self.provider.clone();
                 inner.complete_dyn(request).await
+            })
+        }
+
+        fn stream_dyn<'a>(
+            &'a self,
+            request: InferenceRequest,
+            fragments: &'a mut (dyn FnMut(&str) + Send + 'a),
+        ) -> Pin<Box<dyn Future<Output = Result<InferenceResponse, InferenceError>> + Send + 'a>> {
+            Box::pin(async move {
+                self.started.notify_one();
+                self.release.notified().await;
+                let inner: Arc<dyn DynInference> = self.provider.clone();
+                inner.stream_dyn(request, fragments).await
             })
         }
     }

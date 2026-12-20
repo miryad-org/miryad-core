@@ -378,6 +378,14 @@ mod tests {
         ) -> Pin<Box<dyn Future<Output = Result<InferenceResponse, InferenceError>> + Send + '_>> {
             Box::pin(std::future::pending())
         }
+
+        fn stream_dyn<'a>(
+            &'a self,
+            request: InferenceRequest,
+            _fragments: &'a mut (dyn FnMut(&str) + Send + 'a),
+        ) -> Pin<Box<dyn Future<Output = Result<InferenceResponse, InferenceError>> + Send + 'a>> {
+            self.complete_dyn(request)
+        }
     }
 
     /// Le pilote d'une entrée : lanceur de session sur le step, registre avec un sous-agent

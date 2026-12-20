@@ -759,6 +759,14 @@ impl crate::workflow::subagent_step::DynInference for JamaisInference {
     ) -> Pin<Box<dyn Future<Output = Result<InferenceResponse, InferenceError>> + Send + '_>> {
         Box::pin(std::future::pending())
     }
+
+    fn stream_dyn<'a>(
+        &'a self,
+        request: InferenceRequest,
+        _fragments: &'a mut (dyn FnMut(&str) + Send + 'a),
+    ) -> Pin<Box<dyn Future<Output = Result<InferenceResponse, InferenceError>> + Send + 'a>> {
+        self.complete_dyn(request)
+    }
 }
 
 /// Fabrique d'inférence du step de la table : une inférence qui ne revient jamais.
@@ -8347,6 +8355,19 @@ impl crate::workflow::subagent_step::DynInference for PorteRun {
             self.release.notified().await;
             let inner: Arc<dyn crate::workflow::subagent_step::DynInference> = self.provider.clone();
             inner.complete_dyn(request).await
+        })
+    }
+
+    fn stream_dyn<'a>(
+        &'a self,
+        request: InferenceRequest,
+        fragments: &'a mut (dyn FnMut(&str) + Send + 'a),
+    ) -> Pin<Box<dyn Future<Output = Result<InferenceResponse, InferenceError>> + Send + 'a>> {
+        Box::pin(async move {
+            self.started.notify_one();
+            self.release.notified().await;
+            let inner: Arc<dyn crate::workflow::subagent_step::DynInference> = self.provider.clone();
+            inner.stream_dyn(request, fragments).await
         })
     }
 }

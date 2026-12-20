@@ -665,6 +665,16 @@ mod tests {
         > {
             Box::pin(std::future::pending())
         }
+
+        fn stream_dyn<'a>(
+            &'a self,
+            request: InferenceRequest,
+            _fragments: &'a mut (dyn FnMut(&str) + Send + 'a),
+        ) -> std::pin::Pin<
+            Box<dyn Future<Output = Result<InferenceResponse, ::lymaille::InferenceError>> + Send + 'a>,
+        > {
+            self.complete_dyn(request)
+        }
     }
 
     /// Fabrique d'inférence du step de la table : une inférence qui ne revient jamais.

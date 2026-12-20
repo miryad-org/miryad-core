@@ -399,6 +399,14 @@ impl DynInference for HangInference {
     ) -> Pin<Box<dyn Future<Output = Result<InferenceResponse, InferenceError>> + Send + '_>> {
         Box::pin(std::future::pending::<Result<InferenceResponse, InferenceError>>())
     }
+
+    fn stream_dyn<'a>(
+        &'a self,
+        request: InferenceRequest,
+        _fragments: &'a mut (dyn FnMut(&str) + Send + 'a),
+    ) -> Pin<Box<dyn Future<Output = Result<InferenceResponse, InferenceError>> + Send + 'a>> {
+        self.complete_dyn(request)
+    }
 }
 
 struct HangFactory;
@@ -4360,5 +4368,96 @@ async fn une_panne_de_lhote_echoue_le_step() {
     assert!(
         provider.requests().is_empty(),
         "aucune inférence : le step échoue avant tout tour"
+    );
+}
+
+/// Requête minimale pour les Scenarios #147 : le provider factice ne lit que le fragment et la réponse.
+fn request_pour_stream() -> InferenceRequest {
+    let profile = ModelProfile::new("qwen".to_owned(), "local".to_owned(), "qwen-test".to_owned())
+        .with_context_size(262_144)
+        .resolve(None)
+        .expect("le profil de test se resout");
+    InferenceRequest::new(
+        profile,
+        String::new(),
+        vec![::lymaille::Message::user("bonjour".to_owned())],
+        Vec::new(),
+        vec![None],
+    )
+}
+
+/// Provider dont `complete` doit rester inutilisé : seul `stream` renvoie l'erreur du Scenario #147.
+struct StreamErrorProvider;
+
+impl ::lymaille::InferenceProvider for StreamErrorProvider {
+    fn complete(
+        &self,
+        _request: InferenceRequest,
+    ) -> impl Future<Output = Result<InferenceResponse, InferenceError>> + Send {
+        std::future::ready(Ok(final_text("complete ne doit pas etre appele")))
+    }
+
+    fn stream<F>(
+        &self,
+        _request: InferenceRequest,
+        _fragments: F,
+    ) -> impl Future<Output = Result<InferenceResponse, InferenceError>> + Send
+    where
+        F: FnMut(&str) + Send,
+    {
+        std::future::ready(Err(InferenceError::new(
+            ::lymaille::ErrorClass::ContextOverflow,
+            "erreur de stream factice".to_owned(),
+        )))
+    }
+}
+
+/// Scenario « le stream du sous-agent délègue les fragments du provider » (issue #147).
+#[tokio::test]
+async fn le_stream_delegue_les_fragments_du_provider() {
+    let response = final_text("alpha beta gamma");
+    let inner: Arc<dyn DynInference> = Arc::new(
+        ScriptedProvider::new(vec![Ok(response.clone())]).with_fragments(vec![vec![
+            "alpha".to_owned(),
+            "beta".to_owned(),
+            "gamma".to_owned(),
+        ]]),
+    );
+    let provider = DynProvider(inner);
+    let mut fragments = Vec::new();
+    let result = ::lymaille::InferenceProvider::stream(&provider, request_pour_stream(), |fragment| {
+        fragments.push(fragment.to_owned());
+    })
+    .await;
+
+    assert_eq!(
+        fragments,
+        vec!["alpha", "beta", "gamma"],
+        "les fragments sont transmis separement et dans leur ordre d'emission"
+    );
+    assert_eq!(
+        result.expect("la reponse du provider est retournee"),
+        response,
+        "la reponse complete est retournee sans transformation"
+    );
+}
+
+/// Scenario « une erreur du stream du sous-agent est propagee » (issue #147).
+#[tokio::test]
+async fn une_erreur_du_stream_est_propagee() {
+    let inner: Arc<dyn DynInference> = Arc::new(StreamErrorProvider);
+    let provider = DynProvider(inner);
+    let mut fragments = Vec::new();
+    let result = ::lymaille::InferenceProvider::stream(&provider, request_pour_stream(), |fragment| {
+        fragments.push(fragment.to_owned());
+    })
+    .await;
+    let error = result.expect_err("l'erreur du provider stream est propagee");
+
+    assert_eq!(error.class(), ::lymaille::ErrorClass::ContextOverflow);
+    assert_eq!(error.message(), "erreur de stream factice");
+    assert!(
+        fragments.is_empty(),
+        "aucun callback n'est invoque sur une erreur de stream"
     );
 }

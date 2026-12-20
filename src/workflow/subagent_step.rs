@@ -207,6 +207,12 @@ pub(crate) trait DynInference: Send + Sync {
         &self,
         request: InferenceRequest,
     ) -> Pin<Box<dyn Future<Output = Result<InferenceResponse, InferenceError>> + Send + '_>>;
+
+    fn stream_dyn<'a>(
+        &'a self,
+        request: InferenceRequest,
+        fragments: &'a mut (dyn FnMut(&str) + Send + 'a),
+    ) -> Pin<Box<dyn Future<Output = Result<InferenceResponse, InferenceError>> + Send + 'a>>;
 }
 
 impl<P> DynInference for P
@@ -218,6 +224,14 @@ where
         request: InferenceRequest,
     ) -> Pin<Box<dyn Future<Output = Result<InferenceResponse, InferenceError>> + Send + '_>> {
         Box::pin(self.complete(request))
+    }
+
+    fn stream_dyn<'a>(
+        &'a self,
+        request: InferenceRequest,
+        fragments: &'a mut (dyn FnMut(&str) + Send + 'a),
+    ) -> Pin<Box<dyn Future<Output = Result<InferenceResponse, InferenceError>> + Send + 'a>> {
+        Box::pin(self.stream(request, fragments))
     }
 }
 
@@ -242,6 +256,17 @@ impl InferenceProvider for DynProvider {
         request: InferenceRequest,
     ) -> impl Future<Output = Result<InferenceResponse, InferenceError>> + Send {
         self.0.complete_dyn(request)
+    }
+
+    fn stream<F>(
+        &self,
+        request: InferenceRequest,
+        mut fragments: F,
+    ) -> impl Future<Output = Result<InferenceResponse, InferenceError>> + Send
+    where
+        F: FnMut(&str) + Send,
+    {
+        Box::pin(async move { self.0.stream_dyn(request, &mut fragments).await })
     }
 }
 
