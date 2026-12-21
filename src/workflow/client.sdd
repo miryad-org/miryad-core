@@ -107,6 +107,9 @@ Must:
     `trigger` n'est jamais écrit dans une erreur de ce fichier.
   Injection : `/query` n'a pas de paramètres liés ; chaque identifiant interpolé est validé par une grammaire stricte (`inv_` + alphanumérique) avant la requête, aucun texte libre ne passe.
 
+  **Amendement #148** : le `context` des nouvelles fonctions est une valeur JSON opaque transportée dans @RunInput, jamais lue par les steps ; `None` omet la clé, `Some(@serde_json::Value::Null)` l'écrit `null`. Les fonctions existantes et leurs appels existants ne changent pas la requête.
+  **Amendement #145** : `trigger_run_keyed_with_context` devient `pub` (l'hôte qui lance lui-même les runs d'une liaison de données par `RunLauncher`, ./../triggers/launcher.sdd, doit transmettre la clé de run déterministe telle quelle à l'ingress) et `KeyedRun` devient `pub struct KeyedRun { pub handle: RunHandle, pub already_accepted: bool }` (`Debug` manuel conservé) ; l'un et l'autre sont ré-exportés à plat par ./mod.rs. `trigger_run_keyed` (sans context) reste `pub(crate)`.
+
 Must not:
   Attendre la complétion d'un run dans @client::trigger_run. (Amendement du 2026-11-16 : la lecture de statut,
     exclue à l'origine, est livrée par #80 — `invocation_statuses`, `list_invocations`, `invocation_journal` — sans
@@ -171,6 +174,9 @@ Exposes:
   **Amendement 2026-11-26 (DSD `miryad-core/events#FR-8`)** : `pub async fn trigger_run_named(config, http, dag, vars, trigger, workflow: &str) -> Result<RunHandle, WorkflowError>` — `trigger_run` dont le corps porte `RunInput.workflow` ; nom valide : 1 à 128 octets,
     sans caractère de contrôle (au sens Unicode, `char::is_control` — la règle de portée de ./../events/model.sdd, arbitré 2026-11-27) ni `/`, sinon `InvalidConfig` (`007`) avant toute requête. `pub(crate) fn workflow_name_or_none(name: &str) -> Option<&str>` (le nom s'il est valide). `trigger_run` est inchangée (`workflow` absent). `trigger_run_keyed` prend en dernier
     paramètre `workflow: Option<&str>`, écrit dans `RunInput`. Les liaisons de données passent `workflow_name_or_none` de leur définition, les liaisons internes `None`.
+  **Amendement #148** : `pub async fn trigger_run_with_context(config: &WorkflowConfig, http: &reqwest::Client, dag: &DagSteps, vars: &serde_json::Map<String, serde_json::Value>, trigger: Option<&str>, context: Option<serde_json::Value>) -> Result<RunHandle, WorkflowError>` et `pub async fn trigger_run_named_with_context(config: &WorkflowConfig, http: &reqwest::Client, dag: &DagSteps, vars: &serde_json::Map<String, serde_json::Value>, trigger: Option<&str>, workflow: &str, context: Option<serde_json::Value>) -> Result<RunHandle, WorkflowError>` :
+    mêmes requêtes et validations que `trigger_run` et `trigger_run_named`, avec @RunInput.context = context. `pub async fn trigger_run_keyed_with_context(config: &WorkflowConfig, http: &reqwest::Client, dag: &DagSteps, vars: &serde_json::Map<String, serde_json::Value>, trigger: Option<&str>, run_key: &str, workflow: Option<&str>, context: Option<serde_json::Value>) -> Result<KeyedRun, WorkflowError>` :
+    même contrat que `trigger_run_keyed`, context en dernier paramètre. @RunInput.context est `Option<serde_json::Value>` avec `#[serde(default, skip_serializing_if = "Option::is_none"]` : `None` omet la clé, `Some(@serde_json::Value::Null)` l'écrit `null`. Les fonctions existantes gardent leurs signatures et passent `None`.
   **Amendement 2026-11-24 (DSD `miryad-core/triggers#DEC-4`)** : `pub(crate) async fn trigger_run_keyed(config: &WorkflowConfig, http: &reqwest::Client, dag: &DagSteps, vars: &serde_json::Map<String, serde_json::Value>, trigger: Option<&str>, run_key: &str) -> Result<KeyedRun, WorkflowError>` —
     même requête que `trigger_run` (`POST {ingress_url}/DagInterpreter/{run_key}/run/send`, même corps `RunInput`) avec la clé **fournie** (validée : `[A-Za-z0-9_-]`, 1 à 128 octets, sinon `InvalidConfig` `007` avant toute requête) au lieu d'un UUID neuf ;
     rend `KeyedRun { handle: RunHandle, already_accepted: bool }`, `already_accepted` valant vrai quand le corps de l'ingress porte `status: "PreviouslyAccepted"` (mesuré le 2026-11-24 sur Restate 1.8.1 : même `invocationId`, un seul run exécuté, y compris après sa fin).
@@ -350,6 +356,11 @@ Tasks:
       Arbitré 2026-11-27 (développeur principal) : option (a), jouée dans la case `on_failure` ci-dessus. Les valeurs de l'option (a) sont fausses (65 × `é` font 130 octets) : voir le `Scenario` « la borne d'un nom de workflow est en octets ».
       Soldé 2026-11-27 (développeur principal) : L'implementer : @trigger_run_named est publique mais ./mod.rs (hors périmètre) ne la ré-exporte pas — précédent « Issue #26 — ré-exports ». Quelque tâche de ./../workflow/mod.sdd (hors des retouches 23–29 de ce lot) doit l'inscrire à sa surface plate. Choix provisoire : import par chemin `workflow::client::trigger_run_named` en attendant. Voir la case C2-10 de ./mod.sdd.
 
+  [x] #148 Ajouter les fonctions additives avec context au client de lancement : convertir les Scenarios en tests nommés d'abord, puis implémenter le minimum dans ./client.rs sans changer les signatures existantes.
+    Validé 2026-12-21 (validator Sonnet PASS : trois fonctions avec context, un test par Scenario ; banc Restate non joué))
+
+  [ ] #145 Rendre `trigger_run_keyed_with_context` et `KeyedRun` publics : test d'abord (chemin plat `miryad_core::workflow::{trigger_run_keyed_with_context, KeyedRun}` en tests/workflow_flat_paths.rs), puis ./client.rs (visibilité, champs publics, retrait des `allow` devenus inutiles) et ./mod.rs. Après la case #148 de ce fichier.
+
 Done when:
   Les `Scenario` ont chacun un test nommé distinct et vert, sur la feature `workflow`.
   Les trois décisions de `Tasks` sont reflétées dans dsd/miryad-core/workflow.md à la clôture de la feature
@@ -484,3 +495,18 @@ Scenario: un nom de workflow invalide est refusé avant requête
   Given les noms vide, `a/b`, un caractère de contrôle ASCII, U+0085, U+009F et 129 octets
   When `trigger_run_named` est appelée avec chacun
   Then `007` et aucune requête
+
+Scenario: trigger_run_with_context transporte le JSON (issue #148)
+  Given un ingress factice et `context = Some({"project": "p1"})`
+  When `trigger_run_with_context` est appelée, puis `trigger_run` avec les mêmes entrées sauf context
+  Then le premier corps porte `"context":{"project":"p1"}` et le second n'a pas la clé `context`
+
+Scenario: trigger_run_named_with_context conserve le nom et le context (issue #148)
+  Given un ingress factice, `workflow = "deploy"` et `context = Some({"project": "p1"})`
+  When `trigger_run_named_with_context` est appelée
+  Then le corps porte `"workflow":"deploy"` et `"context":{"project":"p1"}`
+
+Scenario: trigger_run_keyed_with_context conserve la clé et le context (issue #148)
+  Given un ingress factice, `run_key = "liaison-42"`, `workflow = Some("deploy")` et `context = Some(@serde_json::Value::Null)`
+  When `trigger_run_keyed_with_context` est appelée
+  Then l'URL porte `liaison-42` et le corps porte `"workflow":"deploy"` et `"context":null`

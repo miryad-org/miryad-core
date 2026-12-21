@@ -2,8 +2,9 @@
 //! de bout en bout (contrat porté par `./interpreter.sdd`).
 //!
 //! Unique `#[workflow]` de la crate : reçoit un `RunInput` (`{"dag", "vars", "trigger",
-//! "workflow"}` — `trigger` et `workflow` facultatifs, omis à la sérialisation quand absents ;
-//! amendements 2026-10-30 lot B, 2026-11-02 lot 0 lymaille et 2026-11-26 case 16) dont le
+//! "workflow", "context"}` — `trigger`, `workflow` et `context` facultatifs, omis à la
+//! sérialisation quand absents ; amendements 2026-10-30 lot B, 2026-11-02 lot 0 lymaille,
+//! 2026-11-26 case 16 et #148) dont le
 //! [`DagSteps`] (./definition.rs) est revalidé structurellement
 //! (`validate_dag` — `pub(crate)`, ./definition.rs — aucune hypothèse sur sa
 //! provenance), puis marche le graphe
@@ -16,6 +17,8 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
+#[cfg(feature = "events")]
+use crate::events::error::EventsFailure;
 #[cfg(feature = "events")]
 use restate_sdk::context::ContextSideEffects;
 use restate_sdk::context::RequestTarget;
@@ -70,6 +73,25 @@ pub(crate) struct RunInput {
     /// corps sans `workflow` donne `None`, un `None` n'est pas écrit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) workflow: Option<String>,
+    /// Context JSON opaque du run, destiné à la seule émission de fin de run (étape 4, sous
+    /// `events`) et jamais recopié dans un `StepInvocation` ni dans `RunInfo`.
+    /// `#[serde(default, skip_serializing_if = "Option::is_none")]` : un corps sans `context`
+    /// donne `None`, un `None` n'est pas écrit, un `Some(Value::Null)` est écrit `null`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_context"
+    )]
+    pub(crate) context: Option<serde_json::Value>,
+}
+
+/// Désérialise `context` sans confondre `null` JSON et une absence de clé : le `default` de serde
+/// gère l'absence, tandis qu'une valeur présente, y compris `null`, devient `Some(value)`.
+fn deserialize_context<'de, D>(deserializer: D) -> Result<Option<serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde_json::Value::deserialize(deserializer).map(Some)
 }
 
 /// Profondeur du run lue depuis la valeur brute de l'en-tête [`DEPTH_HEADER`] : un `u32` valide
@@ -117,9 +139,10 @@ impl DagInterpreter {
             vars,
             trigger,
             workflow,
+            context,
         }) = input;
         #[cfg(not(feature = "events"))]
-        let _ = &workflow; // lu par la seule étape 4, sous `events`.
+        let _ = (&workflow, &context); // lus par la seule étape 4, sous `events`.
 
         // Étape 1b (#26, 2026-10-04) — lecture de la profondeur, une seule fois pour tout le run :
         // en-tête absent, non numérique ou hors `u32` → `0` (`parse_depth`, aucune erreur levée
@@ -160,13 +183,19 @@ impl DagInterpreter {
             let cle = ctx.key().to_string();
             let nom = workflow.clone();
             let declencheur = trigger.clone();
+            let context = context.clone();
             let reussi = issue.is_ok();
             ctx.run(move || async move {
-                crate::events::run_finished::emit_run_finished(
+                // Couture pure issue #148 : la même fonction que le test unitaire du Scenario
+                // « le context du `RunInput` atteint l'émetteur » appelle avec un émetteur
+                // enregistreur — `run` ne duplique pas la transmission des arguments.
+                emettre_fin_de_run(
+                    crate::events::run_finished::emit_run_finished_with_context,
                     &cle,
                     nom.as_deref(),
                     reussi,
                     declencheur.as_deref(),
+                    context.as_ref(),
                 )
                 .await
                 .map_err(HandlerError::from)?;
@@ -375,6 +404,41 @@ pub(crate) const fn should_emit_run_finished(depth: u32, outcome: RunOutcome) ->
     depth == 0 && !matches!(outcome, RunOutcome::NonTerminal)
 }
 
+/// Couture d'émission de l'étape 4 de [`DagInterpreter::run`] (issue #148, amendement 2026-12-21,
+/// sous `#[cfg(feature = "events")]`) : transmet les arguments du run à l'émetteur reçu en
+/// paramètre — la seule partie de l'étape 4 décidable sans `WorkflowContext`, même rationalité
+/// que [`ready_steps`] et [`build_invocation`]. `run` l'appelle avec
+/// `emit_run_finished_with_context` ; le test unitaire du Scenario « le context du `RunInput`
+/// atteint l'émetteur » l'appelle avec un émetteur enregistreur et prouve que le `context`
+/// désérialisé de `RunInput` arrive intact (`Some`, `Some(null)`, `None`). L'échec de
+/// l'émission est rendu tel quel : l'appelant de `run` le rend retentable (la perte n'est pas
+/// admise, le doublon est écarté par la clé — `Must` étape 4 de ./interpreter.sdd).
+///
+/// Les paramètres de vie `'a` à `'d` sont explicites (la note d'arbitrage de #148 les écrit
+/// élidés) : le futur d'un `async fn` émetteur emprunte ses arguments, donc la borne `FnOnce`
+/// doit être liée aux vies propres de la fonction — élidées, elle devient `higher-ranked` et
+/// `rustc` la rejette (« implementation of `FnOnce` is not general enough », mesuré au
+/// `rustc` 2026-12-21). Sémantique inchangée.
+///
+/// # Errors
+///
+/// L'erreur de l'émetteur reçu, rendue inchangée (`EventsFailure` uniquement).
+#[cfg(feature = "events")]
+async fn emettre_fin_de_run<'a, 'b, 'c, 'd, E, Fut>(
+    emit: E,
+    run_key: &'a str,
+    workflow: Option<&'b str>,
+    reussi: bool,
+    declencheur: Option<&'c str>,
+    context: Option<&'d serde_json::Value>,
+) -> Result<(), EventsFailure>
+where
+    E: FnOnce(&'a str, Option<&'b str>, bool, Option<&'c str>, Option<&'d serde_json::Value>) -> Fut,
+    Fut: std::future::Future<Output = Result<(), EventsFailure>>,
+{
+    emit(run_key, workflow, reussi, declencheur, context).await
+}
+
 /// Steps dont toutes les dépendances sont dans `completed` et qui n'y sont pas déjà, dans
 /// l'ordre de la liste d'origine du DAG — un `ready_ids` déterministe entre deux exécutions du
 /// même DAG (propriété exploitée par les tests, pas garantie vis-à-vis de Restate).
@@ -578,6 +642,8 @@ mod tests {
     use super::build_invocation;
     use super::collect_exports;
     use super::decide;
+    #[cfg(feature = "events")]
+    use super::emettre_fin_de_run;
     use super::failure_output;
     use super::parse_depth;
     use super::ready_steps;
@@ -883,6 +949,7 @@ mod tests {
             vars: serde_json::Map::new(),
             trigger: None,
             workflow: None,
+            context: None,
         })
         .expect("un `RunInput` se sérialise");
         assert!(
@@ -895,6 +962,7 @@ mod tests {
             vars: serde_json::Map::new(),
             trigger: Some("sub-42".to_string()),
             workflow: None,
+            context: None,
         })
         .expect("un `RunInput` se sérialise");
         assert_eq!(
@@ -1292,7 +1360,7 @@ mod tests {
     // ---------------------------------------------------------------------------
     // Émission de fin de run (lot correctif C1, case 16, 2026-11-26, DSD `events`
     // `FR-8`) — le champ `workflow` de `RunInput` et la fonction pure de décision de
-    // l'émission. Le corps de l'étape 4 (`ctx.run` + `emit_run_finished`) exige le banc
+    // l'émission. Le corps de l'étape 4 (`ctx.run` + [`emettre_fin_de_run`]) exige le banc
     // Restate : « la fin de run s'émet une fois », `#[ignore]`, dans
     // ../../tests/workflow_restate.rs.
     // ---------------------------------------------------------------------------
@@ -1332,6 +1400,173 @@ mod tests {
             reecrit_avec_nom.get("workflow"),
             Some(&json!("deploy")),
             "un `Some` s'écrit sous la clé `workflow`, verbatim : {reecrit_avec_nom}"
+        );
+    }
+
+    /// Scenario « `RunInput` transporte le context optionnel » (issue #148) : un corps sans
+    /// `context` ne réécrit pas la clé, un objet est conservé verbatim et `null` reste
+    /// distingué de l'absence.
+    #[test]
+    fn run_input_transporte_le_context_optionnel() {
+        let step = json!({ "id": "a", "depends_on": [], "kind": "echo", "config": {} });
+
+        let sans_context: RunInput = serde_json::from_value(json!({ "dag": [step.clone()] }))
+            .expect("un corps sans `context` doit se désérialiser en `RunInput`");
+        let sans_context = serde_json::to_value(&sans_context).expect("un `RunInput` se sérialise");
+        assert!(
+            sans_context.get("context").is_none(),
+            "un corps sans `context` ne doit pas faire apparaître la clé : {sans_context}"
+        );
+
+        let avec_context: RunInput = serde_json::from_value(json!({
+            "dag": [step.clone()],
+            "context": { "project": "p1" }
+        }))
+        .expect("un corps avec `context` doit se désérialiser en `RunInput`");
+        let avec_context = serde_json::to_value(&avec_context).expect("un `RunInput` se sérialise");
+        assert_eq!(
+            avec_context.get("context"),
+            Some(&json!({ "project": "p1" })),
+            "l'objet `context` doit traverser la désérialisation puis la sérialisation"
+        );
+
+        let context_nul: RunInput = serde_json::from_value(json!({
+            "dag": [step],
+            "context": null
+        }))
+        .expect("un corps avec `context: null` doit se désérialiser en `RunInput`");
+        let context_nul = serde_json::to_value(&context_nul).expect("un `RunInput` se sérialise");
+        assert_eq!(
+            context_nul.get("context"),
+            Some(&serde_json::Value::Null),
+            "`context: null` doit être réécrit comme null, et non omis"
+        );
+    }
+
+    /// Un appel capturé par l'émetteur enregistreur du Scenario « le context du `RunInput`
+    /// atteint l'émetteur » : les cinq arguments reçus, dans l'ordre de la signature de
+    /// [`emettre_fin_de_run`].
+    #[cfg(feature = "events")]
+    type Appel = (
+        String,
+        Option<String>,
+        bool,
+        Option<String>,
+        Option<serde_json::Value>,
+    );
+
+    /// Scenario « le context du `RunInput` atteint l'émetteur (issue #148) » : la couture pure
+    /// [`emettre_fin_de_run`] — celle que l'étape 4 de `run` appelle avec
+    /// `emit_run_finished_with_context` — transmet à l'émetteur le `context` désérialisé de
+    /// `RunInput`, intact, avec les autres arguments du run : `Some({"project": "p1"})`,
+    /// `Some(Value::Null)` (distingué de l'absence) et `None` (corps sans la clé).
+    #[cfg(feature = "events")]
+    #[tokio::test]
+    async fn le_context_du_run_input_atteint_l_emetteur() {
+        /// Émetteur enregistreur : capture les cinq arguments de l'appel et rend `Ok(())`.
+        /// Fabrique une closure neuve (liée `FnOnce`) à chaque cas, sur le verrou partagé.
+        macro_rules! enregistreur {
+            ($appels:expr) => {{
+                let appels = std::sync::Arc::clone(&$appels);
+                move |run_key: &str,
+                      workflow: Option<&str>,
+                      reussi: bool,
+                      declencheur: Option<&str>,
+                      context: Option<&serde_json::Value>| {
+                    let appels = std::sync::Arc::clone(&appels);
+                    async move {
+                        appels.lock().expect("mutex de test").push((
+                            run_key.to_string(),
+                            workflow.map(str::to_string),
+                            reussi,
+                            declencheur.map(str::to_string),
+                            context.cloned(),
+                        ));
+                        Ok::<(), crate::events::error::EventsFailure>(())
+                    }
+                }
+            }};
+        }
+
+        let appels = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Appel>::new()));
+
+        // (a) `context = Some({"project": "p1"})` : le context du corps atteint l'émetteur.
+        let avec_objet: RunInput = serde_json::from_value(json!({
+            "dag": [{ "id": "a", "depends_on": [], "kind": "echo", "config": {} }],
+            "workflow": "deploy",
+            "trigger": "s-ana",
+            "context": { "project": "p1" }
+        }))
+        .expect("un corps avec `context` doit se désérialiser en `RunInput`");
+        emettre_fin_de_run(
+            enregistreur!(appels),
+            "r1",
+            avec_objet.workflow.as_deref(),
+            true,
+            avec_objet.trigger.as_deref(),
+            avec_objet.context.as_ref(),
+        )
+        .await
+        .expect("l'émetteur enregistreur rend Ok");
+
+        // (b) `context = Some(Value::Null)` : distingué de l'absence.
+        let avec_null: RunInput = serde_json::from_value(json!({
+            "dag": [{ "id": "a", "depends_on": [], "kind": "echo", "config": {} }],
+            "context": null
+        }))
+        .expect("un corps avec `context: null` doit se désérialiser en `RunInput`");
+        emettre_fin_de_run(
+            enregistreur!(appels),
+            "r2",
+            avec_null.workflow.as_deref(),
+            false,
+            avec_null.trigger.as_deref(),
+            avec_null.context.as_ref(),
+        )
+        .await
+        .expect("l'émetteur enregistreur rend Ok");
+
+        // (c) corps sans la clé `context` → `None`.
+        let sans_context: RunInput = serde_json::from_value(json!({
+            "dag": [{ "id": "a", "depends_on": [], "kind": "echo", "config": {} }]
+        }))
+        .expect("un corps sans `context` doit se désérialiser en `RunInput`");
+        emettre_fin_de_run(
+            enregistreur!(appels),
+            "r3",
+            sans_context.workflow.as_deref(),
+            true,
+            sans_context.trigger.as_deref(),
+            sans_context.context.as_ref(),
+        )
+        .await
+        .expect("l'émetteur enregistreur rend Ok");
+
+        let captures = appels.lock().expect("mutex de test");
+        assert_eq!(captures.len(), 3, "un appel par run : {captures:?}");
+        let premier = captures.first().expect("le premier appel est capturé");
+        assert_eq!(
+            premier,
+            &(
+                "r1".to_string(),
+                Some("deploy".to_string()),
+                true,
+                Some("s-ana".to_string()),
+                Some(json!({ "project": "p1" })),
+            ),
+            "le `context` du `RunInput` atteint l'émetteur avec les autres arguments"
+        );
+        let deuxieme = captures.get(1).expect("le deuxième appel est capturé");
+        assert_eq!(
+            deuxieme,
+            &("r2".to_string(), None, false, None, Some(serde_json::Value::Null),),
+            "`Some(Value::Null)` atteint l'émetteur, distingué de l'absence"
+        );
+        let troisieme = captures.get(2).expect("le troisième appel est capturé");
+        assert_eq!(
+            troisieme,
+            &("r3".to_string(), None, true, None, None),
+            "l'absence de `context` atteint l'émetteur en `None`"
         );
     }
 

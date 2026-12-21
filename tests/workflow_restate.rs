@@ -745,6 +745,36 @@ impl Stack {
         handle.run_key
     }
 
+    /// Déclenche un run avec un corps `RunInput` complet, context compris, pour les Scenarios
+    /// qui exigent de voir le contexte traverser l'ingress jusqu'à l'émetteur.
+    #[cfg(feature = "events")]
+    async fn send_run_with_context(&self, dag: &DagSteps, context: Value) -> String {
+        let run_key = "context-run".to_string();
+        let body = json!({
+            "dag": dag,
+            "vars": {},
+            "trigger": "s-bench",
+            "workflow": "deploy",
+            "context": context,
+        });
+        let response = self
+            .http
+            .post(format!(
+                "{}/DagInterpreter/{run_key}/run/send",
+                self.config.ingress_url
+            ))
+            .json(&body)
+            .send()
+            .await
+            .expect("l'ingress doit répondre");
+        assert!(
+            response.status().is_success(),
+            "le corps RunInput avec context doit être accepté : {}",
+            response.status()
+        );
+        run_key
+    }
+
     /// Déclenche `dag` (avec l'identité `trigger`, voir [`Self::send_run`]) puis attend sa
     /// complétion (`attach`) : `(statut HTTP, corps JSON)`.
     async fn run_to_completion(&self, dag: &DagSteps, trigger: Option<&str>) -> (u16, Value) {
@@ -2578,6 +2608,10 @@ async fn ac18_un_subworkflow_dont_lenfant_échoue_sous_continue_puis_nominal_pui
 #[cfg(feature = "events")]
 const PG_URL_VAR: &str = "MIRYAD_TEST_PG_URL";
 
+/// Relance du Scenario #148 dans un processus fils, pour isoler la cellule globale `events`.
+#[cfg(feature = "events")]
+const CONTEXT_CHILD_MODE: &str = "MIRYAD_RESTATE_CONTEXT_CHILD";
+
 #[cfg(feature = "events")]
 fn pg_url() -> Option<String> {
     std::env::var(PG_URL_VAR).ok().filter(|v| !v.is_empty())
@@ -2666,6 +2700,29 @@ async fn lignes_d_evenements(
         .collect()
 }
 
+/// Charge utile de l'unique événement de fin de run écrit par le banc, lue comme JSON.
+#[cfg(feature = "events")]
+async fn unique_payload_evenement(db: &sea_orm::DatabaseConnection) -> Value {
+    use sea_orm::ConnectionTrait;
+
+    let lignes = db
+        .query_all_raw(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DbBackend::Postgres,
+            "SELECT payload::text AS payload FROM miryad_events ORDER BY id",
+            [],
+        ))
+        .await
+        .expect("la lecture du payload de test doit réussir");
+    assert_eq!(lignes.len(), 1, "un seul événement attendu : {lignes:?}");
+    let ligne = lignes.first().expect("une ligne d'événement attendue");
+    let texte = ligne
+        .try_get::<Option<String>>("", "payload")
+        .ok()
+        .flatten()
+        .expect("le payload texte doit être lisible");
+    serde_json::from_str(&texte).expect("le payload PostgreSQL doit être du JSON valide")
+}
+
 /// Scenario « la fin de run s'émet une fois » (case 16) : un run réussi et un run
 /// en échec, les événements de run configurés → un événement `workflow.run.finished`
 /// par run, de la bonne portée, à la clé de déduplication du run — jamais deux.
@@ -2747,5 +2804,64 @@ async fn la_fin_de_run_s_emet_une_fois() {
             .len(),
         2,
         "une seule écriture par run, à sa clé : {journal:?}"
+    );
+}
+
+/// Scenario #148 « le context du `RunInput` atteint l’émetteur » : un corps Restate complet avec
+/// `context` doit aboutir à un événement `workflow.run.finished` dont la charge utile porte ce
+/// contexte, sans champ supplémentaire. Le banc utilise le vrai `DagInterpreter`, Restate et
+/// PostgreSQL ; il est joué explicitement avec `--ignored`.
+#[cfg(feature = "events")]
+#[tokio::test]
+#[ignore = "exige podman, l'image restate et MIRYAD_TEST_PG_URL (banc context #148)"]
+async fn le_context_du_run_input_atteint_l_emetteur() {
+    if std::env::var_os(CONTEXT_CHILD_MODE).is_none() {
+        let exe = std::env::current_exe().expect("le binaire de test doit être relançable");
+        let sortie = std::process::Command::new(exe)
+            .args([
+                "--ignored",
+                "--exact",
+                "le_context_du_run_input_atteint_l_emetteur",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(CONTEXT_CHILD_MODE, "1")
+            .output()
+            .expect("le processus fils du banc context doit se lancer");
+        let stdout = String::from_utf8_lossy(&sortie.stdout);
+        let stderr = String::from_utf8_lossy(&sortie.stderr);
+        assert!(
+            sortie.status.success() && stdout.contains("1 passed"),
+            "le processus fils du banc context doit exécuter un test vert\nstdout: {stdout}\nstderr: {stderr}"
+        );
+        return;
+    }
+
+    let url = pg_url().expect("MIRYAD_TEST_PG_URL est requis pour le banc context #148");
+    let db = pg_schema_miryad_events(&url).await;
+    let config = miryad_core::events::EventsConfig::new(miryad_core::events::EventKinds::default())
+        .with_run_events(db.clone())
+        .expect("la configuration à événements de run est licite");
+    miryad_core::events::configure(config).expect("`configure` unique dans ce processus de test");
+
+    let stack = Stack::start().await;
+    let dag = DagSteps(vec![step("A", &[], "record", json!({ "id": "A" }))]);
+    let cle = stack
+        .send_run_with_context(&dag, json!({ "project": "p1" }))
+        .await;
+    let (statut, corps) = attache_run(&stack.http, &stack.config.ingress_url, &cle).await;
+    assert_eq!(statut, 200, "le run avec context doit aboutir : {corps}");
+
+    let payload = unique_payload_evenement(&db).await;
+    assert_eq!(
+        payload,
+        json!({
+            "run_key": cle,
+            "workflow": "deploy",
+            "outcome": "succeeded",
+            "trigger": "s-bench",
+            "context": { "project": "p1" }
+        }),
+        "le context du RunInput doit atteindre l'émetteur et la charge utile doit être exacte"
     );
 }

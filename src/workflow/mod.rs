@@ -40,7 +40,8 @@ mod template;
 pub use client::{
     InvocationFilter, InvocationStatus, JournalEntry, RunHandle, WorkflowConfig, cancel_invocation,
     invocation_journal, invocation_statuses, list_invocations, register_deployment, reject_awakeable,
-    resolve_awakeable, trigger_run, trigger_run_named,
+    resolve_awakeable, trigger_run, trigger_run_named, trigger_run_named_with_context,
+    trigger_run_with_context,
 };
 pub use definition::{
     ActiveModel as WorkflowDefinitionActiveModel, Column as WorkflowDefinitionColumn, DagSteps,

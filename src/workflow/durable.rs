@@ -48,6 +48,23 @@ pub(crate) fn child_run_key(run_key: &str, step_id: &str) -> String {
     format!("{run_key}:{step_id}")
 }
 
+/// Construit le corps `RunInput` envoyé à un run enfant. Fonction pure utilisée par
+/// [`StepContext::run_child_dag`] : le context du parent n'entre pas dans ce constructeur et
+/// l'enfant porte donc toujours `context: None`, omis de sa sérialisation (#148).
+fn child_run_input(
+    dag: &DagSteps,
+    vars: &serde_json::Map<String, Value>,
+    trigger: Option<String>,
+) -> RunInput {
+    RunInput {
+        dag: dag.clone(),
+        vars: vars.clone(),
+        trigger,
+        workflow: None,
+        context: None,
+    }
+}
+
 /// Un type de step de workflow **durable** : un kind qui pilote le moteur lui-même, là où un kind
 /// ordinaire ([`crate::workflow::step::MiryadWorkflowStep`]) est enfermé dans un unique
 /// `ctx.run()` sans accès au contexte. Le dispatcher interne
@@ -210,14 +227,7 @@ impl<'a> StepContext<'a> {
             .ctx
             .request::<Json<RunInput>, Json<HashMap<String, Value>>>(
                 RequestTarget::workflow("DagInterpreter", enfant, "run"),
-                Json(RunInput {
-                    dag: dag.clone(),
-                    vars: vars.clone(),
-                    trigger: self.run.trigger.clone(),
-                    // Case 16 (2026-11-26) : `None` sous toutes features — un enfant (`depth > 0`)
-                    // n'émet jamais sa fin de run, son nom n'a donc pas d'emploi ici.
-                    workflow: None,
-                }),
+                Json(child_run_input(dag, vars, self.run.trigger.clone())),
             )
             .header(
                 DEPTH_HEADER.to_string(),
@@ -338,6 +348,7 @@ where
 
 #[cfg(test)]
 mod tests {
+    use super::child_run_input;
     use super::child_run_key;
     use super::{MiryadDurableStep, StepContext};
     use crate::workflow::step::{StepError, StepRegistry};
@@ -365,6 +376,35 @@ mod tests {
         assert_ne!(
             a, b,
             "deux step_id distincts du même run doivent distinguer leurs enfants"
+        );
+    }
+
+    /// Scenario #148 « `run_child_dag` ne propage pas le context » : le constructeur pur utilisé
+    /// par `run_child_dag` produit un `RunInput` dont le context est `None`, et la sérialisation
+    /// omet donc la clé au lieu de propager la context du parent.
+    #[test]
+    fn run_child_dag_construit_un_run_input_sans_context() {
+        let dag: crate::workflow::definition::DagSteps = serde_json::from_value(serde_json::json!([
+            { "id": "a", "depends_on": [], "kind": "echo", "config": {} }
+        ]))
+        .expect("le DAG de fixture doit se désérialiser");
+        let vars = serde_json::Map::new();
+
+        let input = child_run_input(&dag, &vars, Some("sub-42".to_string()));
+
+        assert!(
+            input.context.is_none(),
+            "le run enfant ne doit jamais hériter d'un context parent"
+        );
+        let corps = serde_json::to_value(input).expect("le RunInput enfant se sérialise");
+        assert!(
+            corps.get("context").is_none(),
+            "context: None doit être omis du corps de l'enfant : {corps}"
+        );
+        assert_eq!(
+            corps.get("trigger"),
+            Some(&serde_json::json!("sub-42")),
+            "les autres champs du RunInput enfant sont conservés"
         );
     }
 

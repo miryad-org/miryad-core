@@ -47,7 +47,7 @@ Must:
     avec `mcp` qui active `vynil-core` sans sous-feature dédiée).
   Ré-exporter à plat, `pub use`, exactement (réaligné le 2026-12-05 sur les `pub use` de ./mod.rs, case `on_failure` ; les ré-exports sous feature
     `matrix`, `lymaille`, `systemone` restent portés par leurs paragraphes d'amendement) : `client::{WorkflowConfig, RunHandle,
-    register_deployment, trigger_run, trigger_run_named, resolve_awakeable, reject_awakeable, invocation_statuses, list_invocations,
+    register_deployment, trigger_run, trigger_run_named, trigger_run_with_context, trigger_run_named_with_context, resolve_awakeable, reject_awakeable, invocation_statuses, list_invocations,
     cancel_invocation, invocation_journal, InvocationStatus, InvocationFilter, JournalEntry}` (amendement du 2026-11-13, issue #80 ;
     `trigger_run_named` amendement 2026-11-27, `events#FR-8` ; `resolve_awakeable`/`reject_awakeable` issue #26, 2026-11-14) ;
     `definition::{Entity as WorkflowDefinition, Column as WorkflowDefinitionColumn, Model as WorkflowDefinitionModel, ActiveModel as
@@ -144,6 +144,7 @@ Exposes:
     2 `dispatcher`, 2 `durable`, 1 `error`, 1 `interpreter`, 1 `rhai_step`, 1 `subworkflow`, 4 `step`)
   **Amendement 2026-11-24 (`periodic`, DSD `triggers#DEC-1`)** : `pub mod periodic;` et le ré-export plat `periodic::{Periodic, PeriodicJob, PeriodicJobs, start_periodic}` (./periodic.sdd) ; la spec de ./periodic.sdd porte le détail.
   **Amendement 2026-11-27 (`events#FR-8`)** : le ré-export plat `client::trigger_run_named` (./client.sdd) rejoint la liste.
+  **Amendement #148** : `client::trigger_run_with_context` et `client::trigger_run_named_with_context` rejoignent la liste plate ; `trigger_run_keyed_with_context` reste `pub(crate)` et n'est pas ré-exporté. **Amendement #145** : `client::{trigger_run_keyed_with_context, KeyedRun}` rejoignent la liste plate (la fonction est devenue `pub`, ./client.sdd).
 
 Accepts:
   Rien — fichier de déclaration et de ré-export pur, aucune fonction, aucun état
@@ -257,6 +258,11 @@ Tasks:
     workflow`, clippy de la combinaison sans warning, fmt propre. Le nom `Periodic` vérifié : c'est bien l'objet SDK de ./periodic.rs
     (`pub struct Periodic`, macro `#[restate_sdk::object(name = "Periodic")]`) — pas de `[!]` de nommage.
 
+  [x] #148 Ré-exporter les deux fonctions publiques avec context à plat : test de chemins d'abord, puis ./mod.rs et ../../tests/workflow_flat_paths.rs.
+    Validé 2026-12-21 (validator Sonnet PASS : ré-exports plats et test de chemins))
+
+  [ ] #145 Ré-exporter à plat `trigger_run_keyed_with_context` et `KeyedRun` : test de chemins d'abord (../../tests/workflow_flat_paths.rs), puis ./mod.rs. Après la tâche #145 de ./client.sdd.
+
 Done when:
   Les neuf specs enfants (`error`, `client`, `step`, `dispatcher`, `definition`, `interpreter`,
     `rhai_step`, `durable`, `subworkflow`) sont approuvées.
@@ -282,3 +288,8 @@ Scenario: les steps croisés n'existent que sous leur croisement de features (20
   Given la feature `workflow` seule, puis `workflow` + `systemone`, puis `workflow` + `matrix`
   When un test tente d'importer `crate::workflow::{SystemOneStep, MatrixSendStep, MatrixEditStep}`
   Then `SystemOneStep` n'est importable que sous `workflow` + `systemone`, `MatrixSendStep` et `MatrixEditStep` que sous `workflow` + `matrix` (le test est lui-même gated par `cfg`)
+
+Scenario: les fonctions avec context sont ré-exportées à plat (issue #148)
+  Given la crate compilée avec `--no-default-features --features workflow`
+  When un test de consommateur référence `miryad_core::workflow::trigger_run_with_context` et `miryad_core::workflow::trigger_run_named_with_context`
+  Then les deux chemins compilent sans nommer `client` explicitement

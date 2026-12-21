@@ -15,7 +15,7 @@ References:
 Exposes:
   `RUN_FINISHED_KIND` — `pub const &str = "workflow.run.finished"`.
   `pub(crate) struct RunAudience` — implémente `Audience`.
-  `pub(crate) async fn emit_run_finished(run_key: &str, workflow: Option<&str>, succeeded: bool, trigger: Option<&str>) -> Result<(), EventsFailure>`.
+  **Amendement #148** : les anciens `emit_run_finished` et `emit_run_finished_avec` (sans `context`) n'ont plus d'appelant de production ; ils sont **supprimés**, leurs tests passent par les fonctions `_with_context` avec `context = None` (charge utile de base inchangée). Aucun `#[allow(dead_code)]` n'est introduit.
   `pub(crate) async fn emit_run_finished_with_context(run_key: &str, workflow: Option<&str>, succeeded: bool, trigger: Option<&str>, context: Option<&@serde_json::Value>) -> Result<(), EventsFailure>`.
   `pub(crate) async fn emit_run_finished_with_context_avec(config: Option<&EventsConfig>, run_key: &str, workflow: Option<&str>, succeeded: bool, trigger: Option<&str>, context: Option<&@serde_json::Value>) -> Result<(), EventsFailure>`.
   Couture `pub(crate)` prenant la configuration en paramètre (`Option<&EventsConfig>`), même protocole de test que les autres modules à cellule.
@@ -56,6 +56,9 @@ Tasks:
 
   [x] #148 Ajouter les fonctions additives avec context à l’émetteur de fin de run : convertir les Scenarios en tests nommés d’abord, puis implémenter le minimum dans ./run_finished.rs sans changer les signatures existantes.
     Validé 2026-12-21 (synthèse Claude PASS : trois Scenarios #148 verts, tests complet/défaut/events, clippy correspondants, fmt et specdd lint ; batterie complète du lot restante).
+
+  [x] #148 (nettoyage) Supprimer `emit_run_finished` et `emit_run_finished_avec` de ./run_finished.rs et migrer leurs tests vers `emit_run_finished_with_context(_avec)` avec `None` ; aucun test ne perd d'assertion ; aucun `#[allow]` ajouté ni conservé pour ces deux fonctions.
+    Validé 2026-12-21 (validator Sonnet PASS : wrappers supprimés, tests migrés sans perte d'assertion))
 
 Done when:
   Les `Scenario` sont verts sur `events` et `--all-features` ; la spec est relue et approuvée avant ./run_finished.rs.

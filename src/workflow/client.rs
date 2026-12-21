@@ -184,6 +184,30 @@ pub async fn trigger_run(
     vars: &serde_json::Map<String, serde_json::Value>,
     trigger: Option<&str>,
 ) -> Result<RunHandle, WorkflowError> {
+    // Amendement #148 : la requête vit dans `trigger_run_with_context` ; `trigger_run` est cet
+    // appel sans context — signature et comportement inchangés.
+    trigger_run_with_context(config, http, dag, vars, trigger, None).await
+}
+
+/// [`trigger_run`] dont le corps `RunInput` transporte en plus un **context JSON opaque**
+/// (./client.sdd `Exposes`, amendement #148) : une valeur transportée telle quelle pour tout le
+/// run (lue seulement à l'émission de fin de run, ./interpreter.rs étape 4), jamais lue par un
+/// step. `None` omet la clé `context` du corps ; `Some(serde_json::Value::Null)` l'écrit `null`
+/// (`skip_serializing_if` de `RunInput` ne saute que `None`). La requête, la clé (UUID v4 neuf),
+/// les validations et le traitement de réponse sont ceux de [`trigger_run`] — elle-même est cet
+/// appel avec `context = None`.
+///
+/// # Errors
+///
+/// Les mêmes que [`trigger_run`] (`001`/`002`/`003`/`007`).
+pub async fn trigger_run_with_context(
+    config: &WorkflowConfig,
+    http: &reqwest::Client,
+    dag: &DagSteps,
+    vars: &serde_json::Map<String, serde_json::Value>,
+    trigger: Option<&str>,
+    context: Option<serde_json::Value>,
+) -> Result<RunHandle, WorkflowError> {
     config.validate()?;
     let run_key = Uuid::new_v4().to_string();
     let response = http
@@ -195,10 +219,14 @@ pub async fn trigger_run(
             dag: dag.clone(),
             vars: vars.clone(),
             trigger: trigger.map(str::to_string),
-            // `trigger_run` est inchangée par l'amendement `trigger_run_named` du 2026-11-26
-            // (./client.sdd `Exposes`) : le nom de la définition n'y entre jamais — `None`, non
-            // écrit, portée `-` de l'événement de fin de run (./interpreter.rs, étape 4).
+            // Le nom de la définition n'entre jamais ici (amendement `trigger_run_named` du
+            // 2026-11-26, ./client.sdd `Exposes`) : `None`, non écrit, portée `-` de l'événement
+            // de fin de run (./interpreter.rs, étape 4).
             workflow: None,
+            // Amendement #148 : le context est transporté tel quel — `None` omet la clé,
+            // `Some(Value::Null)` l'écrit `null` (`skip_serializing_if` de `RunInput` ne saute
+            // que `None`).
+            context,
         })
         .send()
         .await
@@ -247,6 +275,29 @@ pub async fn trigger_run_named(
     trigger: Option<&str>,
     workflow: &str,
 ) -> Result<RunHandle, WorkflowError> {
+    // Amendement #148 : la requête vit dans `trigger_run_named_with_context` ; `trigger_run_named`
+    // est cet appel sans context — signature et comportement inchangés.
+    trigger_run_named_with_context(config, http, dag, vars, trigger, workflow, None).await
+}
+
+/// [`trigger_run_named`] dont le corps `RunInput` transporte en plus un **context JSON opaque**
+/// (./client.sdd `Exposes`, amendement #148) — mêmes requêtes, mêmes validations (nom de la
+/// définition en tête, puis config) et mêmes réponses que [`trigger_run_named`], qui est cet
+/// appel avec `context = None`. Le `context` : `None` omet la clé, `Some(serde_json::Value::Null)`
+/// l'écrit `null` (`skip_serializing_if` de `RunInput` ne saute que `None`).
+///
+/// # Errors
+///
+/// Les mêmes que [`trigger_run_named`] (`001`/`002`/`003`/`007`).
+pub async fn trigger_run_named_with_context(
+    config: &WorkflowConfig,
+    http: &reqwest::Client,
+    dag: &DagSteps,
+    vars: &serde_json::Map<String, serde_json::Value>,
+    trigger: Option<&str>,
+    workflow: &str,
+    context: Option<serde_json::Value>,
+) -> Result<RunHandle, WorkflowError> {
     let correct = nom_workflow_valide(workflow);
     if !correct {
         return Err(WorkflowError::InvalidConfig(format!(
@@ -265,6 +316,10 @@ pub async fn trigger_run_named(
             vars: vars.clone(),
             trigger: trigger.map(str::to_string),
             workflow: Some(workflow.to_string()),
+            // Amendement #148 : le context est transporté tel quel — `None` omet la clé,
+            // `Some(Value::Null)` l'écrit `null` (`skip_serializing_if` de `RunInput` ne saute
+            // que `None`).
+            context,
         })
         .send()
         .await
@@ -371,6 +426,32 @@ pub(crate) async fn trigger_run_keyed(
     run_key: &str,
     workflow: Option<&str>,
 ) -> Result<KeyedRun, WorkflowError> {
+    // Amendement #148 : la requête vit dans `trigger_run_keyed_with_context` ; `trigger_run_keyed`
+    // est cet appel sans context — signature et comportement inchangés.
+    trigger_run_keyed_with_context(config, http, dag, vars, trigger, run_key, workflow, None).await
+}
+
+/// [`trigger_run_keyed`] dont le corps `RunInput` transporte en plus un **context JSON opaque**
+/// (./client.sdd `Exposes`, amendement #148) — même contrat que [`trigger_run_keyed`] (clé
+/// fournie validée avant requête, `KeyedRun` avec `already_accepted`), le `context` en dernier
+/// paramètre : `None` omet la clé, `Some(serde_json::Value::Null)` l'écrit `null`
+/// (`skip_serializing_if` de `RunInput` ne saute que `None`). Réservée aux modules de la crate,
+/// comme [`trigger_run_keyed`].
+///
+/// # Errors
+///
+/// Les mêmes que [`trigger_run_keyed`] (`001`/`002`/`003`/`007`).
+#[allow(clippy::too_many_arguments)] // Signature fixée par ./client.sdd (amendement #148, `context` en dernier paramètre).
+pub(crate) async fn trigger_run_keyed_with_context(
+    config: &WorkflowConfig,
+    http: &reqwest::Client,
+    dag: &DagSteps,
+    vars: &serde_json::Map<String, serde_json::Value>,
+    trigger: Option<&str>,
+    run_key: &str,
+    workflow: Option<&str>,
+    context: Option<serde_json::Value>,
+) -> Result<KeyedRun, WorkflowError> {
     valider_cle_run(run_key)?;
     config.validate()?;
     let response = http
@@ -385,6 +466,10 @@ pub(crate) async fn trigger_run_keyed(
             // Amendement 2026-11-26 : le nom fourni est écrit dans RunInput ; `None` n'est pas
             // écrit (`skip_serializing_if`, case 16).
             workflow: workflow.map(str::to_string),
+            // Amendement #148 : le context est transporté tel quel — `None` omet la clé,
+            // `Some(Value::Null)` l'écrit `null` (`skip_serializing_if` de `RunInput` ne saute
+            // que `None`).
+            context,
         })
         .send()
         .await

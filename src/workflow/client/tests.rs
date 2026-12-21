@@ -1061,6 +1061,145 @@ async fn trigger_run_keyed_ecrit_workflow_dans_le_corps() {
 }
 
 // ---------------------------------------------------------------------------
+// Amendement #148 (issue #148) : les fonctions additives avec `context`
+// ---------------------------------------------------------------------------
+
+/// Scenario « `trigger_run_with_context` transporte le JSON (issue #148) » : avec
+/// `context = Some({"project": "p1"})` le corps capturé porte `"context":{"project":"p1"}` ;
+/// le `trigger_run` appelé ensuite, avec les mêmes entrées sauf le context, n'a **pas** la clé
+/// `context` dans son corps — les fonctions existantes ne changent pas la requête.
+#[tokio::test]
+async fn trigger_run_with_context_transport_le_json() {
+    let stub = StubServer::spawn(202, SEND_ACCEPTED_BODY.to_string());
+    let config = stub.config();
+    let http = test_http();
+    let dag = dag_fixture_un_step();
+    super::trigger_run_with_context(
+        &config,
+        &http,
+        &dag,
+        &serde_json::Map::new(),
+        None,
+        Some(serde_json::json!({ "project": "p1" })),
+    )
+    .await
+    .expect("le 202 du run avec context devait rendre Ok(RunHandle)");
+    trigger_run(&config, &http, &dag, &serde_json::Map::new(), None)
+        .await
+        .expect("le trigger_run de contraste devait rendre Ok(RunHandle)");
+
+    let requests = stub.requests();
+    assert_eq!(requests.len(), 2, "deux appels = deux requêtes capturées");
+    let avec_context = requests
+        .first()
+        .expect("la requête avec context doit avoir été capturée");
+    let corps: serde_json::Value =
+        serde_json::from_slice(&avec_context.body).expect("le corps capturé doit être un JSON");
+    assert_eq!(
+        corps.get("context"),
+        Some(&serde_json::json!({ "project": "p1" })),
+        "le corps de trigger_run_with_context porte le context transporté : {corps}"
+    );
+    let sans_context = requests
+        .get(1)
+        .expect("la requête de trigger_run doit avoir été capturée");
+    let corps: serde_json::Value =
+        serde_json::from_slice(&sans_context.body).expect("le corps capturé doit être un JSON");
+    assert!(
+        corps.get("context").is_none(),
+        "trigger_run est inchangée : aucune clé context dans son corps : {corps}"
+    );
+}
+
+/// Scenario « `trigger_run_named_with_context` conserve le nom et le context (issue #148) » :
+/// le corps porte `"workflow":"deploy"` **et** `"context":{"project":"p1"}` — le nom de la
+/// définition et le context cohabitent dans le même `RunInput`, validés comme dans
+/// `trigger_run_named`.
+#[tokio::test]
+async fn trigger_run_named_with_context_conserve_le_nom_et_le_context() {
+    let stub = StubServer::spawn(202, SEND_ACCEPTED_BODY.to_string());
+    let config = stub.config();
+    let http = test_http();
+    let dag = dag_fixture_un_step();
+    super::trigger_run_named_with_context(
+        &config,
+        &http,
+        &dag,
+        &serde_json::Map::new(),
+        None,
+        "deploy",
+        Some(serde_json::json!({ "project": "p1" })),
+    )
+    .await
+    .expect("le 202 du run nommé avec context devait rendre Ok(RunHandle)");
+    let requests = stub.requests();
+    assert_eq!(requests.len(), 1, "un appel = une requête capturée");
+    let requete = requests.first().expect("la requête doit avoir été capturée");
+    let corps: serde_json::Value =
+        serde_json::from_slice(&requete.body).expect("le corps capturé doit être un JSON");
+    assert_eq!(
+        corps.get("workflow"),
+        Some(&serde_json::Value::String("deploy".to_string())),
+        "le nom de la définition est conservé dans le corps : {corps}"
+    );
+    assert_eq!(
+        corps.get("context"),
+        Some(&serde_json::json!({ "project": "p1" })),
+        "le context est transporté à côté du nom : {corps}"
+    );
+}
+
+/// Scenario « `trigger_run_keyed_with_context` conserve la clé et le context (issue #148) » :
+/// l'URL porte la clé fournie `liaison-42` et le corps porte `"workflow":"deploy"` et
+/// `"context":null` — `Some(serde_json::Value::Null)` **écrit** la clé à `null`
+/// (`skip_serializing_if` de `RunInput` ne saute que `None`, ./interpreter.rs).
+#[tokio::test]
+async fn trigger_run_keyed_with_context_conserve_la_cle_et_le_context() {
+    let stub = StubServer::spawn(202, SEND_ACCEPTED_BODY.to_string());
+    let config = stub.config();
+    let http = test_http();
+    let dag = dag_fixture_un_step();
+    let keyed = super::trigger_run_keyed_with_context(
+        &config,
+        &http,
+        &dag,
+        &serde_json::Map::new(),
+        None,
+        "liaison-42",
+        Some("deploy"),
+        Some(Value::Null),
+    )
+    .await
+    .expect("le 202 devait rendre Ok(KeyedRun)");
+    assert_eq!(
+        keyed.handle.run_key, "liaison-42",
+        "la clé rendue est celle fournie, jamais un UUID généré"
+    );
+    assert_eq!(keyed.handle.invocation_id, "inv_test123");
+    let requests = stub.requests();
+    assert_eq!(requests.len(), 1, "un appel = une requête capturée");
+    let requete = requests.first().expect("la requête doit avoir été capturée");
+    assert_eq!(
+        captured_run_key(requete),
+        Some("liaison-42"),
+        "l'URL porte la clé fournie sous la forme /DagInterpreter/{{run_key}}/run/send : {}",
+        requete.uri
+    );
+    let corps: serde_json::Value =
+        serde_json::from_slice(&requete.body).expect("le corps capturé doit être un JSON");
+    assert_eq!(
+        corps.get("workflow"),
+        Some(&serde_json::Value::String("deploy".to_string())),
+        "le nom fourni est écrit dans RunInput : {corps}"
+    );
+    assert_eq!(
+        corps.get("context"),
+        Some(&Value::Null),
+        "Some(Value::Null) écrit la clé context à null (seul None omet la clé) : {corps}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Validation de WorkflowConfig (arbitré 2026-09-29)
 // ---------------------------------------------------------------------------
 

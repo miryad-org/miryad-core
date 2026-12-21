@@ -5,10 +5,9 @@
 //! déclenché : la clé de déduplication `run-finished:{run_key}` neutralise tout rejeu, et
 //! l'audience [`RunAudience`] ne retient que l'utilisateur dont le `subject` est le `trigger`
 //! de la charge utile — personne sinon, et jamais un compte créé (`Must not`). La couture
-//! [`emit_run_finished_avec`] et [`emit_run_finished_with_context_avec`] prennent la configuration
-//! en paramètre, comme les modules à cellule du crate : leur comportement est une fonction de leurs
-//! paramètres seuls, la cellule `OnceLock` de `./config.rs` n'intervient que dans
-//! [`emit_run_finished`] et [`emit_run_finished_with_context`].
+//! [`emit_run_finished_with_context_avec`] prend la configuration en paramètre, comme les modules
+//! à cellule du crate : son comportement est une fonction de ses paramètres seuls, la cellule
+//! `OnceLock` de `./config.rs` n'intervient que dans [`emit_run_finished_with_context`].
 
 use async_trait::async_trait;
 use sea_orm::ColumnTrait;
@@ -57,36 +56,6 @@ impl Audience for RunAudience {
             .await?;
         Ok(compte.into_iter().map(|utilisateur| utilisateur.id).collect())
     }
-}
-
-/// Émet l'événement de fin de run sous la configuration posée (`./run_finished.sdd`,
-/// `Exposes`) : sans configuration posée, `Ok(())` sans écriture, trace `debug` (`Must`) —
-/// l'émission des runs est un supplément optionnel du journal, pas une surface obligatoire.
-pub(crate) async fn emit_run_finished(
-    run_key: &str,
-    workflow: Option<&str>,
-    succeeded: bool,
-    trigger: Option<&str>,
-) -> Result<(), EventsFailure> {
-    emit_run_finished_with_context(run_key, workflow, succeeded, trigger, None).await
-}
-
-/// Émet l'événement sous une configuration en paramètre, sans context (`Exposes` de
-/// `./run_finished.sdd`). La charge utile de base et les rejets de validation restent inchangés.
-///
-/// # Errors
-///
-/// [`EventsFailure::Db`] seulement : les rejets de validation du journal sont absorbés ici.
-// ./run_finished.sdd Exposes : couture de test à configuration en paramètre, sans appelant de production après #148.
-#[allow(dead_code)]
-pub(crate) async fn emit_run_finished_avec(
-    config: Option<&EventsConfig>,
-    run_key: &str,
-    workflow: Option<&str>,
-    succeeded: bool,
-    trigger: Option<&str>,
-) -> Result<(), EventsFailure> {
-    emit_run_finished_with_context_avec(config, run_key, workflow, succeeded, trigger, None).await
 }
 
 /// Émet l'événement sous la configuration posée avec un context JSON facultatif
@@ -183,7 +152,6 @@ pub(crate) async fn emit_run_finished_with_context_avec(
 mod tests {
     use super::RUN_FINISHED_KIND;
     use super::RunAudience;
-    use super::emit_run_finished_avec;
     use super::emit_run_finished_with_context_avec;
     use crate::events::audience::Audience;
     use crate::events::config::EventKinds;
@@ -328,7 +296,15 @@ mod tests {
             .append_query_results([[ligne_mock("run-finished:k1", "workflow/deploy/failed")]])
             .into_connection();
         let config = config_runs(db.clone());
-        let rendu = emit_run_finished_avec(Some(&config), "k1", Some("deploy"), false, Some("s-ana")).await;
+        let rendu = emit_run_finished_with_context_avec(
+            Some(&config),
+            "k1",
+            Some("deploy"),
+            false,
+            Some("s-ana"),
+            None,
+        )
+        .await;
         rendu.expect("une configuration à événements de run écrit l'événement");
         let statements = enonces(db);
         assert_eq!(statements.len(), 1, "une seule écriture : {statements:?}");
@@ -365,7 +341,7 @@ mod tests {
             .append_query_results([[ligne_mock("run-finished:k2", "workflow/-/succeeded")]])
             .into_connection();
         let config = config_runs(db.clone());
-        let rendu = emit_run_finished_avec(Some(&config), "k2", None, true, None).await;
+        let rendu = emit_run_finished_with_context_avec(Some(&config), "k2", None, true, None, None).await;
         rendu.expect("une configuration à événements de run écrit l'événement");
         let statements = enonces(db);
         assert_eq!(statements.len(), 1, "une seule écriture : {statements:?}");
@@ -404,10 +380,10 @@ mod tests {
             "sans `with_run_events`, le type n'est pas déclaré"
         );
         let (_garde, traces) = capturer_traces();
-        emit_run_finished_avec(Some(&config), "k1", Some("deploy"), true, Some("s-ana"))
+        emit_run_finished_with_context_avec(Some(&config), "k1", Some("deploy"), true, Some("s-ana"), None)
             .await
             .expect("une configuration sans événements de run rend Ok");
-        emit_run_finished_avec(None, "k1", None, true, None)
+        emit_run_finished_with_context_avec(None, "k1", None, true, None, None)
             .await
             .expect("aucune configuration rend Ok");
         assert!(
@@ -538,12 +514,13 @@ mod tests {
             max_payload_bytes: 16,
             ..EventLimits::default()
         });
-        let rendu = emit_run_finished_avec(
+        let rendu = emit_run_finished_with_context_avec(
             Some(&config),
             "k-trop-grosse",
             Some("deploy"),
             true,
             Some("s-ana"),
+            None,
         )
         .await;
         rendu.expect("(a) un rejet de validation ne bloque pas le run : `Ok(())` attendu");
@@ -563,8 +540,15 @@ mod tests {
         let db = MockDatabase::new(DbBackend::Postgres).into_connection();
         let config = config_runs(db.clone());
         let workflow_long = "w".repeat(300);
-        let rendu =
-            emit_run_finished_avec(Some(&config), "k-workflow-long", Some(&workflow_long), true, None).await;
+        let rendu = emit_run_finished_with_context_avec(
+            Some(&config),
+            "k-workflow-long",
+            Some(&workflow_long),
+            true,
+            None,
+            None,
+        )
+        .await;
         rendu.expect("(b) un rejet de validation ne bloque pas le run : `Ok(())` attendu");
         drop(config);
         let statements = enonces(db);
@@ -583,8 +567,15 @@ mod tests {
         let db = MockDatabase::new(DbBackend::Postgres).into_connection();
         let config = config_runs(db.clone());
         let run_key_long = "r".repeat(250);
-        let rendu =
-            emit_run_finished_avec(Some(&config), &run_key_long, Some("deploy"), false, Some("s-ana")).await;
+        let rendu = emit_run_finished_with_context_avec(
+            Some(&config),
+            &run_key_long,
+            Some("deploy"),
+            false,
+            Some("s-ana"),
+            None,
+        )
+        .await;
         rendu.expect("(c) un rejet de validation ne bloque pas le run : `Ok(())` attendu");
         drop(config);
         let statements = enonces(db);
@@ -604,8 +595,15 @@ mod tests {
             .append_query_errors([DbErr::Custom("écriture du journal simulée en échec".to_string())])
             .into_connection();
         let config = config_runs(db.clone());
-        let rendu =
-            emit_run_finished_avec(Some(&config), "k-panne", Some("deploy"), true, Some("s-ana")).await;
+        let rendu = emit_run_finished_with_context_avec(
+            Some(&config),
+            "k-panne",
+            Some("deploy"),
+            true,
+            Some("s-ana"),
+            None,
+        )
+        .await;
         match rendu {
             Err(EventsFailure::Db(_)) => {}
             other => {

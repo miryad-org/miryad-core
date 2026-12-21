@@ -29,6 +29,9 @@ Owns:
 Can modify:
   ../../tests/workflow_restate.rs — test d'intégration contre un vrai `restate-server` (conteneur
     `podman`), `#[ignore]` par défaut, ajouté à la revue du 2026-09-24
+  ./client.rs, ./durable.rs — uniquement les littéraux @RunInput gagnant `context: None` pour l'issue #148, plus le helper pur `child_run_input` et son test dans ./durable.rs
+  ./client/tests.rs — uniquement les littéraux @RunInput de tests gagnant `context: None` pour l'issue #148
+  ../events/run_finished.rs — uniquement la suppression des wrappers `emit_run_finished` et `emit_run_finished_avec` et la migration de leurs tests (issue #148, voir ./../events/run_finished.sdd)
 
 References:
   ./definition.sdd — `DagSteps`, `StepDefinition`, `validate_dag`, @WorkflowError::InvalidDag : DAG
@@ -58,7 +61,7 @@ Must:
     serde_json::Value>>, HandlerError>`, corps exact (amendement 2026-10-30, lot B, `FR-12` : l'entrée est `RunInput`, voir « Entrée
     du run » ; l'étape 0 déstructure `let Json(RunInput { dag, vars, trigger }) = input;`, les étapes suivantes lisent `dag` comme avant) :
     0. `vars` est conservée, intacte, pour tout le run ; `vars: Value::Object(vars)` alimente chaque `StepInvocation` ; `trigger` (amendement 2026-11-02, lot 0 de lymaille) est conservé de
-      même, intact, et recopié dans chaque `StepInvocation` ;
+      même, intact, et recopié dans chaque `StepInvocation` ; `context` (amendement #148) est conservé pour la seule étape 4 et jamais recopié dans un `StepInvocation` ni dans @RunInfo ;
     1. `definition::validate_dag(&dag.0)` — @Err(WorkflowError::InvalidDag) converti en
       `TerminalError::new_with_code(400, err.to_string())` (le `to_string()` porte déjà le préfixe
       `MRD-WORKFLOW-004:`, réutilisé tel quel, jamais reconstruit) ; aucun step exécuté si cette
@@ -112,7 +115,7 @@ Must:
       e. Chaque `result` en @Ok : `results.insert(id, valeur)`, `completed.insert(id)`.
     3. `Ok(Json(results))` une fois `completed.len() == dag.0.len()`.
     4. (amendement 2026-11-26, DSD `events` `FR-8`, sous `cfg(feature = "events")`) Pour un run de premier niveau (`depth == 0`) seulement, à son **issue terminale** — succès (étape 3) ou @TerminalError (étapes 1 et 2, annulation comprise) — appeler
-      `events::run_finished::emit_run_finished(ctx.key(), workflow, succeeded, trigger)` dans **un** `ctx.run` ; son échec est retentable (la perte n'est pas admise, le doublon est écarté par la clé). Le résultat ou l'erreur du run est ensuite rendu **inchangé**.
+      `events::run_finished::emit_run_finished_with_context(ctx.key(), workflow, succeeded, trigger, context.as_ref())` dans **un** `ctx.run` ; son échec est retentable (la perte n'est pas admise, le doublon est écarté par la clé). Le résultat ou l'erreur du run est ensuite rendu **inchangé**.
       Une erreur non terminale n'émet rien (Restate rejoue). Un sous-workflow (`depth > 0`) n'émet rien. Un run tué (`kill`) n'émet rien.
   (Amendement 2026-11-26) `RunInput` gagne `workflow: Option<String>` (`#[serde(default, skip_serializing_if = "Option::is_none")]`) : le nom de la définition lancée, destiné à la seule portée de l'événement ; jamais lu par un step.
   `ready_steps<'a>(dag: &'a [StepDefinition], completed: &HashSet<String>) -> Vec<&'a StepDefinition>`,
@@ -138,14 +141,15 @@ Must:
     testable de la boucle, pas une surface exposée aux appelants autres que ./interpreter.rs.
   Compiler uniquement sous `#[cfg(feature = "workflow")]`.
   Entrée du run (amendement 2026-10-30, lot B, `dsd/miryad-core/workflow.md` `FR-12`, `DEC-9`) : `RunInput` — struct `pub(crate)`,
-    `#[derive(Serialize, Deserialize)]`, trois champs `pub(crate)` : `dag: @DagSteps`,
-    `vars: @serde_json::Map<@String, @serde_json::Value>` (`#[serde(default)]` : un corps sans `vars` donne `{}`) et
+    `#[derive(Serialize, Deserialize)]`, champs `pub(crate)` : `dag: @DagSteps`,
+    `vars: @serde_json::Map<@String, @serde_json::Value>` (`#[serde(default)]` : un corps sans `vars` donne `{}`),
     `trigger: @Option<@String>` (amendement 2026-11-02, lot 0 de `dsd/miryad-core/lymaille.md`, `FR-10`, `DEC-12` : `#[serde(default, skip_serializing_if = "Option::is_none")]`,
-    un corps sans `trigger` donne `None`, un `None` n'est pas écrit). Corps JSON du
-    `POST .../DagInterpreter/{run_key}/run/send` : `{"dag": [..steps..], "vars": {..}}`, plus `"trigger": "<subject>"` quand il y a un déclencheur — **changement cassant** de la forme d'entrée
+    un corps sans `trigger` donne `None`, un `None` n'est pas écrit), `workflow: @Option<@String>` et, depuis #148,
+    `context: @Option<@serde_json::Value>` avec le même attribut serde : un corps sans `context` donne `None`, `None` n'est pas écrit, `Some(@serde_json::Value::Null)` est écrit `null`.
+    Corps JSON du `POST .../DagInterpreter/{run_key}/run/send` : `{"dag": [..steps..], "vars": {..}}`, plus `"trigger": "<subject>"`, `"workflow"` et `"context"` quand ils sont présents — **changement cassant** de la forme d'entrée
     (jusqu'ici le tableau de steps nu), assumé : API instable avant 1.0, aucune production. ./client.rs et ./durable.rs
     (`run_child_dag`) construisent ce corps ; ce fichier le lit. Les `vars` sont constantes pour toute la durée du run et journalisées
-    par Restate avec l'entrée.
+    par Restate avec l'entrée. Les runs enfants construits par `run_child_dag` passent `context: None`.
   `build_invocation(step: &StepDefinition, inputs: HashMap<String, Value>, run_key: &str, depth: u32, vars: &Map<String, Value>, trigger: Option<&str>) ->
     StepInvocation` — `pub(crate)`, fonction pure (amendement 2026-10-30) : l'unique endroit où une `StepInvocation` est assemblée
     depuis un step ; `vars` y est recopiée en `Value::Object`, `trigger` en `Option<String>`. Extraction de l'étape 2.b, pour que le passage des `vars` soit testable
@@ -202,7 +206,7 @@ Exposes:
     `restate-sdk`, par ./client.sdd (déclenchement) et par Restate lui-même (reprise)
 
 Accepts:
-  `run` : un `Json<RunInput>` (`{dag, vars, trigger}`) désérialisé par `restate-sdk` depuis le corps envoyé par
+  `run` : un `Json<RunInput>` (`{dag, vars, trigger, workflow, context}`) désérialisé par `restate-sdk` depuis le corps envoyé par
     `client::trigger_run` — peut avoir été validé au moment de sa création/mise à jour
     (./definition.sdd `before_create`/`before_update`) ou pas (un appelant qui construirait un
     `DagSteps` directement sans passer par l'entité stockée) : `run` ne fait aucune hypothèse, il
@@ -323,6 +327,10 @@ Tasks:
       [?] Le validator : le banc « la fin de run s'émet une fois » de /tests/workflow_restate.rs n'a jamais tourné (podman et Restate indisponibles) — banc à jouer à la clôture du lot, arbitrage (a) du 2026-11-26.
       [?] À mesurer au banc (relecture 2026-11-27) : la `Must` étape 4 suppose la politique de reprise par défaut indéfinie ; un `restate-server` récent peut plafonner les essais puis mettre l'invocation en pause (non vérifié). Mesurer sur un échec d'écriture prolongé ; ./periodic.sdd fixe la sienne explicitement.
       Ratifié 2026-11-27 (développeur principal) : Régularisation de périmètre : le retrait du @#[allow(dead_code)] d'@emit_run_finished dans ./../events/run_finished.rs est un changement hors liste de cette case, mécaniquement imposé — l'appelant de la `Must` étape 4 est exactement son appelant à venir, et l'allow n'a plus de raison d'être dès que la case 16 compile. Ligne de régularisation posée dans ./../events/run_finished.sdd. Choix provisoire confirmé.
+
+  [x] #148 Porter RunInput.context jusqu'à emit_run_finished_with_context : convertir les Scenarios en tests nommés d'abord, puis implémenter le minimum dans ./interpreter.rs et les littéraux None autorisés.
+    Validé 2026-12-21 (validator Sonnet PASS : couture pure `emettre_fin_de_run` réellement appelée par `run`, trois tests ; `deserialize_with` distingue `null` de l'absence de clé ; banc Restate #[ignore] non joué))
+    Arbitré (assistant, à relire par le développeur principal) : la preuve est une **couture pure réellement utilisée**. Extraire de l'étape 4 de `run` une fonction `async fn emettre_fin_de_run<'a, 'b, 'c, 'd, E, Fut>(emit: E, run_key: &str, workflow: Option<&str>, reussi: bool, declencheur: Option<&str>, context: Option<&serde_json::Value>) -> Result<(), EventsFailure>` où `E: FnOnce(&'a str, Option<&'b str>, bool, Option<&'c str>, Option<&'d serde_json::Value>) -> Fut` (durées de vie nommées : les durées élidées dans une borne `FnOnce` ne compilent pas, constaté à l'implémentation) ; `run` l'appelle avec `emit_run_finished_with_context` ; le test unitaire appelle la même fonction avec un émetteur enregistreur et prouve que `RunInput.context` désérialisé arrive intact (`Some`, `Some(null)`, `None`) à l'émetteur avec les autres arguments. Sous `#[cfg(feature = "events")]`.
 
 Done when:
   Les `Scenario` ont chacun un test nommé distinct et vert, sur la feature `workflow` — périmètre
@@ -510,3 +518,18 @@ Scenario: la fin de run s'émet une fois (banc Restate)
   Given un run réussi et un run en échec, les événements de run configurés
   When ils s'achèvent, puis le service est redémarré
   Then un événement par run, de la bonne portée
+
+Scenario: RunInput transporte le context optionnel (issue #148)
+  Given un corps sans `context`, un corps avec `"context":{"project":"p1"}` et un corps avec `"context":null`
+  When chacun est désérialisé puis resérialisé en @RunInput
+  Then `None` est omis, l'objet est conservé et `null` est écrit
+
+Scenario: le context du RunInput atteint l’émetteur (issue #148)
+  Given un run de premier niveau dont @RunInput porte `context = Some({"project": "p1"})`
+  When l’étape 4 appelle `emit_run_finished_with_context`
+  Then la couture d’émission reçoit ce context et l’événement de fin le porte
+
+Scenario: run_child_dag ne propage pas le context (issue #148)
+  Given un parent dont le @RunInput initial porte un context
+  When `run_child_dag` construit le @RunInput de l’enfant
+  Then `context` vaut `None` et la clé est omise de la sérialisation
