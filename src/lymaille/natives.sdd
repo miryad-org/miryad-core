@@ -13,6 +13,8 @@ Owns:
 
 Can modify:
   ./mod.rs — déclaration `pub(crate) mod natives;` seulement
+  ../workflow/subagent_step.rs — le seul littéral `MemoryEnv { … }` (champ ajouté `shared_reference: None` : un run de sous-agent par lot ne monte jamais le niveau partagé, arbitré 2026-12-21, #146)
+  ./interactive/assemble.rs — le seul littéral `MemoryEnv { … }` (`shared_reference` : la référence résolue par l'hôte, tâche #146-c)
 
 References:
   /dsd/miryad-core/memoire-semantique.md — `FR-1`, `FR-2`, `DEC-2`, `AC-1` à `AC-3`
@@ -52,6 +54,9 @@ Must:
     (aucune délégation n'est montée).
   Compiler sous `#[cfg(feature = "lymaille")]`. Tant qu'une surface n'a pas de consommateur, un `#[allow(dead_code)]` provisoire cite la case qui
     la consommera ; il disparaît avec elle.
+  **Amendement #146 (2026-12-21, arbitré)** : `MemoryEnv` gagne `pub(crate) shared_reference: Option<&'a str>` (la référence du niveau partagé, ../host.sdd `shared_memory_reference`, `None` = niveau non monté). `MEMORY_MODULE_NAMES` devient `["memory_session", "memory_shared", "memory_user"]` (ordre de la table de `lymaille`). `memory_modules` appelle `native_modules(kind, false, env.shared_reference.is_some())` ;
+    `NativeModule::MemoryShared` est monté par `memory_module(MemoryLevel::Shared, …)` avec la portée (`subject`, `shared`, référence) — `MemoryScopes::new(subject, <référence>, session)` au lieu de `""` — et l'index sémantique `indexed(…, MemoryLevel::Shared, référence)`. Les droits par nature sont **ceux de la table de `lymaille`** (`native_modules`) : `Work` et `Sub` reçoivent `memory_shared`, `Config` jamais, même avec une référence. Une référence vide ou blanche vaut `None` (rien monté). Le niveau reste par utilisateur (DSD `memoire-semantique` DEC-2 révisé le 2026-12-21).
+    **Mémoire de session** : elle est persistée par la portée (`subject`, `session`, identifiant de session) de la même table que les autres niveaux ; une session rouverte avec le même identifiant la relit (Scenario ci-dessous) — aucun code de plus, la garantie est testée.
 
 Must not:
   Monter `memory_shared`, `todo`, la délégation ou l'inspection.
@@ -77,6 +82,8 @@ Tasks:
     Validé le 2026-12-03 (validator PASS : session_meta rend agent, début RFC 3339, toolsets présentés et skills sans rhai-pad, aucun sous-agent ; into_tool réécrit dessus, tests de M2 verts ; Scenario asserté (égalité prompt/outil) ; mutation agent différent dans into_tool rouge ; fmt, test + clippy complet/defaut, vanyline et clippy lymaille seule verts.)
   [x] Lot 7, case S6 : tests d'abord (`Scenario` « avec un service, la mémoire et les skills se cherchent ; sans, l'index est absent »), puis l'amendement dans ./natives.rs. Après ./semantic.sdd (S4, S5).
     Validé le 2026-12-04 (validator, Claude Sonnet) : index des Memory posé seulement avec service et cible enregistrée, portée (subject, niveau, référence) conforme à MemoryScope, index des skills sur skill_embedding_text des skills retenus ; Scenario asserté sous PG (avec : mémoire et skill répondent ; sans : index absent, texte exact de lymaille) ; mutations index absent avec service, index posé sans service (mémoire et skills), skill sans index avec service, portée de session remplacée par l'utilisateur, filtre de cible retiré (test « service sans cible ») toutes rouges ; retrait des allow(dead_code) provisoires de ../lymaille/semantic.rs qui citaient cette case, ratifié comme sa conséquence ; fmt, test + clippy complet/défaut/vanyline/socle, clippy lymaille, embedding, lymaille+embedding et workflow seules, specdd lint verts ; banc lymaille:: rouge sur 4 tests déjà en échec avant le lot 7 (json = jsonb de l'activation depuis ff4177e, test hub mono-connexion), corrigés par des cases distinctes du lot 7.
+
+  [x] #146-b Monter `memory_shared` : tests d'abord (Scenario ci-dessous), puis ./natives.rs ; chaque littéral `MemoryEnv` gagne `shared_reference`. Après #146-a. — Validé 2026-12-22 (validator Sonnet PASS, batterie de lot sur cinq profils, hack, tree, lint)
 
 Done when:
   Les `Scenario` sont verts sous `lymaille` ; la spec est relue et approuvée avant ./natives.rs.
@@ -112,3 +119,18 @@ Scenario: avec un service, la mémoire et les skills se cherchent ; sans, l'inde
   Given les modules et l'outil montés une fois avec un service d'embedding (fournisseur de test, cible enregistrée), une fois sans
   When un script appelle `memory_user::search("…", 3)` et l'outil `skill` reçoit une `query`
   Then avec le service, les deux répondent ; sans, les deux rendent l'erreur d'index absent de `lymaille`
+
+Scenario: un agent de travail avec une référence reçoit memory_shared, écrit sous la portée partagée (#146)
+  Given `memory_modules(AgentKind::Work, env)` avec `shared_reference = Some("projet-1")` et `memory_modules` d'un autre sujet
+  When le script appelle `memory_shared::create("note", "titre", "corps")`
+  Then les noms rendus sont `memory_session`, `memory_shared`, `memory_user` ; la ligne est lue par `SeaMemoryStore::get(MemoryScope::shared("projet-1"), "note")` du même sujet et par aucun autre sujet
+
+Scenario: sans référence, ou pour un agent de configuration, memory_shared n'est pas monté (#146)
+  Given `shared_reference = None` (puis `Some("   ")`) pour `Work`, puis `Some("projet-1")` pour `Config`
+  When `memory_modules` est appelée
+  Then aucun module `memory_shared` n'est rendu dans les trois cas
+
+Scenario: la mémoire de session survit à la réouverture de la session (#146)
+  Given une session `s1` qui écrit `memory_session::create("n", "t", "c")`, puis une nouvelle assemblée des modules avec le même sujet et le même identifiant de session
+  When le script lit `memory_session::read("n")`
+  Then le corps est `c` ; avec un autre identifiant de session, `memory_session::list()` est vide

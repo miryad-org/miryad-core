@@ -30,6 +30,8 @@ use crate::lymaille::interactive::manager::SessionManager;
 pub(crate) mod routes;
 mod sse;
 
+mod memories;
+
 /// Taille maximale d'un corps JSON sur cette surface (`Must` de la spec) : 64 Ko, posée ici —
 /// le texte d'un message est borné plus fin par le handler (`32 Ko`).
 const MAX_BODY_BYTES: usize = 64 * 1024;
@@ -39,12 +41,15 @@ const MAX_BODY_BYTES: usize = 64 * 1024;
 /// `S` est l'état de l'application, dont le `MiryadAuthState` est extrait pour l'extracteur
 /// `AuthPrincipal` et les lectures d'état persisté (même borne que `me_router`).
 ///
-/// Les dix routes servies, sous `/api/v1/lymaille` et nulle part ailleurs :
+/// Les treize routes servies, sous `/api/v1/lymaille` et nulle part ailleurs :
 /// `POST /conversations` · `GET /conversations` · `POST /conversations/{id}/messages` ·
 /// `GET /conversations/{id}/events` · `GET /conversations/{id}/history` ·
 /// `POST /conversations/{id}/cancel` · `POST /conversations/{id}/resume` ·
 /// `DELETE /conversations/{id}` · `POST /toolsets/{name}/activate` ·
-/// `DELETE /toolsets/{name}/draft`. Aucun slash final n'est normalisé.
+/// `DELETE /toolsets/{name}/draft` · `GET /memories` · `GET /memories/{id}` ·
+/// `DELETE /memories/{id}`. Aucun slash final n'est normalisé. Les trois routes de mémoire
+/// servent la mémoire de l'utilisateur authentifié (`./memories.sdd`, amendement #146) ; leur
+/// droit passe par le même `AuthPrincipal` et la même cloisonnement par `subject`.
 pub fn conversations_router<S>(manager: SessionManager) -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
@@ -65,6 +70,11 @@ where
             .route("/conversations/{id}", delete(routes::close_conversation))
             .route("/toolsets/{name}/activate", post(routes::activate_toolset_route))
             .route("/toolsets/{name}/draft", delete(routes::discard_draft_route))
+            .route("/memories", get(memories::list_memories))
+            .route(
+                "/memories/{id}",
+                get(memories::read_memory).delete(memories::delete_memory),
+            )
             .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
             .layer(Extension(manager)),
     )
@@ -72,7 +82,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    //! Scénarios d'agrégation de `./mod.sdd` : table exacte des dix routes servies, refus
+    //! Scénarios d'agrégation de `./mod.sdd` : table exacte des treize routes servies, refus
     //! anonyme `401`, slash final non normalisé, corps borné à 64 Ko.
 
     use super::conversations_router;
@@ -110,13 +120,14 @@ mod tests {
         app.oneshot(request).await.expect("le routeur repond").status()
     }
 
-    /// Scenario « les routes exactes existent, rien d'autre » : les dix routes (méthode
-    /// comprise) appellent l'extracteur `AuthPrincipal` — une sonde anonyme y rend `401` — et
-    /// aucune forme hors table n'atteint un handler (`404`/`405`, jamais `401`).
+    /// Scenario « les routes exactes existent, rien d'autre » (amendement #146 : treize routes) :
+    /// les treize routes (méthode comprise) appellent l'extracteur `AuthPrincipal` — une sonde
+    /// anonyme y rend `401` — et aucune forme hors table n'atteint un handler (`404`/`405`,
+    /// jamais `401`).
     #[tokio::test(flavor = "multi_thread")]
     async fn les_routes_exactes_existent_rien_dautre() {
         let (app, _alice) = mounted().await;
-        let dix: [(&str, &str); 10] = [
+        let treize: [(&str, &str); 13] = [
             ("POST", "/api/v1/lymaille/conversations"),
             ("GET", "/api/v1/lymaille/conversations"),
             ("POST", "/api/v1/lymaille/conversations/x1/messages"),
@@ -127,8 +138,11 @@ mod tests {
             ("DELETE", "/api/v1/lymaille/conversations/x1"),
             ("POST", "/api/v1/lymaille/toolsets/ts/activate"),
             ("DELETE", "/api/v1/lymaille/toolsets/ts/draft"),
+            ("GET", "/api/v1/lymaille/memories"),
+            ("GET", "/api/v1/lymaille/memories/x1"),
+            ("DELETE", "/api/v1/lymaille/memories/x1"),
         ];
-        for (method, uri) in dix {
+        for (method, uri) in treize {
             let status = probe(
                 app.clone(),
                 Method::from_bytes(method.as_bytes()).expect("méthode"),

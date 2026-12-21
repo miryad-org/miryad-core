@@ -101,6 +101,7 @@ Must:
     ./manager.sdd ; les fonctions publiques continuent de rendre `LymailleError`.
 
   **Issue #147** : @DynInference expose @stream_dyn, qui délègue à @InferenceProvider::stream du provider sous-jacent ; @DynProvider implémente @InferenceProvider::stream par cet adaptateur. Les fragments sont transmis séparément, dans l'ordre d'émission, et la réponse ou l'erreur du provider est retournée sans transformation. @complete reste inchangé.
+  **Amendement #146 (2026-12-21, arbitré)** : avant de construire `MemoryEnv`, l'assemblage résout la référence du niveau partagé : `deps.host` présent → `host.shared_memory_reference(<nom du contexte lié, vide sans contexte>, caller)` (../host.sdd) ; hôte absent → `None`. Une erreur de l'hôte **ne fait pas échouer l'ouverture** : `tracing::warn!` (sans contenu), niveau partagé non monté (`shared_reference = None`). La valeur est passée telle quelle à `MemoryEnv.shared_reference` ; `memory_modules` la rogne et traite une valeur vide comme `None` (../natives.sdd).
 
 Must not:
   Ne pas grouper les fragments ni ajouter de fragment de synthèse dans @DynProvider ; ne pas modifier @complete.
@@ -233,6 +234,8 @@ Tasks:
   [x] Issue #124 : l'étape portée par l'erreur interne ; tests d'abord. Validé 2026-12-14 (validator PASS, batterie complète et banc PostgreSQL).
   [x] #147 Déléguer @InferenceProvider::stream dans @DynProvider : convertir les deux Scenarios en tests nommés, les faire échouer pour le comportement manquant, puis implémenter le minimum dans ./assemble.rs et les fixtures cfg(test) listées dans Can modify.
     Validé 2026-12-20 (synthèse Claude PASS : tests #147 et batterie de case verts ; rouge initial mesuré par implementer ; batterie complète du lot restante).
+
+  [x] #146-c Résoudre la référence partagée et la passer à `MemoryEnv` : tests d'abord (Scenario ci-dessous), puis ./assemble.rs. Après #146-a et #146-b. — Validé 2026-12-22 (validator Sonnet PASS, batterie de lot sur cinq profils, hack, tree, lint)
 
 Done when:
   Les `Scenario` sont verts sous `lymaille` ; la spec est relue et approuvée avant ./assemble.rs.
@@ -602,3 +605,13 @@ Scenario: une erreur du stream est propagée (issue #147)
   When @DynProvider::stream est appelé
   Then la même @InferenceError est rendue
   And aucun callback n'est invoqué
+
+Scenario: la référence de l'hôte monte memory_shared dans une session de travail (#146)
+  Given un hôte dont `shared_memory_reference` rend `Some("projet-1")` et une session `Work`
+  When la session est assemblée
+  Then `memory_shared` est monté ; avec un hôte absent, une réponse `None` ou `Some("")`, il ne l'est pas
+
+Scenario: une panne de l'hôte n'empêche pas l'ouverture (#146)
+  Given un hôte dont `shared_memory_reference` rend `Err(HostError)`
+  When une session `Work` est assemblée
+  Then l'assemblage réussit sans `memory_shared`

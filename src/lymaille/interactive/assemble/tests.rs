@@ -661,6 +661,42 @@ impl crate::lymaille::host::LymailleHost for HoteAjoutsTous {
     }
 }
 
+/// Hôte fixture des `Scenario` #146 (référence du niveau partagé) : rend la réponse donnée
+/// pour `shared_memory_reference` (référence, `None` ou `Err(HostError)`) et note le nom du
+/// contexte reçu à chaque appel.
+struct HoteReference {
+    reponse: Result<Option<String>, crate::lymaille::host::HostError>,
+    contextes: Mutex<Vec<String>>,
+}
+
+impl HoteReference {
+    fn new(reponse: Result<Option<String>, crate::lymaille::host::HostError>) -> Arc<Self> {
+        Arc::new(Self {
+            reponse,
+            contextes: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn contextes(&self) -> Vec<String> {
+        self.contextes.lock().expect("verrou de l'hôte").clone()
+    }
+}
+
+#[::async_trait::async_trait]
+impl crate::lymaille::host::LymailleHost for HoteReference {
+    async fn shared_memory_reference(
+        &self,
+        context: &str,
+        _caller: &CallerPrincipal,
+    ) -> Result<Option<String>, crate::lymaille::host::HostError> {
+        self.contextes
+            .lock()
+            .expect("verrou de l'hôte")
+            .push(context.to_owned());
+        self.reponse.clone()
+    }
+}
+
 /// Fabrique d'inférence des `Scenario` du profil par défaut : relaie le provider scripté et
 /// note l'adresse de chaque provider résolu — c'est par elle que le test distingue les
 /// profils (`qwen` → `local`, `autre` → le provider d'`http://autre.invalid/v1`).
@@ -5065,6 +5101,140 @@ async fn un_role_au_nom_dun_module_de_memoire_est_refuse() {
         spy.calls(),
         0,
         "aucun connecteur n'est monté pour le rôle en collision"
+    );
+}
+
+/// Volet négatif des `Scenario` #146 : une session `Work` assemblée avec ces dépendances ne
+/// monte pas le niveau partagé — un script qui appelle `memory_shared` échoue, le module
+/// n'existe pas.
+async fn le_niveau_partage_n_est_pas_monte(
+    deps: &AssembleDeps,
+    alice: &CallerPrincipal,
+    session_id: &str,
+    env: &RunEnv<'_>,
+) {
+    let session = SessionId::new(session_id).expect("identifiant de session de test");
+    inserer_session(deps, alice, &session, "", SessionKind::Work).await;
+    let assembled = assemble_session(deps, alice, SessionKind::Work, "dev", &session, None, None)
+        .await
+        .expect("lassemblage de travail reussit");
+    let pad = Scratchpad::new(assembled.engine());
+    let refus = pad
+        .run(
+            r#"memory_shared::create("note", "titre", "corps"); "ok""#,
+            &CancelHandle::new(),
+            env,
+        )
+        .await;
+    assert!(
+        !matches!(refus.status(), RunStatus::Ok),
+        "sans référence résolue, `memory_shared` n'est pas monté : {:?} {}",
+        refus.status(),
+        refus.text()
+    );
+}
+
+/// Scenario « la référence de l'hôte monte `memory_shared` dans une session de travail » (#146) :
+/// un hôte qui rend `Some("projet-1")` monte le module dans une session `Work` — l'hôte reçoit
+/// le nom du contexte lié (vide sans contexte) ; avec un hôte absent, une réponse `None` ou
+/// `Some("")`, le niveau n'est pas monté.
+#[tokio::test(flavor = "multi_thread")]
+async fn la_reference_de_lhote_monte_memory_shared_dans_une_session_de_travail() {
+    let db = db_test().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
+    let mut deps = deps_with(
+        db.clone(),
+        Arc::new(ScriptedProvider::new(Vec::new())),
+        SpyFactory::new(),
+    );
+    let clock = SystemClock::new();
+    let redactor = Redactor::default();
+    let env = RunEnv::new("memoire", &redactor, &clock);
+
+    // L'hôte rend une référence : la session de travail monte `memory_shared` et écrit dans la
+    // portée partagée.
+    let hote = HoteReference::new(Ok(Some("projet-1".to_owned())));
+    deps.host = Some(Arc::clone(&hote) as SharedHost);
+    let session = SessionId::new("s-partagee").expect("identifiant de session de test");
+    inserer_session(&deps, &alice, &session, "", SessionKind::Work).await;
+    let assembled = assemble_session(&deps, &alice, SessionKind::Work, "dev", &session, None, None)
+        .await
+        .expect("lassemblage de travail reussit");
+    let pad = Scratchpad::new(assembled.engine());
+    let ecrite = pad
+        .run(
+            r#"memory_shared::create("note", "titre", "corps-partage"); "ok""#,
+            &CancelHandle::new(),
+            &env,
+        )
+        .await;
+    assert!(
+        matches!(ecrite.status(), RunStatus::Ok),
+        "la session de travail monte `memory_shared` : {:?} {}",
+        ecrite.status(),
+        ecrite.text()
+    );
+    let relue = pad
+        .run(r#"memory_shared::read("note").body"#, &CancelHandle::new(), &env)
+        .await;
+    assert!(
+        matches!(relue.status(), RunStatus::Ok) && relue.text().contains("corps-partage"),
+        "la session relit la Memory partagée : {:?} {}",
+        relue.status(),
+        relue.text()
+    );
+    assert_eq!(
+        hote.contextes(),
+        vec![String::new()],
+        "l'hôte reçoit le nom du contexte lié — vide sans contexte"
+    );
+
+    // Une réponse `None` : le niveau partagé n'est pas monté, l'hôte est quand même consulté.
+    let hote_none = HoteReference::new(Ok(None));
+    deps.host = Some(Arc::clone(&hote_none) as SharedHost);
+    le_niveau_partage_n_est_pas_monte(&deps, &alice, "s-partagee-none", &env).await;
+    assert_eq!(
+        hote_none.contextes(),
+        vec![String::new()],
+        "l'hôte est consulté même pour une réponse `None`"
+    );
+
+    // `Some("")` : une référence blanche vaut niveau non monté.
+    let hote_vide = HoteReference::new(Ok(Some(String::new())));
+    deps.host = Some(Arc::clone(&hote_vide) as SharedHost);
+    le_niveau_partage_n_est_pas_monte(&deps, &alice, "s-partagee-vide", &env).await;
+
+    // Hôte absent : rien n'est consulté, le niveau n'est pas monté.
+    deps.host = None;
+    le_niveau_partage_n_est_pas_monte(&deps, &alice, "s-partagee-sans-hote", &env).await;
+}
+
+/// Scenario « une panne de l'hôte n'empêche pas l'ouverture » (#146) :
+/// `shared_memory_reference` rend `Err(HostError)` — l'hôte est consulté, sa panne est
+/// tolérée : l'assemblage réussit et le niveau partagé n'est pas monté.
+#[tokio::test(flavor = "multi_thread")]
+async fn une_panne_de_lhote_n_empeche_pas_l_ouverture() {
+    let db = db_test().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
+    let mut deps = deps_with(
+        db.clone(),
+        Arc::new(ScriptedProvider::new(Vec::new())),
+        SpyFactory::new(),
+    );
+    let clock = SystemClock::new();
+    let redactor = Redactor::default();
+    let env = RunEnv::new("memoire", &redactor, &clock);
+    let hote = HoteReference::new(Err(crate::lymaille::host::HostError));
+    deps.host = Some(Arc::clone(&hote) as SharedHost);
+    le_niveau_partage_n_est_pas_monte(&deps, &alice, "s-partagee-panne", &env).await;
+    assert_eq!(
+        hote.contextes(),
+        vec![String::new()],
+        "l'hôte est consulté malgré la panne"
     );
 }
 

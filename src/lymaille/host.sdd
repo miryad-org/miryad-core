@@ -46,6 +46,8 @@ Must:
   **Amendement 2026-12-13 (issue #116, DSD `DEC-36`)** : sixième méthode, avec implémentation par défaut :
     `async fn context_toolsets(&self, context: &str, caller: &CallerPrincipal) -> Result<Vec<String>, HostError>` — défaut `Ok(vec![])` ; `context`
       est le nom d'un contexte **stocké** (`G_…` ou privé, jamais `H_…`) ; les noms rendus sont ajoutés à sa liste de toolsets pour cet appelant.
+  **Amendement #146 (2026-12-21, arbitré)** : une sixième méthode, `async fn shared_memory_reference(&self, context: &str, caller: &CallerPrincipal) -> Result<Option<String>, HostError>` — défaut `Ok(None)`. `context` est le nom du contexte lié à la session (vide sans contexte) ;
+    la valeur rendue est la **référence** du niveau partagé des `Memory` pour cet appelant (chez l'application hôte : l'identifiant du projet du contexte). Le niveau reste **par utilisateur** : la portée du store est (`subject`, `shared`, référence) (../store/memory.sdd), jamais partagée entre deux sujets — `lymaille` n'a aucune notion de projet partagé, la référence n'est qu'une clé de portée. `None` ou une chaîne vide/blanche = aucun niveau partagé monté pour cette session.
 
 Must not:
   Mettre en cache, persister ou tracer le jeton ou l'URL d'un `McpGrant`, ni le jeton rendu par `forward_token` ; faire porter à `HostError` un texte venu de l'hôte ; passer une connexion
@@ -93,6 +95,8 @@ Tasks:
     littérale « modules accordés au LLM » n'existait dans le fichier — le vocabulaire visé était « modules d'hôte »).
   [x] Issue #116 : la méthode et son défaut ; test d'abord. Validé 2026-12-14 (validator PASS, batterie complète et banc PostgreSQL).
 
+  [x] #146-a Ajouter `shared_memory_reference` au trait, défaut `Ok(None)` : test d'abord (Scenario ci-dessous), puis ./host.rs. — Validé 2026-12-22 (validator Sonnet PASS, batterie de lot sur cinq profils, hack, tree, lint)
+
 Done when:
   Les `Scenario` sont verts sous `lymaille` ; la spec est relue et approuvée avant ./host.rs.
 
@@ -130,3 +134,8 @@ Scenario: forward_token ne divulgue pas le jeton
   Given un hôte factice dont `forward_token` rend `Some("secret-token")`, et `HostError`
   When le résultat est affiché par `Debug`, puis l'erreur par `Display`
   Then aucun affichage ne contient `secret-token` ; `Display` de `HostError` reste « host resolution failed »
+
+Scenario: l'hôte vide ne fournit aucune référence de mémoire partagée (#146)
+  Given l'`EmptyHost` des tests de ./host.rs
+  When `shared_memory_reference("G_projet", &caller)` est appelée
+  Then elle rend `Ok(None)`

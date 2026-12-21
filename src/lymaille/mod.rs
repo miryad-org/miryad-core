@@ -191,8 +191,8 @@ pub use reasoning::{DEFAULT_REASONING_CAP_CHARS, configure_reasoning};
 pub use script_runner::{ScriptLimits, ScriptRunner};
 pub use secret::{EnvSecretResolver, SecretResolver};
 pub use store::{
-    AuditWriter, LymailleStores, MemoryScopeCount, PurgeReport, memory_scopes, purge_sessions,
-    purge_subject_memories,
+    AuditWriter, LymailleStores, MemoryScopeCount, PurgeReport, delete_memory, list_memories, memory_scopes,
+    purge_sessions, purge_subject_memories, read_memory,
 };
 pub use tls::install_crypto_provider;
 pub use turn_lock::{PgTurnLock, pg_turn_lock};

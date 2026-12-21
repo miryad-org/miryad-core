@@ -9,6 +9,9 @@ Purpose:
 Owns:
   ./memory_user.rs
 
+Can modify:
+  ./mod.rs : la seule réexportation `pub use memory_user::{…}` (ajout de `list_memories`, `read_memory`, `delete_memory`) ; ../mod.rs : la ligne de réexportation publique de la crate si elle existe
+
 References:
   /dsd/miryad-core/memoire-semantique.md — `OI-8`, `OI-10`, `FR-1`, `FR-7`, `DEC-2`, `DEC-5`, `AC-7`, `AC-9`
   ./memory.sdd — @SeaMemoryStore, la table `miryad_lymaille_memories` et sa clé (`subject`, `level`, `reference`, `memory_id`) ; ./purge.sdd — précédent de requête de suppression par `sea_query` et du rapport en nombre de lignes ; ./mod.sdd — règles communes (erreurs, texte de base expurgé)
@@ -36,6 +39,9 @@ Must:
   `purge_subject_memories` : une seule requête de suppression `DELETE FROM miryad_lymaille_memories WHERE subject = <subject>` (tous niveaux, toutes références) ; elle supprime donc aussi les colonnes d'embedding portées par la ligne (`DEC-3` d'`embedding`), sans autre étape. **Idempotente** : un second appel immédiat rend `0`. Sans transaction englobante (une seule requête). Ne touche ni aux sessions, ni à leur index, ni à `miryad_users`, ni aux événements du journal.
   Trace `tracing::info!` à la fin d'une purge : le **nombre** de lignes supprimées seulement.
   Compiler sous `#[cfg(feature = "lymaille")]`.
+  **Amendement #146 (2026-12-21, arbitré)** — surface de lecture/suppression, **par utilisateur** (la mémoire d'autrui reste fermée) : trois fonctions `pub async`, `db: &DatabaseConnection`, `caller: &CallerPrincipal`, `level: ::lymaille::MemoryLevel`, `reference: &str` :
+    `list_memories(…) -> Result<Vec<MemorySummary>, LymailleError>` · `read_memory(…, id: &str) -> Result<Option<Memory>, LymailleError>` · `delete_memory(…, id: &str) -> Result<bool, LymailleError>` (`true` si la ligne existait).
+    Elles passent par `SeaMemoryStore::new(db.clone(), caller.subject)` (./memory.sdd) : la portée est `MemoryScope::user(caller.subject)` pour `User` (la `reference` est ignorée) et `MemoryScope::shared(reference)` pour `Shared` (référence rognée non vide, sinon `LymailleError::InvalidDefinition`) ; `Session` → `InvalidDefinition` (la mémoire de session n'est pas une surface hors session). La suppression d'une ligne supprime ses colonnes d'embedding (même ligne). Aucun corps de Memory dans une erreur ni une trace.
 
 Must not:
   Lire ou supprimer une ligne d'un autre `subject` que celui de l'appelant (`memory_scopes`) ou que celui donné (`purge_subject_memories`). Donner un accès particulier à un administrateur (`caller.is_admin` n'est jamais lue). Journaliser ou rendre dans une erreur le `subject`, une `reference`, un identifiant de `Memory` ou un contenu.
@@ -48,6 +54,8 @@ Depends on:
 Tasks:
   [x] Tests d'abord (un par `Scenario`, base de test du store comme ./memory.sdd : `crate::lymaille::store::test_support::test_db`), puis ./memory_user.rs. La déclaration du module et les ré-exports de ./mod.rs sont la tâche d'amendement de ./mod.sdd (même lot, après ce fichier) ; pour que les tests tournent, ./mod.rs reçoit d'abord `pub mod memory_user;` seul.
     Validé 2026-12-06 (synthèse validator PASS, aucun écart bloquant : `git status` limité à `memory_user.rs` et à la ligne de déclaration de `store/mod.rs` ; les 9 `Scenario` verts, 9 passés sur `complet`, `vanyline` avec `lymaille-feeds` et `lymaille` seule ; fmt ; clippy `--all-targets -D warnings` rc 0 sur `complet`, `vanyline`, `lymaille`, `defaut`, `socle` ; `cargo doc` sans erreur dans les fichiers touchés ; `specdd lint` 0 erreur. Hypothèse de la spec vérifiée dans le source : les colonnes d'embedding (`embedding`, `embedding_model`, `embedded_at`, `embedding_revision`, `embedding_stale`, `embedding_attempts`, `embedding_claimed_until`) et `vector_id` sont portées par la ligne de `miryad_lymaille_memories` (`vector_migration.rs`, `embedding/migration.rs`), sans table ni file annexe ni clé étrangère : un seul `DELETE` suffit, y compris pour une ligne réservée par la réconciliation. `COUNT` décodé en `i64` puis `u64::try_from` (SQLite refuse `u64` ; `bigint` sous PostgreSQL). **Tests joués sur SQLite uniquement** (`MIRYAD_TEST_PG_URL` absente) : le décodage `bigint` et le `DELETE` sous PostgreSQL restent à rejouer au banc `banc-pg` à la clôture du lot. Non bloquants : le `Must` « niveau inconnu rendu tel quel » n'a pas de `Scenario` (conforme par construction) ; le `Scenario` de panne de base prouve surtout la forme `Store` et le code, faiblement l'expurgation.)
+
+  [x] #146-d Ajouter `list_memories`, `read_memory`, `delete_memory` : tests d'abord (Scenario ci-dessous, SQLite mémoire), puis ./memory_user.rs et la réexportation de ./mod.rs. — Validé 2026-12-22 (validator Sonnet PASS, batterie de lot sur cinq profils, hack, tree, lint)
 
 Done when:
   Les `Scenario` sont verts sous `lymaille` et sur `--all-features` ; clippy `-D warnings` vert sur les profils touchés ; la spec est relue et approuvée avant ./memory_user.rs.
@@ -96,3 +104,13 @@ Scenario: une panne de base est une erreur de store sans contenu
   Given une base dont la requête échoue
   When `memory_scopes` puis `purge_subject_memories` sont appelées
   Then `LymailleError::Store` (`MRD-LYMAILLE-009`) dont le texte ne contient ni le sujet, ni une référence, ni un identifiant de `Memory`
+
+Scenario: liste, lecture et suppression des Memory utilisateur et partagées d'un appelant (#146)
+  Given l'appelant `alice` avec deux Memory de niveau utilisateur et une Memory partagée de référence `projet-1`, et `bob` avec une Memory partagée de même référence
+  When `list_memories(User, "")`, `list_memories(Shared, "projet-1")`, `read_memory(Shared, "projet-1", id)` puis `delete_memory(Shared, "projet-1", id)` deux fois sont appelées pour `alice`
+  Then les listes portent exactement les Memory d'`alice` (jamais celle de `bob`), la lecture rend la Memory, la suppression rend `true` puis `false`, et celle de `bob` est intacte
+
+Scenario: le niveau session et une référence partagée vide sont refusés (#146)
+  Given un appelant
+  When `list_memories(Session, "s1")` et `list_memories(Shared, "  ")` sont appelées
+  Then les deux rendent `LymailleError::InvalidDefinition`

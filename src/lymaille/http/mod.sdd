@@ -33,6 +33,7 @@ Must:
   Documenter dans le bloc `//!` : le montage (`app.merge(conversations_router(manager))`), l'exemption de parité, le cloisonnement par `subject`,
     et que ces routes n'apparaissent pas dans l'OpenAPI générique.
   Compiler sous `#[cfg(feature = "lymaille")]`.
+  **Amendement #146 (2026-12-21)** : trois routes de plus sous `/api/v1/lymaille`, servies par ./memories.rs : `GET /memories` · `GET /memories/{id}` · `DELETE /memories/{id}` (mémoire de l'utilisateur authentifié, ./memories.sdd). Le décompte « dix routes » de la doc devient treize.
 
 Must not:
   Contenir de logique de conversation ou de droit ; monter une route hors du préfixe figé ; utiliser un état global ; accepter un identifiant
@@ -51,6 +52,8 @@ Tasks:
     borne avant `serde`) — pas de `413` : @RestError n'a pas de variante de trop-plein et en ajouter une est hors périmètre de cette surface.
 
   [?] `413` serait la sémantique correcte du trop-plein : à rouvrir quand @RestError sera retouché (variante dédiée), hors périmètre de cette surface. reporté (Sébastien, 2026-11-16)
+
+  [x] #146-e Monter les trois routes de ./memories.sdd et mettre à jour la doc de `conversations_router` (tâche portée par ./memories.sdd). — Validé 2026-12-22 (validator Sonnet PASS, batterie de lot sur cinq profils, hack, tree, lint)
 
 Done when:
   Les `Scenario` sont verts ; la spec est relue et approuvée avant ./mod.rs.

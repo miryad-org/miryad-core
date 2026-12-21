@@ -730,6 +730,9 @@ async fn assemble_with(
     }
     // Fin d'étape 5 : `assemble` des toolsets actifs sur le registre brut, puis le moteur sur la
     // présentation — un toolset en échec d'assemblage est omis et signalé en avis, jamais fatal.
+    // Amendement #146 : la référence du niveau partagé est résolue avant la construction du
+    // moteur (`MemoryEnv`) ; une panne de l'hôte ne fait pas échouer l'ouverture.
+    let shared_reference = shared_reference_for(deps, caller, &scope).await;
     let (engine, assembly_notices, skills) = build_engine(
         deps,
         &resolved,
@@ -738,6 +741,7 @@ async fn assemble_with(
         &scope,
         &capabilities,
         token.as_ref(),
+        shared_reference.as_deref(),
         #[cfg(feature = "workflow")]
         delegation_entry.as_deref(),
     )?;
@@ -1473,14 +1477,41 @@ fn build_capabilities(
     Ok(capabilities)
 }
 
+/// Trace d'une panne de résolution de la référence partagée (`./assemble.sdd`, amendement
+/// #146) : message **fixe**, sans champ — jamais le contexte, le sujet ni la cause.
+fn trace_shared_reference_failed() -> &'static str {
+    "shared memory reference resolution failed"
+}
+
+/// Référence du niveau partagé de la session (`./assemble.sdd`, amendement #146) : `deps.host`
+/// présent → `LymailleHost::shared_memory_reference(nom du contexte lié, caller)` ; hôte absent
+/// → `None`. Une panne de l'hôte **ne fait pas échouer l'ouverture** : trace `warn` à message
+/// fixe, niveau partagé non monté (`None`). La valeur rendue est passée telle quelle à
+/// `MemoryEnv::shared_reference` — une référence vide ou blanche y vaut `None` (../natives.sdd).
+async fn shared_reference_for(
+    deps: &AssembleDeps,
+    caller: &CallerPrincipal,
+    scope: &Scope,
+) -> Option<String> {
+    let host = deps.host.as_ref()?;
+    match host.shared_memory_reference(&scope.context_name, caller).await {
+        Ok(reference) => reference,
+        Err(_panne) => {
+            tracing::warn!("{}", trace_shared_reference_failed());
+            None
+        }
+    }
+}
+
 /// Moteur de la session (fin d'étape 5, `DEC-32`) : seul `assemble(toolsets actifs, capacités
 /// brutes, contexte résolu, limites)` produit la `Presentation` — un toolset en échec d'assemblage
 /// est omis et signalé en avis, jamais fatal. Pour une session `Config`, l'enregistrement des
 /// modules de configuration sur nos stores, en lecture seule pour l'hôte, sans aucun client MCP
 /// monté dessus (`agent-sessions#BR-8`).
-// Spec `assemble.sdd` (`Must` (c2) (iii), amendement du 2026-12-09, lot 9 run W3) : le pilote de
-// la session rejoint les paramètres pour le doublon de la source `workspace` ; sous `workflow`,
-// huit paramètres — la même allowance que `assemble_session` et `assemble_with`.
+// Spec `assemble.sdd` (`Must` (c2) (iii), amendement du 2026-12-09, lot 9 run W3 ; amendement
+// #146) : le pilote de la session et la référence du niveau partagé rejoignent les paramètres —
+// le doublon de la source `workspace` et la construction de `MemoryEnv` ; sous `workflow`, neuf
+// paramètres — la même allowance que `assemble_session` et `assemble_with`.
 #[allow(clippy::too_many_arguments)]
 fn build_engine(
     deps: &AssembleDeps,
@@ -1490,6 +1521,7 @@ fn build_engine(
     scope: &Scope,
     capabilities: &Capabilities,
     token: Option<&Zeroizing<String>>,
+    shared_reference: Option<&str>,
     #[cfg(feature = "workflow")] delegation: Option<&SessionDelegation>,
 ) -> Result<(Arc<ScratchpadEngine>, Vec<String>, SessionSkills), AssembleError> {
     let limits = ScratchpadLimits::new();
@@ -1532,6 +1564,9 @@ fn build_engine(
         session,
         sink: &sink,
         clock: &deps.clock,
+        // Amendement #146 : la référence du niveau partagé résolue par l'hôte avant la
+        // construction du moteur ; une référence vide ou blanche y vaut niveau non monté.
+        shared_reference,
         #[cfg(feature = "embedding")]
         embedding: deps.embedding.as_ref(),
     };

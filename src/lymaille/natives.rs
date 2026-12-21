@@ -1,6 +1,7 @@
-//! Montage commun des modules natifs de Memory d'une session (`src/lymaille/natives.sdd`, case M1) :
-//! `memory_session` et `memory_user`, avec les droits que la nature de l'agent donne (table
-//! `native_modules` de `lymaille` 0.5.1, qui fait foi).
+//! Montage commun des modules natifs de Memory d'une session (`src/lymaille/natives.sdd`, case M1,
+//! amendement #146) : `memory_session`, `memory_shared` (seulement si l'hôte fournit une référence
+//! partagée) et `memory_user`, avec les droits que la nature de l'agent donne (table
+//! `native_modules` de `lymaille`, qui fait foi).
 
 use std::sync::Arc;
 
@@ -22,7 +23,8 @@ use crate::lymaille::store::LymailleStores;
 use crate::lymaille::store::vector::MEMORIES_TABLE;
 
 /// Noms Rhai des modules de Memory montés par ce fichier, dans l'ordre de la table `lymaille`.
-pub(crate) const MEMORY_MODULE_NAMES: [&str; 2] = ["memory_session", "memory_user"];
+/// `memory_shared` n'est monté que si l'hôte fournit une référence non vide (amendement #146).
+pub(crate) const MEMORY_MODULE_NAMES: [&str; 3] = ["memory_session", "memory_shared", "memory_user"];
 
 /// Ce que le montage d'une session lit de l'hôte pour rendre ses modules de Memory.
 pub(crate) struct MemoryEnv<'a> {
@@ -34,6 +36,10 @@ pub(crate) struct MemoryEnv<'a> {
     pub(crate) sink: &'a Arc<dyn EventSink>,
     /// Horloge des événements.
     pub(crate) clock: &'a Arc<dyn Clock>,
+    /// Référence du niveau partagé des `Memory` (amendement #146) : `None`, ou une référence vide
+    /// ou blanche, = niveau non monté. La portée du niveau reste (`subject`, `shared`, référence) —
+    /// jamais partagée entre deux sujets.
+    pub(crate) shared_reference: Option<&'a str>,
     /// Service d'embedding de l'hôte (amendement du 2026-12-03, lot 7) : quand la cible des Memory y est
     /// enregistrée, les niveaux montés portent leur index sémantique.
     #[cfg(feature = "embedding")]
@@ -50,15 +56,26 @@ pub(crate) fn memory_modules(
     kind: AgentKind,
     env: &MemoryEnv<'_>,
 ) -> Result<Vec<(&'static str, rhai::Module)>, LymailleError> {
-    // Les stores et les portées sont ceux du `subject` : la référence utilisateur est ce `subject`,
-    // la référence partagée reste vide (le niveau partagé n'est jamais monté ici).
+    // Les stores et les portées sont ceux du `subject` : la référence utilisateur est ce `subject` ;
+    // la référence du niveau partagé vient de l'hôte (amendement #146) — une référence vide ou
+    // blanche vaut `None` (niveau non monté).
     let memories = Arc::new(env.stores.memories());
+    let shared = env
+        .shared_reference
+        .map(str::trim)
+        .filter(|reference| !reference.is_empty());
     let scopes = |level: MemoryLevel, reference: &str| {
-        let portees = MemoryScopes::new(env.stores.subject(), "", env.session);
+        // Le deuxième argument de `MemoryScopes::new` est la référence du niveau partagé
+        // (amendement #146) ; les autres niveaux la laissent vide.
+        let partagee = match level {
+            MemoryLevel::Shared => reference,
+            _ => "",
+        };
+        let portees = MemoryScopes::new(env.stores.subject(), partagee, env.session);
         indexed(portees, env, level, reference)
     };
     let mut modules = Vec::new();
-    for native in native_modules(kind, false, false) {
+    for native in native_modules(kind, false, shared.is_some()) {
         let name = native.name();
         let module = match native {
             NativeModule::MemorySession => memory_module(
@@ -68,6 +85,19 @@ pub(crate) fn memory_modules(
                 Arc::clone(env.sink),
                 Arc::clone(env.clock),
             ),
+            // Niveau partagé (amendement #146) : monté seulement si l'hôte a fourni une référence
+            // non blanche ; les droits par nature sont ceux de la table de `lymaille` (`Work` et
+            // `Sub`, jamais `Config`).
+            NativeModule::MemoryShared => match shared {
+                Some(reference) => memory_module(
+                    MemoryLevel::Shared,
+                    Arc::clone(&memories),
+                    scopes(MemoryLevel::Shared, reference),
+                    Arc::clone(env.sink),
+                    Arc::clone(env.clock),
+                ),
+                None => continue,
+            },
             NativeModule::MemoryUser(MemoryAccess::Read) => memory_module_read_only(
                 MemoryLevel::User,
                 Arc::clone(&memories),
@@ -282,11 +312,12 @@ fn unavailable(error: &::lymaille::ToolsetsError) -> LymailleError {
 mod tests {
     use std::sync::Arc;
 
+    use ::lymaille::MemoryStore as _;
     use ::lymaille::{
-        AgentKind, CancelHandle, Capabilities, Clock, ContextLevel, EventSink, ManualClock, NullSink,
-        Presentation, PresentedToolset, Redactor, ResolvedContext, RunEnv, RunOutcome, RunStatus, Scratchpad,
-        ScratchpadEngine, ScratchpadLimits, SessionId, Skill, Timestamp, Toolset, ToolsetContext, assemble,
-        builtin_rhai_pad_skill, render_prompt,
+        AgentKind, CancelHandle, Capabilities, Clock, ContextLevel, EventSink, ManualClock, MemoryScope,
+        NullSink, Presentation, PresentedToolset, Redactor, ResolvedContext, RunEnv, RunOutcome, RunStatus,
+        Scratchpad, ScratchpadEngine, ScratchpadLimits, SessionId, Skill, Timestamp, Toolset, ToolsetContext,
+        assemble, builtin_rhai_pad_skill, render_prompt,
     };
     use serde_json::{Value, json};
     use vynil_core::Semver;
@@ -335,6 +366,39 @@ mod tests {
             session,
             sink: &sink,
             clock: &clock,
+            shared_reference: None,
+            #[cfg(feature = "embedding")]
+            embedding: None,
+        };
+        let modules = memory_modules(kind, &env).expect("les modules de Memory se rendent");
+        let engine = register_modules(
+            ScratchpadEngine::builder(ScratchpadLimits::new(), Presentation::new()),
+            modules,
+        )
+        .build()
+        .expect("le moteur de test se construit");
+        let pad = Scratchpad::new(Arc::new(engine));
+        let redactor = Redactor::new();
+        let run_env = RunEnv::new("agent-de-test", &redactor, clock.as_ref());
+        pad.run(script, &CancelHandle::new(), &run_env).await
+    }
+
+    /// Exécute `script` comme [`execute`], avec la référence du niveau partagé (amendement #146).
+    async fn execute_avec_partagee(
+        kind: AgentKind,
+        stores: &LymailleStores,
+        session: &SessionId,
+        shared_reference: Option<&str>,
+        script: &str,
+    ) -> RunOutcome {
+        let sink: Arc<dyn EventSink> = Arc::new(NullSink::new());
+        let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(Timestamp::from_millis(1_000)));
+        let env = MemoryEnv {
+            stores,
+            session,
+            sink: &sink,
+            clock: &clock,
+            shared_reference,
             #[cfg(feature = "embedding")]
             embedding: None,
         };
@@ -375,6 +439,7 @@ mod tests {
                 session: &session,
                 sink: &sink,
                 clock: &clock,
+                shared_reference: None,
                 #[cfg(feature = "embedding")]
                 embedding: None,
             };
@@ -383,9 +448,11 @@ mod tests {
                 .iter()
                 .map(|(name, _)| *name)
                 .collect();
+            // Sans référence partagée, chaque nature ne monte que les deux niveaux historiques :
+            // le niveau partagé n'apparaît qu'avec une référence (amendement #146).
             assert_eq!(
                 names,
-                MEMORY_MODULE_NAMES.to_vec(),
+                vec!["memory_session", "memory_user"],
                 "modules de Memory pour {kind:?}"
             );
         }
@@ -539,6 +606,171 @@ mod tests {
             bob_s1.text() == "0/0",
             "bob ne voit rien, même en s1 d'alice: {}",
             bob_s1.text()
+        );
+    }
+
+    /// Scenario « un agent de travail avec une référence reçoit `memory_shared`, écrit sous la
+    /// portée partagée (#146) » : avec une référence, un agent de travail monte `memory_shared`
+    /// entre `memory_session` et `memory_user` ; la ligne écrite est lue par le store du même
+    /// sujet sous la portée (`subject`, `shared`, référence), et par aucun autre sujet.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn un_agent_de_travail_avec_une_reference_recoit_memory_shared() {
+        let db = test_db().await;
+        let alice = LymailleStores::new(db.clone(), "alice");
+        let bob = LymailleStores::new(db, "bob");
+        let session = SessionId::new("s1").expect("identifiant de session non vide");
+
+        // Les noms rendus pour `Work` avec une référence : la table complète, dans son ordre.
+        let sink: Arc<dyn EventSink> = Arc::new(NullSink::new());
+        let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(Timestamp::from_millis(1_000)));
+        let env = MemoryEnv {
+            stores: &alice,
+            session: &session,
+            sink: &sink,
+            clock: &clock,
+            shared_reference: Some("projet-1"),
+            #[cfg(feature = "embedding")]
+            embedding: None,
+        };
+        let names: Vec<&str> = memory_modules(AgentKind::Work, &env)
+            .expect("les modules de Memory se rendent")
+            .iter()
+            .map(|(name, _)| *name)
+            .collect();
+        assert_eq!(
+            names,
+            MEMORY_MODULE_NAMES.to_vec(),
+            "un agent de travail avec une référence monte les trois modules de Memory"
+        );
+
+        // L'écriture sous la portée partagée.
+        let ecrite = execute_avec_partagee(
+            AgentKind::Work,
+            &alice,
+            &session,
+            Some("projet-1"),
+            r#"memory_shared::create("note", "titre", "corps"); "ok""#,
+        )
+        .await;
+        assert!(
+            succeeded(&ecrite),
+            "l'agent de travail écrit la Memory partagée: {}",
+            ecrite.text()
+        );
+
+        // La ligne est lue par le store du même sujet, sous la portée (`alice`, shared, "projet-1").
+        let lue = alice
+            .memories()
+            .get(&MemoryScope::shared("projet-1"), "note")
+            .await
+            .expect("la lecture de la Memory partagée réussit");
+        assert_eq!(
+            lue.expect("la Memory partagée est en base").body(),
+            "corps",
+            "la ligne porte le corps écrit"
+        );
+
+        // Aucun autre sujet ne la lit : le niveau reste par utilisateur.
+        let chez_bob = bob
+            .memories()
+            .get(&MemoryScope::shared("projet-1"), "note")
+            .await
+            .expect("la lecture chez l'autre sujet réussit");
+        assert!(
+            chez_bob.is_none(),
+            "bob ne lit pas la Memory partagée d'alice sous la même référence"
+        );
+    }
+
+    /// Scenario « sans référence, ou pour un agent de configuration, `memory_shared` n'est pas
+    /// monté (#146) » : `None` et une référence blanche ne montent rien pour un agent de travail ;
+    /// une référence ne monte rien pour un agent de configuration — les droits par nature sont
+    /// ceux de la table de `lymaille`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sans_reference_ou_configuration_memory_shared_nest_pas_monte() {
+        let db = test_db().await;
+        let stores = LymailleStores::new(db, "alice");
+        let session = SessionId::new("s1").expect("identifiant de session non vide");
+
+        let cas: [(AgentKind, Option<&str>); 3] = [
+            (AgentKind::Work, None),
+            (AgentKind::Work, Some("   ")),
+            (AgentKind::Config, Some("projet-1")),
+        ];
+        for (kind, reference) in cas {
+            let sink: Arc<dyn EventSink> = Arc::new(NullSink::new());
+            let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(Timestamp::from_millis(1_000)));
+            let env = MemoryEnv {
+                stores: &stores,
+                session: &session,
+                sink: &sink,
+                clock: &clock,
+                shared_reference: reference,
+                #[cfg(feature = "embedding")]
+                embedding: None,
+            };
+            let names: Vec<&str> = memory_modules(kind, &env)
+                .expect("les modules de Memory se rendent")
+                .iter()
+                .map(|(name, _)| *name)
+                .collect();
+            assert!(
+                !names.iter().any(|name| name.contains("shared")),
+                "memory_shared n'est pas monté pour {kind:?} avec la référence {reference:?}: {names:?}"
+            );
+        }
+    }
+
+    /// Scenario « la mémoire de session survit à la réouverture de la session (#146) » : une session
+    /// qui a écrit une Memory de session la relit après une nouvelle assemblée des modules avec le
+    /// même sujet et le même identifiant de session — la portée la persiste ; un autre identifiant
+    /// ne voit rien.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn la_memoire_de_session_survit_a_la_reouverture_de_la_session() {
+        let db = test_db().await;
+        let stores = LymailleStores::new(db, "alice");
+        let s1 = SessionId::new("s1").expect("identifiant de session non vide");
+        let s2 = SessionId::new("s2").expect("identifiant de session non vide");
+
+        let ecrite = execute(
+            AgentKind::Work,
+            &stores,
+            &s1,
+            r#"memory_session::create("n", "t", "c"); "ok""#,
+        )
+        .await;
+        assert!(
+            succeeded(&ecrite),
+            "la session s1 écrit sa Memory de session: {}",
+            ecrite.text()
+        );
+
+        // Nouvelle assemblée des modules, même sujet, même identifiant de session : la lecture la trouve.
+        let relue = execute(AgentKind::Work, &stores, &s1, r#"memory_session::read("n").body"#).await;
+        assert!(
+            succeeded(&relue),
+            "la session rouverte relit sa Memory de session: {}",
+            relue.text()
+        );
+        assert_eq!(relue.text(), "c", "le corps relu est `c`");
+
+        // Un autre identifiant de session ne voit rien : la portée est l'identifiant de session.
+        let vide = execute(
+            AgentKind::Work,
+            &stores,
+            &s2,
+            r"memory_session::list().len().to_string()",
+        )
+        .await;
+        assert!(
+            succeeded(&vide),
+            "l'autre session liste son niveau: {}",
+            vide.text()
+        );
+        assert_eq!(
+            vide.text(),
+            "0",
+            "un autre identifiant de session ne voit aucune Memory"
         );
     }
 
@@ -809,6 +1041,7 @@ mod tests {
             session,
             sink: &sink,
             clock: &clock,
+            shared_reference: None,
             embedding,
         };
         let modules = memory_modules(kind, &env).expect("les modules de Memory se rendent");

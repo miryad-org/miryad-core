@@ -823,6 +823,7 @@ fn native_registrations(
         session: host.session_id,
         sink: host.sink,
         clock: host.clock,
+        shared_reference: None,
         #[cfg(feature = "embedding")]
         embedding: host.step.deps.embedding.as_ref(),
     };

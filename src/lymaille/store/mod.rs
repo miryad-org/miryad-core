@@ -72,7 +72,9 @@ pub use catalog::{SeaAgentStore, SeaProfileStore, SeaProviderStore};
 pub use draft::SeaDraftStore;
 pub use events::{LoggedEvent, ReplayPage, SeaEventLog};
 pub use memory::SeaMemoryStore;
-pub use memory_user::{MemoryScopeCount, memory_scopes, purge_subject_memories};
+pub use memory_user::{
+    MemoryScopeCount, delete_memory, list_memories, memory_scopes, purge_subject_memories, read_memory,
+};
 pub use purge::{PurgeReport, purge_sessions};
 pub use session::SeaSessionStore;
 pub use session_index::SeaSessionIndex;

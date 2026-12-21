@@ -130,6 +130,27 @@ pub trait LymailleHost: Send + Sync {
     ) -> Result<Vec<String>, HostError> {
         Ok(vec![])
     }
+
+    /// Rend la **référence** du niveau partagé des `Memory` pour `caller` (amendement #146,
+    /// ./host.sdd) : `context` est le nom du contexte lié à la session (vide sans contexte) ;
+    /// la valeur rendue est la référence du niveau partagé (chez l'application hôte :
+    /// l'identifiant du projet du contexte). Le niveau reste **par utilisateur** : la portée du
+    /// store est (`subject`, `shared`, référence) (`./store/memory.sdd`), jamais partagée entre
+    /// deux sujets — `lymaille` n'a aucune notion de projet partagé, la référence n'est qu'une
+    /// clé de portée. `None` ou une chaîne vide/blanche = aucun niveau partagé monté pour cette
+    /// session. Défaut : `Ok(None)` — aucun niveau partagé, comportement actuel.
+    ///
+    /// # Errors
+    ///
+    /// `HostError` si la résolution d'hôte échoue — erreur sans contenu, cf.
+    /// [`LymailleHost::resolve_mcp`].
+    async fn shared_memory_reference(
+        &self,
+        _context: &str,
+        _caller: &CallerPrincipal,
+    ) -> Result<Option<String>, HostError> {
+        Ok(None)
+    }
 }
 
 /// Requête de [`LymailleHost::resolve_mcp`] : l'identifiant du contexte de la session et le rôle
@@ -593,6 +614,27 @@ mod tests {
             rendus,
             vec!["perso".to_owned()],
             "les noms ajoutés traversent pour l'appelant désigné"
+        );
+    }
+
+    /// `Scenario` de la tâche « #146-a » de ./host.sdd (« l'hôte vide ne fournit aucune
+    /// référence de mémoire partagée ») : l'`EmptyHost` des tests de ce fichier — un hôte qui
+    /// n'implémente aucune méthode — rend `Ok(None)` pour `shared_memory_reference` : aucun
+    /// niveau partagé monté par défaut pour la session.
+    #[tokio::test]
+    async fn un_hote_vide_ne_fournit_aucune_reference_de_memoire_partagee() {
+        struct EmptyHost;
+        #[async_trait]
+        impl LymailleHost for EmptyHost {}
+
+        let host: SharedHost = std::sync::Arc::new(EmptyHost);
+        let rendu = host
+            .shared_memory_reference("G_projet", &caller())
+            .await
+            .expect("le défaut de shared_memory_reference ne peut pas échouer");
+        assert!(
+            rendu.is_none(),
+            "aucun niveau partagé par défaut, obtenu : {rendu:?}"
         );
     }
 
