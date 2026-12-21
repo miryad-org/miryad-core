@@ -24,6 +24,7 @@ Exposes:
   `TriggersConfig` — `pub struct`, champs privés, `TriggersConfig::new(workflow: WorkflowConfig, http: reqwest::Client) -> Self` puis `with_internal(self, binding: InternalBinding) -> Result<Self, TriggersError>` (`006` si le nom est déjà pris) et
     `with_sync_interval_secs(self, secs: u64) -> Self` (`#[must_use]`, défaut `30`). `Clone`, `Debug` manuel. Accesseurs `pub(crate)` : `workflow()`, `http()`, `internal()`, `internal_named(&str)`, `sync_interval_secs()`.
   `configure(config: TriggersConfig) -> Result<(), TriggersError>` — pose la cellule ; second appel : `AlreadyConfigured` (`005`), sans changement ; `sync_interval_secs == 0` : `InvalidRegistration`. `pub(crate) fn current() -> Result<&'static TriggersConfig, TriggersError>` — `NotConfigured` (`004`) avant.
+  **Amendement #145** : `TriggersConfig::with_launcher(self, launcher: std::sync::Arc<dyn crate::triggers::launcher::RunLauncher>) -> Self` (`#[must_use]`, remplace un lanceur déjà posé) et l'accesseur `pub(crate) fn launcher(&self) -> Option<&std::sync::Arc<dyn RunLauncher>>` (`None` par défaut). `Clone` copie l'`Arc` ; `Debug` rend `launcher: true|false`, jamais le contenu.
 
 Must:
   Ne poser aucun défaut implicite avant `configure`. Ne jamais afficher un DAG, des variables ni une URL d'ingress dans un `Debug`, un message ou un journal.
@@ -59,6 +60,8 @@ Tasks:
             à retirer là où ils deviennent consommés, hors périmètre de ce cycle.
     Validé 2026-12-05 (validator PASS : cinq Scenario nommés, accesseurs `InternalBinding` inscrits à l'Exposes ; batterie verte).
 
+  [x] #145 Ajouter `with_launcher`/`launcher()` : tests d'abord (défaut `None`, `with_launcher` puis `launcher().is_some()`, `Clone` conserve le lanceur, `Debug` sans fuite, `configure` accepte une configuration avec lanceur), puis ./config.rs. Après ./launcher.sdd. — Validé 2026-12-21 (validator Sonnet PASS, batterie de lot : cinq profils, hack, tree, lint, bancs PostgreSQL)
+
 Done when:
   Les `Scenario` sont verts sur `triggers` et `--all-features` ; la spec est relue et approuvée avant ./config.rs.
 
@@ -86,3 +89,8 @@ Scenario: une période de synchronisation nulle est refusée
   Given `with_sync_interval_secs(0)`
   When `configure` est appelée
   Then `InvalidRegistration` et la cellule reste vide
+
+Scenario: un lanceur posé survit au clone et reste muet dans le Debug (issue #145)
+  Given une `TriggersConfig` construite avec `with_launcher(Arc::new(lanceur_factice))`
+  When on la clone puis qu'on formate le clone avec `{:?}`
+  Then `launcher()` rend `Some` sur l'original et sur le clone ; la sortie `Debug` contient `launcher: true` et rien du lanceur

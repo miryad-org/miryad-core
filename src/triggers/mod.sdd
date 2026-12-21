@@ -14,9 +14,9 @@ References:
   ./error.sdd ./model.sdd ./entity.sdd ./migration.sdd ./config.sdd ./consumer.sdd ./schedule.sdd ./firing.sdd — enfants
 
 Exposes:
-  Déclarations, ordre alphabétique : `pub mod config; pub mod consumer; pub mod entity; pub mod error; pub mod firing; pub mod model; pub mod schedule;` et `pub(crate) mod migration;`.
+  Déclarations, ordre alphabétique : `pub mod config; pub mod consumer; pub mod entity; pub mod error; pub mod firing; pub mod launcher; pub mod model; pub mod schedule;` et `pub(crate) mod migration;`.
   Ré-exports plats : `TriggersError`, `TriggersFailure` (de `error`) ; `MIN_INTERVAL_SECS`, `MAX_INTERVAL_SECS`, `validate_name`, `validate_source`, `slot_of`, `schedule_run_key`, `event_run_key`, `internal_run_key`, `event_vars`, `schedule_vars` (de `model`) ;
-    `InternalBinding`, `TriggersConfig`, `configure` (de `config`) ; `TriggersConsumer` (de `consumer`) ; `TriggersJob`, `sync_chains`, `start_triggers` (de `schedule`).
+    `InternalBinding`, `TriggersConfig`, `configure` (de `config`) ; `RunLauncher`, `LaunchRequest`, `LaunchTrigger`, `LaunchOutcome`, `LaunchError` (de `launcher`, amendement #145) ; `TriggersConsumer` (de `consumer`) ; `TriggersJob`, `sync_chains`, `start_triggers` (de `schedule`).
   `pub(crate) fn migrations() -> Vec<Box<dyn MigrationTrait>>` ré-exporté de `migration` pour `/src/migration/mod.rs`.
 
 Must:

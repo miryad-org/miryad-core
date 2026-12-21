@@ -10,12 +10,14 @@
 //! cellule par [`current`] ; la configuration elle-même ne lance rien.
 
 use std::fmt;
+use std::sync::Arc;
 use std::sync::OnceLock;
 
 use serde_json::Map;
 use serde_json::Value;
 
 use super::error::TriggersError;
+use super::launcher::RunLauncher;
 use super::model::MAX_INTERVAL_SECS;
 use super::model::MIN_INTERVAL_SECS;
 use crate::workflow::client::WorkflowConfig;
@@ -127,6 +129,9 @@ pub struct TriggersConfig {
     internal: Vec<InternalBinding>,
     /// Période de la chaîne de synchronisation `triggers:sync`, en secondes (`./schedule.sdd`).
     sync_interval_secs: u64,
+    /// Le lanceur optionnel de l'hôte pour les liaisons de données (issue #145, `./launcher.sdd`)
+    /// — `None` par défaut ; la configuration ne fait que le porter, elle ne l'appelle jamais.
+    launcher: Option<Arc<dyn RunLauncher>>,
 }
 
 impl TriggersConfig {
@@ -139,6 +144,7 @@ impl TriggersConfig {
             http,
             internal: Vec::new(),
             sync_interval_secs: DEFAULT_SYNC_INTERVAL_SECS,
+            launcher: None,
         }
     }
 
@@ -166,6 +172,15 @@ impl TriggersConfig {
         self
     }
 
+    /// Pose le lanceur optionnel de l'hôte (`./launcher.sdd`, amendement #145) : remplace un
+    /// lanceur déjà posé. La configuration ne fait que le porter — elle ne l'appelle jamais
+    /// (`Must not` de `./config.sdd`).
+    #[must_use]
+    pub fn with_launcher(mut self, launcher: Arc<dyn RunLauncher>) -> Self {
+        self.launcher = Some(launcher);
+        self
+    }
+
     /// L'accès à l'ingress Restate.
     pub(crate) fn workflow(&self) -> &WorkflowConfig {
         &self.workflow
@@ -190,6 +205,11 @@ impl TriggersConfig {
     pub(crate) fn sync_interval_secs(&self) -> u64 {
         self.sync_interval_secs
     }
+
+    /// Le lanceur posé par l'hôte, s'il y en a un ; `None` par défaut (amendement #145).
+    pub(crate) fn launcher(&self) -> Option<&Arc<dyn RunLauncher>> {
+        self.launcher.as_ref()
+    }
 }
 
 impl Clone for TriggersConfig {
@@ -205,19 +225,24 @@ impl Clone for TriggersConfig {
             http: self.http.clone(),
             internal: self.internal.clone(),
             sync_interval_secs: self.sync_interval_secs,
+            // Amendement #145 : le `Clone` copie l'`Arc` du lanceur — même référence, rien de
+            // recréé (« un lanceur posé survit au clone », `Scenario`).
+            launcher: self.launcher.clone(),
         }
     }
 }
 
-#[allow(clippy::missing_fields_in_debug)] // ./config.sdd Exposes : Debug manuel — types, noms des liaisons internes et période, jamais une URL d'ingress ni un DAG.
+#[allow(clippy::missing_fields_in_debug)] // ./config.sdd Exposes (amendement #145) : Debug manuel — types, noms des liaisons internes, période et présence du lanceur, jamais une URL d'ingress, un DAG, une variable ni le lanceur.
 impl fmt::Debug for TriggersConfig {
-    /// Types et paramètres nommés seulement : aucune URL, aucun DAG, aucune variable.
+    /// Types et paramètres nommés seulement : aucune URL, aucun DAG, aucune variable, aucun
+    /// lanceur — sa présence seulement (`launcher: true|false`).
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TriggersConfig")
             .field("workflow", &"WorkflowConfig")
             .field("http", &"reqwest::Client")
             .field("internal", &self.internal)
             .field("sync_interval_secs", &self.sync_interval_secs)
+            .field("launcher", &self.launcher.is_some())
             .finish()
     }
 }
@@ -250,12 +275,19 @@ pub(crate) fn current() -> Result<&'static TriggersConfig, TriggersError> {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt;
+    use std::sync::Arc;
+
     use super::DEFAULT_SYNC_INTERVAL_SECS;
     use super::InternalBinding;
     use super::TriggersConfig;
     use super::configure;
     use super::current;
     use crate::triggers::error::TriggersError;
+    use crate::triggers::launcher::LaunchError;
+    use crate::triggers::launcher::LaunchOutcome;
+    use crate::triggers::launcher::LaunchRequest;
+    use crate::triggers::launcher::RunLauncher;
     use crate::workflow::client::WorkflowConfig;
     use crate::workflow::definition::DagSteps;
     use crate::workflow::definition::OnFailure;
@@ -471,6 +503,110 @@ mod tests {
                 .map(InternalBinding::interval_secs),
             Some(300),
             "internal_named recherche par nom"
+        );
+    }
+
+    /// Lanceur factice de l'`Exposes` amendement #145 : jamais appelé par ces tests — la
+    /// configuration ne fait que le porter (`Must not`). Son `Debug` rend une marque qui ne doit
+    /// jamais paraître dans le `Debug` d'une configuration.
+    struct LanceurFactice;
+
+    #[async_trait::async_trait]
+    impl RunLauncher for LanceurFactice {
+        async fn launch(&self, _request: LaunchRequest<'_>) -> Result<LaunchOutcome, LaunchError> {
+            Err(LaunchError::permanent(
+                "le lanceur de test ne doit jamais être appelé",
+            ))
+        }
+    }
+
+    impl fmt::Debug for LanceurFactice {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("LANCEUR-FACTICE-MUET")
+        }
+    }
+
+    /// L'`Exposes` amendement #145 : `launcher()` vaut `None` par défaut — `new` ne pose aucun
+    /// lanceur.
+    #[test]
+    fn le_lanceur_est_absent_par_defaut() {
+        assert!(
+            config_de_base().launcher().is_none(),
+            "`new` ne pose aucun lanceur"
+        );
+    }
+
+    /// Scenario « un lanceur posé survit au clone et reste muet dans le Debug » :
+    /// `with_launcher` pose le lanceur (`launcher()` rend `Some`), `Clone` copie l'`Arc`
+    /// (l'original et le clone partagent la même référence), et le `Debug` du clone rend
+    /// `launcher: true` sans rien du lanceur ; sans lanceur, il rend `launcher: false`.
+    #[test]
+    fn scenario_un_lanceur_pose_survit_au_clone_et_reste_muet_dans_le_debug() {
+        let lanceur: Arc<dyn RunLauncher> = Arc::new(LanceurFactice);
+        let config = config_de_base().with_launcher(lanceur);
+        assert!(config.launcher().is_some(), "`with_launcher` pose le lanceur");
+        let clone = config.clone();
+        assert!(clone.launcher().is_some(), "`Clone` conserve le lanceur");
+        assert!(
+            Arc::ptr_eq(
+                config.launcher().expect("le lanceur est posé"),
+                clone.launcher().expect("le lanceur est posé sur le clone")
+            ),
+            "`Clone` copie l'`Arc` du lanceur — même référence, rien de recréé"
+        );
+        let rendu = format!("{clone:?}");
+        assert!(
+            rendu.contains("launcher: true"),
+            "le `Debug` d'une configuration avec lanceur rend `launcher: true` : {rendu}"
+        );
+        assert!(
+            !rendu.contains("LANCEUR-FACTICE-MUET"),
+            "le `Debug` ne rend rien du lanceur : {rendu}"
+        );
+        let sans_lanceur = format!("{:?}", config_de_base());
+        assert!(
+            sans_lanceur.contains("launcher: false"),
+            "sans lanceur posé, le `Debug` rend `launcher: false` : {sans_lanceur}"
+        );
+    }
+
+    /// L'`Exposes` amendement #145 : `with_launcher` « remplace un lanceur déjà posé » — un
+    /// second posage laisse la référence du second portée.
+    #[test]
+    fn with_launcher_remplace_un_lanceur_deja_pose() {
+        let premier: Arc<dyn RunLauncher> = Arc::new(LanceurFactice);
+        let deuxieme: Arc<dyn RunLauncher> = Arc::new(LanceurFactice);
+        let config = config_de_base()
+            .with_launcher(premier.clone())
+            .with_launcher(deuxieme.clone());
+        let pose = config.launcher().expect("un lanceur est posé");
+        assert!(
+            Arc::ptr_eq(pose, &deuxieme),
+            "le second posage remplace le premier"
+        );
+        assert!(
+            !Arc::ptr_eq(pose, &premier),
+            "le premier lanceur est bien remplacé"
+        );
+    }
+
+    /// Complément de la `Tasks` #145 (« `configure` accepte une configuration avec lanceur ») :
+    /// la pose `Ok` complète exige un processus dédié (la cellule de `tests/`), car aucun test
+    /// inline de ce processus ne pose jamais une configuration valide (voir
+    /// `current_rend_not_configured_avant_toute_pose`). Ce que ce processus peut prouver est
+    /// verrouillé ici : `configure` d'une configuration portant un lanceur et une période nulle
+    /// rend toujours `InvalidRegistration` et la cellule reste vide — le lanceur ne change rien
+    /// à la validation de `configure`.
+    #[test]
+    fn configure_refuse_un_intervalle_nul_meme_avec_un_lanceur() {
+        let config = config_de_base()
+            .with_launcher(Arc::new(LanceurFactice))
+            .with_sync_interval_secs(0);
+        let err = configure(config).expect_err("sync_interval_secs = 0 doit être refusé, lanceur ou non");
+        assert_eq!(err, TriggersError::InvalidRegistration, "{err}");
+        assert!(
+            matches!(current(), Err(TriggersError::NotConfigured)),
+            "la cellule doit rester vierge : aucun test inline ne pose une configuration valide"
         );
     }
 }

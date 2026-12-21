@@ -261,7 +261,7 @@ Tasks:
   [x] #148 Ré-exporter les deux fonctions publiques avec context à plat : test de chemins d'abord, puis ./mod.rs et ../../tests/workflow_flat_paths.rs.
     Validé 2026-12-21 (validator Sonnet PASS : ré-exports plats et test de chemins))
 
-  [ ] #145 Ré-exporter à plat `trigger_run_keyed_with_context` et `KeyedRun` : test de chemins d'abord (../../tests/workflow_flat_paths.rs), puis ./mod.rs. Après la tâche #145 de ./client.sdd.
+  [x] #145 Ré-exporter à plat `trigger_run_keyed_with_context` et `KeyedRun` : test de chemins d'abord (../../tests/workflow_flat_paths.rs), puis ./mod.rs. Après la tâche #145 de ./client.sdd. — Validé 2026-12-21 (validator Sonnet PASS, batterie de lot : cinq profils, hack, tree, lint, bancs PostgreSQL)
 
 Done when:
   Les neuf specs enfants (`error`, `client`, `step`, `dispatcher`, `definition`, `interpreter`,

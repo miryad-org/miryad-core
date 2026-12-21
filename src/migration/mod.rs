@@ -1,11 +1,14 @@
 //! Migrations internes (`miryad_*`) — à appliquer via [`Migrator`](crate::migration::Migrator)::`up`.
 
+mod lock;
 mod m20260822_000001_create_api_tokens;
 mod m20260822_000002_create_users_groups;
 mod m20260822_000003_seed_admin_group;
 #[cfg(feature = "workflow")]
 mod m20260923_000001_create_workflow_definitions;
 mod m20260930_000001_index_api_tokens_subject;
+
+pub use lock::up_locked;
 
 use sea_orm::sea_query::IntoIden;
 

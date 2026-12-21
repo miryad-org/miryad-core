@@ -234,6 +234,91 @@ pub enum SessionEventKind {
         /// Identifiant du watcher désarmé par le plafond horaire.
         watcher: String,
     },
+    /// Un fragment du texte de raisonnement d'un tour (`EventKind::ReasoningDelta`,
+    /// `lymaille` 0.7.3, `agent-sessions/session#FR-21`) : il suit les fragments de texte dans
+    /// l'ordre d'émission ; le texte est déjà masqué avant troncature et plafonné par le profil
+    /// amont. Le mappage le recopie sans transformation.
+    ReasoningDelta {
+        /// Rang du tour auquel appartient le fragment.
+        #[ts(type = "number")]
+        turn: u64,
+        /// Texte du fragment de raisonnement, déjà masqué et plafonné par l'amont.
+        text: String,
+    },
+    /// Statistiques d'un tour terminé (`EventKind::TurnStats`, `lymaille` 0.7.3,
+    /// `agent-sessions/session#FR-22`) : une par tour ayant émis `TurnStarted`, avant
+    /// `TurnEnded`. Les trois `Option` sont omis du JSON quand absents ; `ttft_ms` porte une
+    /// entrée par tentative d'inférence, `null` pour une tentative sans fragment de texte.
+    TurnStats {
+        /// Rang du tour dans sa session.
+        #[ts(type = "number")]
+        turn: u64,
+        /// Durée totale du tour, en millisecondes.
+        #[ts(type = "number")]
+        elapsed_ms: u64,
+        /// Somme des durées des tentatives d'inférence du tour, en millisecondes.
+        #[ts(type = "number")]
+        inference_ms: u64,
+        /// Temps passé des appels d'outils du tour, en millisecondes, sans double-comptage des
+        /// appels imbriqués.
+        #[ts(type = "number")]
+        tools_ms: u64,
+        /// Nombre de tentatives d'inférence du runner principal, rejouages compris, sans les
+        /// appels du résumeur de compaction.
+        #[ts(type = "number")]
+        steps: u64,
+        /// Jetons des prompts, accumulés sur les événements [`TokenUsage`](Self::TokenUsage) du
+        /// tour.
+        #[ts(type = "number")]
+        prompt_tokens: u64,
+        /// Jetons des complétions, accumulés sur les événements [`TokenUsage`](Self::TokenUsage)
+        /// du tour.
+        #[ts(type = "number")]
+        completion_tokens: u64,
+        /// Jetons de raisonnement, accumulés sur les valeurs reportées seulement ; absent du
+        /// JSON quand le serveur n'en a reporté aucun.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(type = "number")]
+        reasoning_tokens: Option<u64>,
+        /// Temps jusqu'au premier jeton de chaque tentative, en millisecondes ; `null` pour une
+        /// tentative qui n'a reçu aucun fragment de texte.
+        #[ts(type = "Array<number | null>")]
+        ttft_ms: Vec<Option<u64>>,
+        /// Moyenne des valeurs présentes de `ttft_ms`, arrondie vers le bas ; absente du JSON
+        /// quand aucune tentative n'a reçu de fragment de texte.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(type = "number")]
+        mean_ttft_ms: Option<u64>,
+        /// Jetons par seconde en millièmes (`completion_tokens * 1000 / inference_ms`, arrondi
+        /// vers le bas) ; absent du JSON quand `inference_ms` est nul.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(type = "number")]
+        tokens_per_second_milli: Option<u64>,
+    },
+    /// Jetons utilisés dans la fenêtre de contexte de la session (`EventKind::ContextUsage`,
+    /// `lymaille` 0.7.3, `agent-sessions/context-window#FR-12`) : des comptages seulement, aucun
+    /// contenu de session.
+    ContextUsage {
+        /// Jetons utilisés dans la fenêtre de contexte.
+        #[ts(type = "number")]
+        used: u64,
+        /// Nombre maximal de jetons de la fenêtre de contexte.
+        #[ts(type = "number")]
+        max: u64,
+        /// L'usage est une estimation plutôt qu'un comptage exact.
+        estimated: bool,
+    },
+    /// La fenêtre de contexte de la session a été compactée (`EventKind::ContextCompacted`,
+    /// `lymaille` 0.7.3, `agent-sessions/context-window#FR-12`) : des comptages de jetons
+    /// seulement, aucun contenu de session.
+    ContextCompacted {
+        /// Jetons avant la compaction.
+        #[ts(type = "number")]
+        before: u64,
+        /// Jetons après la compaction.
+        #[ts(type = "number")]
+        after: u64,
+    },
     /// Événement amont non reflété (`MemoryChanged`, `TargetOpened` et toute variante future) :
     /// le nom de variante tel que `lymaille` le sérialise, aucun contenu.
     Other {
@@ -283,7 +368,8 @@ impl From<&Event> for SessionEvent {
 /// (`AgentDefinition`, `ModelProfile`, `Provider`, `Toolset` avec `Skill`/`TypeRequirement`/
 /// `ParamDecl`/`RoleDecl`, `ContextType` avec `RoleSpec`, `ToolsetContext` avec `ContextLevel`)
 /// et les types dont leurs déclarations importent les déclarations (`AgentKind`, `SandboxLimits`,
-/// `SamplingParams`, `ReplayMode`, `ProviderLevel`, `SessionKind`, et `JsonValue` pour les champs
+/// `SamplingParams`, `ReasoningEventsConfig` — amendement lymaille 0.7.3, importée par
+/// `ModelProfile` —, `ReplayMode`, `ProviderLevel`, `SessionKind`, et `JsonValue` pour les champs
 /// `serde_json::Value` de la bibliothèque amont), les `Model` des dix ressources de
 /// `../definitions/` (un fichier nommé d'après l'entité : `agent.ts`, `private_agent.ts`, …), et
 /// les corps de requête et de réponse de la surface de session de `../http/routes.sdd`
@@ -314,6 +400,10 @@ pub fn export_typescript(dir: &Path) -> Result<Vec<PathBuf>, LymailleError> {
         export_one::<::lymaille::AgentKind>(dir, "AgentKind"),
         export_one::<::lymaille::SandboxLimits>(dir, "SandboxLimits"),
         export_one::<::lymaille::SamplingParams>(dir, "SamplingParams"),
+        // Amendement lymaille 0.7.3 : `ModelProfile` importe sa configuration d'événements de
+        // raisonnement (`reasoning_events`) — fermeture complète des imports, `Must` de
+        // ./event.sdd (arbitrage du 2026-11-16).
+        export_one::<::lymaille::ReasoningEventsConfig>(dir, "ReasoningEventsConfig"),
         export_one::<::lymaille::ReplayMode>(dir, "ReplayMode"),
         export_one::<::lymaille::ProviderLevel>(dir, "ProviderLevel"),
         export_one::<::lymaille::ParamDecl>(dir, "ParamDecl"),
@@ -381,12 +471,20 @@ where
     Ok(path)
 }
 
-/// Variante amont vers sa variante typée : les 17 variantes reflétées champ à champ, toute autre
-/// variante (connue ou future) en `Other { name }` — conversion infaillible, `Must` de ./event.sdd.
+/// Variante amont vers sa variante typée : les 21 variantes reflétées champ à champ (la moitié
+/// « détails » — script, MCP, inférence, dépassement, réponse, bail, run interrompu — est mappée
+/// par [`kind_of_suite`], scindée pour la limite de lignes du harnais), toute autre variante
+/// (connue ou future) en `Other { name }` — conversion infaillible, `Must` de ./event.sdd.
 fn kind_of(kind: &EventKind) -> SessionEventKind {
     match kind {
         EventKind::TurnStarted { turn } => SessionEventKind::TurnStarted { turn: turn.get() },
         EventKind::TextDelta { turn, text } => SessionEventKind::TextDelta {
+            turn: turn.get(),
+            text: text.clone(),
+        },
+        // Amendement lymaille 0.7.3 (issues lymaille#48, #49) : le fragment de raisonnement est
+        // recopié tel quel — déjà masqué et plafonné par l'amont, sans nouveau masquage.
+        EventKind::ReasoningDelta { turn, text } => SessionEventKind::ReasoningDelta {
             turn: turn.get(),
             text: text.clone(),
         },
@@ -402,6 +500,33 @@ fn kind_of(kind: &EventKind) -> SessionEventKind {
             // porté par le hub via `publish_assembly_failure`, jamais par un miroir.
             code: None,
         },
+        // Amendement lymaille 0.7.3 (issue lymaille#49) : les statistiques du tour sont recopiées
+        // sans transformation ; les trois `Option` restent absentes du JSON quand elles le sont.
+        EventKind::TurnStats {
+            turn,
+            elapsed_ms,
+            inference_ms,
+            tools_ms,
+            steps,
+            prompt_tokens,
+            completion_tokens,
+            reasoning_tokens,
+            ttft_ms,
+            mean_ttft_ms,
+            tokens_per_second_milli,
+        } => SessionEventKind::TurnStats {
+            turn: turn.get(),
+            elapsed_ms: *elapsed_ms,
+            inference_ms: *inference_ms,
+            tools_ms: *tools_ms,
+            steps: *steps,
+            prompt_tokens: *prompt_tokens,
+            completion_tokens: *completion_tokens,
+            reasoning_tokens: *reasoning_tokens,
+            ttft_ms: ttft_ms.clone(),
+            mean_ttft_ms: *mean_ttft_ms,
+            tokens_per_second_milli: *tokens_per_second_milli,
+        },
         EventKind::RunEnded { run, outcome } => SessionEventKind::RunEnded {
             run: run.as_str().to_owned(),
             outcome: outcome_of(*outcome),
@@ -415,6 +540,33 @@ fn kind_of(kind: &EventKind) -> SessionEventKind {
         EventKind::ReviewRequested { reason } => SessionEventKind::ReviewRequested {
             reason: reason.clone(),
         },
+        // Amendement lymaille 0.7.3 (issue lymaille#49) : la fenêtre de contexte, comptages
+        // seulement, jamais un contenu de session.
+        EventKind::ContextUsage { used, max, estimated } => SessionEventKind::ContextUsage {
+            used: *used,
+            max: *max,
+            estimated: *estimated,
+        },
+        EventKind::ContextCompacted { before, after } => SessionEventKind::ContextCompacted {
+            before: *before,
+            after: *after,
+        },
+        // La moitié « détails » est mappée par `kind_of_suite` : `kind_of` dépasserait la limite
+        // de lignes du harnais (`clippy::too_many_lines`, pedantic en `deny` — convention de ce
+        // fichier, aucun `#[allow]`). Toute variante inconnue de part et d'autre reste en
+        // `Other { name }` — conversion infaillible.
+        other => kind_of_suite(other),
+    }
+}
+
+/// La moitié « détails » du mappage amont, scindée hors de [`kind_of`] pour la limite de lignes
+/// du harnais (`clippy::too_many_lines`, pedantic en `deny` — convention de ce fichier, aucun
+/// `#[allow]`) : le résumé du record de script, l'appel MCP, la reconnexion MCP, le rejouage
+/// d'inférence, le dépassement de délai, la réponse coupée, la réponse vide, la perte du bail de
+/// tour, le run interrompu et le repli [`Other`](SessionEventKind::Other). Conversion
+/// infaillible, `Must` de ./event.sdd.
+fn kind_of_suite(kind: &EventKind) -> SessionEventKind {
+    match kind {
         // Résumé du record de script : agent, durée, résultat déjà tronqué, troncature et
         // erreur ; le source **déjà masqué** par `lymaille` est porté et borné à 16 384
         // caractères à une frontière de caractère (issue #125, amendement du 2026-12-13).
@@ -488,7 +640,9 @@ const SCRIPT_BORNE: usize = 16_384;
 /// Borne le source `script` à [`SCRIPT_BORNE`] caractères à une frontière de caractère : rend le
 /// source borné et un drapeau disant s'il a perdu des caractères à la borne. Le source porté est
 /// déjà masqué par `lymaille` (jamais un secret) ; cette borne est la seule coupe appliquée ici.
-fn borne_script(script: &str) -> (String, bool) {
+/// Partagée avec la route d'historique (`../http/routes.sdd`, issue #144) : le source relu de
+/// l'état persisté est borné comme le source du direct.
+pub(crate) fn borne_script(script: &str) -> (String, bool) {
     if script.chars().count() <= SCRIPT_BORNE {
         return (script.to_owned(), false);
     }
@@ -1250,7 +1404,7 @@ pub(crate) mod tests {
     /// dix `Model` (fichiers nommés d'après l'entité, comme les `Scenario` de
     /// `../definitions/*.sdd`) et les neuf corps de la surface de session
     /// (`../http/routes.sdd`).
-    const EXPECTED_EXPORTS: [&str; 41] = [
+    const EXPECTED_EXPORTS: [&str; 42] = [
         "SessionEvent.ts",
         "SessionEventKind.ts",
         "SessionOutcome.ts",
@@ -1258,6 +1412,7 @@ pub(crate) mod tests {
         "AgentKind.ts",
         "SandboxLimits.ts",
         "SamplingParams.ts",
+        "ReasoningEventsConfig.ts",
         "ReplayMode.ts",
         "ProviderLevel.ts",
         "ParamDecl.ts",
@@ -1786,5 +1941,233 @@ pub(crate) mod tests {
             assert_eq!(mirrored.kind, expected);
             assert_eq!(mirrored.session, "s1");
         }
+    }
+
+    /// Scenario « `reasoning_delta` est reflété sans transformation » (lymaille 0.7.3, issues
+    /// lymaille#48) : la variante amont `ReasoningDelta` se miroite en variante typée sous
+    /// `type` = `reasoning_delta`, champs recopiés tels quels, jamais `Other`.
+    #[test]
+    fn un_reasoning_delta_est_reflete_sans_transformation() {
+        let upstream = event(
+            "s1",
+            EventKind::ReasoningDelta {
+                turn: TurnId::new(3),
+                text: "pense".to_owned(),
+            },
+        );
+        let mirrored = SessionEvent::from(&upstream);
+        assert!(
+            !matches!(mirrored.kind, SessionEventKind::Other { .. }),
+            "`ReasoningDelta` est une variante typée, pas un `Other` : {:?}",
+            mirrored.kind
+        );
+        let value = serde_json::to_value(&mirrored).expect("un miroir sérialise");
+        assert_eq!(
+            value["kind"],
+            json!({"type": "reasoning_delta", "turn": 3, "text": "pense"}),
+            "le JSON du miroir est exactement celui du Scenario : {value}"
+        );
+        assert!(
+            value["kind"]["turn"].is_number(),
+            "`turn` est un nombre JSON : {value}"
+        );
+    }
+
+    /// Scenario « `turn_stats` omet les optionnels absents et garde les tentatives sans texte »
+    /// (lymaille 0.7.3, issue lymaille#49) : les trois `Option` absents sont omis du JSON,
+    /// `ttft_ms` rend `null` pour une tentative sans texte ; présents, les trois apparaissent.
+    #[test]
+    fn un_turn_stats_omet_les_optionnels_absents_et_garde_les_ttft_nuls() {
+        let sans_optionnels = EventKind::TurnStats {
+            turn: TurnId::new(1),
+            elapsed_ms: 900,
+            inference_ms: 0,
+            tools_ms: 0,
+            steps: 1,
+            prompt_tokens: 10,
+            completion_tokens: 5,
+            reasoning_tokens: None,
+            ttft_ms: vec![Some(120), None],
+            mean_ttft_ms: None,
+            tokens_per_second_milli: None,
+        };
+        let mirrored = SessionEvent::from(&event("s1", sans_optionnels));
+        assert!(
+            !matches!(mirrored.kind, SessionEventKind::Other { .. }),
+            "`TurnStats` est une variante typée, pas un `Other` : {:?}",
+            mirrored.kind
+        );
+        let value = serde_json::to_value(&mirrored).expect("un miroir sérialise");
+        assert_eq!(value["kind"]["type"], json!("turn_stats"));
+        assert_eq!(
+            value["kind"]["ttft_ms"],
+            json!([120, null]),
+            "une tentative sans texte est une entrée `null` de `ttft_ms` : {value}"
+        );
+        for absente in ["reasoning_tokens", "mean_ttft_ms", "tokens_per_second_milli"] {
+            assert!(
+                value["kind"].get(absente).is_none(),
+                "l'optionnel absent `{absente}` est omis du JSON : {value}"
+            );
+        }
+        let avec_optionnels = EventKind::TurnStats {
+            turn: TurnId::new(1),
+            elapsed_ms: 4_200,
+            inference_ms: 3_600,
+            tools_ms: 450,
+            steps: 2,
+            prompt_tokens: 1_200,
+            completion_tokens: 340,
+            reasoning_tokens: Some(80),
+            ttft_ms: vec![Some(210), None],
+            mean_ttft_ms: Some(210),
+            tokens_per_second_milli: Some(94),
+        };
+        let complet = serde_json::to_value(SessionEvent::from(&event("s1", avec_optionnels)))
+            .expect("un miroir sérialise");
+        assert_eq!(complet["kind"]["type"], json!("turn_stats"));
+        assert_eq!(complet["kind"]["reasoning_tokens"], json!(80));
+        assert_eq!(complet["kind"]["ttft_ms"], json!([210, null]));
+        assert_eq!(complet["kind"]["mean_ttft_ms"], json!(210));
+        assert_eq!(complet["kind"]["tokens_per_second_milli"], json!(94));
+        for champ in [
+            "elapsed_ms",
+            "inference_ms",
+            "tools_ms",
+            "steps",
+            "prompt_tokens",
+            "completion_tokens",
+        ] {
+            assert!(
+                complet["kind"][champ].is_number(),
+                "`{champ}` est un nombre JSON : {complet}"
+            );
+        }
+    }
+
+    /// Scenario « `context_usage` et `context_compacted` sont reflétés » (lymaille 0.7.3, issue
+    /// lymaille#49) : les deux variantes de la fenêtre de contexte se miroitent en variantes
+    /// typées, jamais `Other`.
+    #[test]
+    fn un_context_usage_et_un_context_compacted_sont_refletes() {
+        let usage = SessionEvent::from(&event(
+            "s1",
+            EventKind::ContextUsage {
+                used: 900,
+                max: 4096,
+                estimated: true,
+            },
+        ));
+        assert!(
+            !matches!(usage.kind, SessionEventKind::Other { .. }),
+            "`ContextUsage` est une variante typée, pas un `Other` : {:?}",
+            usage.kind
+        );
+        let value = serde_json::to_value(&usage).expect("un miroir sérialise");
+        assert_eq!(
+            value["kind"],
+            json!({"type": "context_usage", "used": 900, "max": 4096, "estimated": true}),
+            "le JSON du miroir est exactement celui du Scenario : {value}"
+        );
+        let compacted = SessionEvent::from(&event(
+            "s1",
+            EventKind::ContextCompacted {
+                before: 3900,
+                after: 800,
+            },
+        ));
+        assert!(
+            !matches!(compacted.kind, SessionEventKind::Other { .. }),
+            "`ContextCompacted` est une variante typée, pas un `Other` : {:?}",
+            compacted.kind
+        );
+        let value_compacted = serde_json::to_value(&compacted).expect("un miroir sérialise");
+        assert_eq!(
+            value_compacted["kind"],
+            json!({"type": "context_compacted", "before": 3900, "after": 800}),
+            "le JSON du miroir est exactement celui du Scenario : {value_compacted}"
+        );
+    }
+
+    /// Scenario « les quatre types sont connus de la liste des types d'événements »
+    /// (lymaille 0.7.3) : `KNOWN_EVENT_TYPES` (`../http/routes/fix.rs`) porte les quatre noms
+    /// `snake_case` des nouvelles variantes.
+    #[test]
+    fn les_quatre_nouveaux_types_sont_connus_de_la_liste_des_types() {
+        let connus = crate::lymaille::http::routes::fix::KNOWN_EVENT_TYPES;
+        for name in [
+            "reasoning_delta",
+            "turn_stats",
+            "context_usage",
+            "context_compacted",
+        ] {
+            assert!(
+                connus.contains(&name),
+                "`{name}` figure dans `KNOWN_EVENT_TYPES` : {connus:?}"
+            );
+        }
+    }
+
+    /// Amendement lymaille 0.7.3 : `SessionEventKind.ts` porte les quatre nouvelles variantes —
+    /// noms `snake_case`, entiers typés `number` (jamais `bigint`), `ttft_ms` en
+    /// `Array<number | null>`, les trois optionnels en propriétés optionnelles ; la liste
+    /// rendue d'`export_typescript` ne compte aucun fichier de plus (`EXPECTED_EXPORTS`
+    /// inchangée : les variantes vivent dans l'enum déjà exporté, seule leur déclaration suit).
+    #[test]
+    fn lexport_type_couvre_les_variantes_lymaille_0_7_3() {
+        let dir = scratch_dir("export-lymaille-0-7-3");
+        let written = export_typescript(&dir).expect("l'export réussit dans un répertoire créé");
+        let expected: Vec<std::path::PathBuf> = EXPECTED_EXPORTS.iter().map(|name| dir.join(name)).collect();
+        assert_eq!(
+            written, expected,
+            "la liste rendue n'a aucun fichier de plus que la liste attendue"
+        );
+        let kinds =
+            std::fs::read_to_string(dir.join("SessionEventKind.ts")).expect("SessionEventKind.ts est écrit");
+        for name in [
+            "reasoning_delta",
+            "turn_stats",
+            "context_usage",
+            "context_compacted",
+        ] {
+            assert!(
+                kinds.contains(name),
+                "la variante `{name}` figure dans l'export : {kinds}"
+            );
+        }
+        for champ in [
+            "turn: number",
+            "elapsed_ms: number",
+            "inference_ms: number",
+            "tools_ms: number",
+            "steps: number",
+            "prompt_tokens: number",
+            "completion_tokens: number",
+            "used: number",
+            "max: number",
+            "before: number",
+            "after: number",
+        ] {
+            assert!(
+                kinds.contains(champ),
+                "`{champ}` est typé number (jamais bigint) : {kinds}"
+            );
+        }
+        assert!(
+            kinds.contains("ttft_ms: Array<number | null>"),
+            "`ttft_ms` est un tableau de nombres ou null : {kinds}"
+        );
+        for champ in [
+            "reasoning_tokens?: number",
+            "mean_ttft_ms?: number",
+            "tokens_per_second_milli?: number",
+        ] {
+            assert!(
+                kinds.contains(champ),
+                "`{champ}` est une propriété optionnelle typée number : {kinds}"
+            );
+        }
+        assert!(!kinds.contains("bigint"), "jamais de bigint : {kinds}");
+        std::fs::remove_dir_all(&dir).expect("le répertoire de test se nettoie");
     }
 }

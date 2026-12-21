@@ -22,6 +22,9 @@ use super::config::current;
 use super::entity;
 use super::error::TriggersError;
 use super::firing;
+use super::launcher::LaunchError;
+use super::launcher::LaunchRequest;
+use super::launcher::LaunchTrigger;
 use super::model::event_run_key;
 use super::model::event_vars;
 use crate::events::config::EventsConfig;
@@ -261,7 +264,9 @@ async fn servir_liaison(
 /// Le tir d'une liaison (`Exposes` (3)) : sujet du propriétaire (`011` si le compte a disparu),
 /// définition **du propriétaire** (`010` si absente ou illisible), variables et clé déterministes,
 /// puis `trigger_run_keyed` sous le `subject` du propriétaire — un `already_accepted` est un
-/// succès (rejeu). Jamais deux écritures, jamais l'attente d'un run.
+/// succès (rejeu). Quand un lanceur est posé sur la configuration (amendement #145), c'est
+/// `launcher.launch` qui est appelé **à la place** de `trigger_run_keyed` ; sans lanceur, le
+/// chemin Restate direct est inchangé. Jamais deux écritures, jamais l'attente d'un run.
 async fn tirer_liaison(
     db: &DatabaseConnection,
     config: &TriggersConfig,
@@ -315,6 +320,42 @@ async fn tirer_liaison(
     };
     let vars = event_vars(&liaison.vars, event);
     let cle = event_run_key(liaison.id, event.id);
+    // Amendement #145 : un lanceur posé sur la configuration est appelé **à la place** de
+    // `trigger_run_keyed` pour cette liaison de données ; sans lanceur, le chemin Restate
+    // direct est inchangé. Le texte d'une `LaunchError` n'est jamais journalisé ni rendu :
+    // seuls le code `012` (échec local de lancement, ./error.sdd) et l'identifiant de la
+    // liaison sont tracés.
+    if let Some(lanceur) = config.launcher() {
+        return match lanceur
+            .launch(LaunchRequest {
+                binding_id: i64::from(liaison.id),
+                binding_name: &liaison.name,
+                owner_subject: &proprietaire.subject,
+                definition: &definition_lue.steps,
+                vars: &vars,
+                trigger: LaunchTrigger::Event(event),
+                run_key: &cle,
+                workflow_name: workflow_name_or_none(&liaison.workflow_name),
+            })
+            .await
+        {
+            // `Ok` : issue neuve ou `already_accepted` — dans les deux cas, succès.
+            Ok(_) => Tirage::Fait,
+            Err(err) => {
+                tracing::error!(
+                    binding = liaison.id,
+                    code = TriggersError::Internal.code(),
+                    "trigger run launch failed"
+                );
+                match err {
+                    // `Retryable` : la remise sera rejouée ; `Permanent` : liaison cassée,
+                    // journalisée, la remise réussit (`./consumer.sdd`, amendement #145).
+                    LaunchError::Retryable(_) => Tirage::Retentable,
+                    LaunchError::Permanent(_) => Tirage::Casse,
+                }
+            }
+        };
+    }
     match trigger_run_keyed(
         config.workflow(),
         config.http(),
@@ -357,7 +398,15 @@ mod tests {
     use crate::events::dispatch::EventConsumer;
     use crate::triggers::config::TriggersConfig;
     use crate::triggers::entity;
+    use crate::triggers::launcher::LaunchError;
+    use crate::triggers::launcher::LaunchOutcome;
+    use crate::triggers::launcher::LaunchRequest;
+    use crate::triggers::launcher::LaunchTrigger;
+    use crate::triggers::launcher::RunLauncher;
+    use crate::triggers::model::event_run_key;
+    use crate::triggers::model::event_vars;
     use crate::users::user;
+    use crate::workflow::client::RunHandle;
     use crate::workflow::client::WorkflowConfig;
     use crate::workflow::definition;
     use crate::workflow::definition::DagSteps;
@@ -1460,6 +1509,235 @@ mod tests {
         assert!(
             db.into_transaction_log().is_empty(),
             "la règle en échec n'a rien lu : la sélection des liaisons n'est pas émise"
+        );
+    }
+
+    // ── Amendement #145 : le lanceur optionnel posé sur la configuration ──
+
+    /// Relevé d'une requête reçue par le lanceur (issue #145) : copies possédées — la
+    /// `LaunchRequest` emprunte des données que `tirer_liaison` possède et qui meurent avec
+    /// l'appel.
+    #[derive(Clone)]
+    struct Releve {
+        binding_id: i64,
+        binding_name: String,
+        owner_subject: String,
+        run_key: String,
+        workflow_name: Option<String>,
+        vars: serde_json::Map<String, serde_json::Value>,
+        declencheur: Option<(String, i64)>,
+        definition: DagSteps,
+    }
+
+    /// Lanceur enregistreur (Scenario #145 « un lanceur posé reçoit la requête complète à la
+    /// place de l'ingress ») : capture chaque requête reçue et rend toujours une issue neuve.
+    struct LanceurEnregistreur(Arc<Mutex<Vec<Releve>>>);
+
+    impl LanceurEnregistreur {
+        fn releves(&self) -> Vec<Releve> {
+            self.0.lock().expect("journal du lanceur").clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl RunLauncher for LanceurEnregistreur {
+        async fn launch(&self, request: LaunchRequest<'_>) -> Result<LaunchOutcome, LaunchError> {
+            let declencheur = match &request.trigger {
+                LaunchTrigger::Event(evenement) => Some((evenement.kind.clone(), evenement.id)),
+                LaunchTrigger::Slot(_) => None,
+            };
+            self.0.lock().expect("journal du lanceur").push(Releve {
+                binding_id: request.binding_id,
+                binding_name: request.binding_name.to_string(),
+                owner_subject: request.owner_subject.to_string(),
+                run_key: request.run_key.to_string(),
+                workflow_name: request.workflow_name.map(str::to_string),
+                vars: request.vars.clone(),
+                declencheur,
+                definition: request.definition.clone(),
+            });
+            Ok(LaunchOutcome::new(
+                RunHandle {
+                    run_key: request.run_key.to_string(),
+                    invocation_id: "invocation-lanceur".to_string(),
+                },
+                false,
+            ))
+        }
+    }
+
+    /// Lanceur qui rejette chaque tir (Scenario #145 « les erreurs du lanceur se classent comme
+    /// celles de l'ingress ») : `rejouable` rend `LaunchError::retryable("x")`, sinon
+    /// `LaunchError::permanent("y")` — les deux textes sont des marques qu'**aucune** trace ne
+    /// doit porter.
+    struct LanceurRejetant {
+        rejouable: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl RunLauncher for LanceurRejetant {
+        async fn launch(&self, _request: LaunchRequest<'_>) -> Result<LaunchOutcome, LaunchError> {
+            if self.rejouable {
+                Err(LaunchError::retryable("x"))
+            } else {
+                Err(LaunchError::permanent("y"))
+            }
+        }
+    }
+
+    /// Scenario « un lanceur posé reçoit la requête complète à la place de l'ingress » (issue
+    /// #145) : une configuration avec un lanceur enregistreur, une liaison d'événement dont la
+    /// définition du propriétaire existe, et un ingress factice qui échoue le test s'il est
+    /// appelé — le lanceur reçoit la clé déterministe, le `subject` du propriétaire, les
+    /// `event_vars`, le déclencheur `Event` et la définition du propriétaire ; l'ingress n'est
+    /// jamais appelé et la remise est un succès.
+    #[tokio::test]
+    async fn scenario_un_lanceur_pose_recoit_la_requete_complete_a_la_place_de_l_ingress() {
+        let lanceur = Arc::new(LanceurEnregistreur(Arc::new(Mutex::new(Vec::new()))));
+        let lanceur_pose: Arc<dyn RunLauncher> = lanceur.clone();
+        let stub = StubIngress::spawn(vec![accepted()]);
+        let db = db_liaison_ana();
+        let evenement = evenement(42, "feeds.entry.created", "feed/1", json!({"title": "n"}));
+        let rendu = lancer_pour_evenement(
+            &db,
+            &config_vers(&stub.url).with_launcher(lanceur_pose),
+            Some(&config_events_avec_audience("feeds.entry.created", vec![11])),
+            &evenement,
+        )
+        .await;
+        assert_eq!(
+            rendu,
+            Ok(Delivery::Done),
+            "la remise sous lanceur posé est un succès"
+        );
+        let releves = lanceur.releves();
+        assert_eq!(releves.len(), 1, "le lanceur a reçu exactement une requête");
+        let Some(releve) = releves.first() else {
+            panic!("le lanceur a reçu une requête");
+        };
+        assert_eq!(
+            releve.run_key,
+            event_run_key(3, 42),
+            "run_key == event_run_key(liaison.id, event.id)"
+        );
+        assert_eq!(releve.binding_id, 3, "l'identifiant de la liaison");
+        assert_eq!(
+            releve.binding_name, "liaison-3",
+            "le nom de la liaison de données (doc du champ de ./launcher.rs ; l'entité porte son propre `name`)"
+        );
+        assert_eq!(releve.owner_subject, "s-ana", "owner_subject du propriétaire");
+        assert_eq!(
+            releve.vars,
+            event_vars(&json!({}), &evenement),
+            "vars == event_vars(…)"
+        );
+        assert_eq!(
+            releve.declencheur,
+            Some(("feeds.entry.created".to_string(), 42)),
+            "trigger == Event(event)"
+        );
+        assert_eq!(releve.definition, dag_fixture(), "la définition du propriétaire");
+        assert_eq!(
+            releve.workflow_name.as_deref(),
+            Some("rapport"),
+            "le nom de workflow filtré, comme vers l'ingress"
+        );
+        assert!(
+            stub.requetes().is_empty(),
+            "l'ingress n'est jamais appelé sous lanceur posé : {:?}",
+            stub.requetes()
+        );
+    }
+
+    /// Scenario « les erreurs du lanceur se classent comme celles de l'ingress » (issue #145) :
+    /// un lanceur qui rend `LaunchError::retryable("x")`, puis un autre qui rend
+    /// `LaunchError::permanent("y")` — la première remise est retentable (`Err` à message
+    /// fixe), la seconde est cassée (`Ok(Done)`, `012` journalisé avec la liaison) et **aucune**
+    /// trace de niveau `info` ou plus ne porte `x` ni `y`.
+    #[tokio::test]
+    async fn scenario_les_erreurs_du_lanceur_se_classent_comme_celles_de_l_ingress() {
+        let stub = StubIngress::spawn(vec![accepted()]);
+        let config = config_vers(&stub.url);
+        let events = config_events_avec_audience("feeds.entry.created", vec![11]);
+        let evenement = evenement(42, "feeds.entry.created", "feed/1", json!({"title": "n"}));
+        let (_garde, traces) = capturer_traces();
+        let config_rejouable = config
+            .clone()
+            .with_launcher(Arc::new(LanceurRejetant { rejouable: true }));
+        let rendu =
+            lancer_pour_evenement(&db_liaison_ana(), &config_rejouable, Some(&events), &evenement).await;
+        assert_eq!(
+            rendu.err().as_deref(),
+            Some(ERREUR_LANCEMENT),
+            "`LaunchError::Retryable` est retentable : la remise sera rejouée"
+        );
+        let config_definitif = config.with_launcher(Arc::new(LanceurRejetant { rejouable: false }));
+        let rendu =
+            lancer_pour_evenement(&db_liaison_ana(), &config_definitif, Some(&events), &evenement).await;
+        assert_eq!(
+            rendu,
+            Ok(Delivery::Done),
+            "`LaunchError::Permanent` est cassé : la remise réussit"
+        );
+        assert!(
+            traces
+                .lignes()
+                .iter()
+                .any(|(niveau, ligne)| *niveau == tracing::Level::ERROR
+                    && ligne.contains("MRD-TRIGGERS-012")
+                    && ligne.contains("binding=3")),
+            "l'échec du lanceur est journalisé 012 avec la liaison : {:?}",
+            traces.lignes()
+        );
+        for (_, ligne) in traces.lignes() {
+            assert!(
+                !ligne.contains('x') && !ligne.contains('y'),
+                "aucune trace ne porte le texte de l'erreur du lanceur : {ligne}"
+            );
+        }
+        assert!(
+            stub.requetes().is_empty(),
+            "l'ingress n'est jamais appelé sous lanceur posé : {:?}",
+            stub.requetes()
+        );
+    }
+
+    /// Scenario « sans lanceur, l'ingress est appelé comme avant » (issue #145) : une
+    /// configuration **sans** lanceur et un ingress factice — l'ingress reçoit un `POST` sur la
+    /// clé déterministe, comme avant l'amendement. Verrou de non-régression du chemin direct :
+    /// vert d'emblée attendu (le comportement existe déjà), un rouge arrête la case.
+    #[tokio::test]
+    async fn scenario_sans_lanceur_l_ingress_est_appelle_comme_avant() {
+        let stub = StubIngress::spawn(vec![accepted()]);
+        let db = db_liaison_ana();
+        let rendu = lancer_pour_evenement(
+            &db,
+            &config_vers(&stub.url),
+            Some(&config_events_avec_audience("feeds.entry.created", vec![11])),
+            &evenement(42, "feeds.entry.created", "feed/1", json!({"title": "n"})),
+        )
+        .await;
+        assert_eq!(
+            rendu,
+            Ok(Delivery::Done),
+            "sans lanceur, le chemin Restate direct réussit"
+        );
+        let requetes = stub.requetes();
+        assert_eq!(requetes.len(), 1, "une seule requête part : {requetes:?}");
+        let Some((methode, uri, corps)) = requetes.first() else {
+            panic!("une requête est attendue à l'ingress");
+        };
+        assert_eq!(methode, "POST", "{methode}");
+        assert_eq!(uri, "/DagInterpreter/trg-e3-42/run/send", "{uri}");
+        assert_eq!(
+            corps.get("trigger"),
+            Some(&json!("s-ana")),
+            "le trigger est le subject du propriétaire : {corps}"
+        );
+        assert_eq!(
+            corps.pointer("/vars/event/id"),
+            Some(&json!(42)),
+            "les vars portent event.id = 42 : {corps}"
         );
     }
 }

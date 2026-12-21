@@ -555,6 +555,304 @@ async fn activer_son_brouillon() {
     assert_eq!(body["previous_version"], json!("1.0.0"));
 }
 
+// ── Issue #144 : option `scripts` de l'historique ─────────────────────────
+
+/// Fixture de la session de l'issue #144 : un tour dont le message d'assistant porte un
+/// `ToolCall` `rhai_pad` — l'argument `script` contient un secret connu du `Redactor` — suivi
+/// de son `Message::ToolResult`, puis la réponse finale du tour.
+fn session_rhai_pad() -> ::lymaille::SessionState {
+    state_history_fixture(
+        "s-scripts",
+        json!([
+            { "role": "user", "content": "bonjour" },
+            {
+                "role": "assistant",
+                "content": "",
+                "reasoning": null,
+                "tool_calls": [
+                    {
+                        "id": "call-1",
+                        "name": "rhai_pad",
+                        "arguments": { "script": "let cle = \"SECRET-CONNU-DU-REDACTEUR\";" }
+                    }
+                ]
+            },
+            {
+                "role": "tool_result",
+                "call_id": "call-1",
+                "tool": "rhai_pad",
+                "content": "valeur SECRET-CONNU-DU-REDACTEUR terminee",
+                "original_chars": null
+            },
+            { "role": "assistant", "content": "reponse", "reasoning": null, "tool_calls": [] }
+        ]),
+    )
+}
+
+/// Persiste un état de fixture chez alice pour que la route de lecture (`history`) le relise :
+/// la route charge l'état persisté via l'état d'authentification, la fixture bâtit l'état à la
+/// main (l'état amont n'a pas de pousseur de message public).
+async fn persister_chez_alice(db: &DatabaseConnection, state: &::lymaille::SessionState) {
+    use crate::lymaille::store::LymailleStores;
+    use ::lymaille::SessionStore as _;
+    LymailleStores::new(db.clone(), "alice".to_owned())
+        .sessions()
+        .save(state)
+        .await
+        .expect("l'état de fixture se persiste");
+}
+
+/// Scenario « l'historique avec scripts=true rend le source et le résultat d'un `rhai_pad`,
+/// expurgés (issue #144) » : au niveau du mapping (`render_history_scripts` et un `Redactor`
+/// portant le secret déclaré — la route de lecture n'a pas la liste des secrets de la session,
+/// `Must` de `./routes.sdd`), le `tool_call_summary` de l'appel `rhai_pad` est suivi d'un
+/// événement `script` dont `script` et `result` sont ceux de l'état, le secret masqué ; `agent`
+/// est celui de la session, `duration_ms` vaut `0`, `error` est absent. Au niveau HTTP, la même
+/// session persistée sert le même événement via `GET …/history?scripts=true` (câblage de
+/// l'option) ; sans secret déclaré, le script et le résultat sont ceux de l'état tels quels.
+#[tokio::test(flavor = "multi_thread")]
+async fn l_historique_avec_scripts_true_rend_le_source_et_le_resultat_d_un_rhai_pad_expurges() {
+    let state = session_rhai_pad();
+    let mut redactor = ::lymaille::Redactor::new();
+    redactor
+        .add_secret("SECRET-CONNU-DU-REDACTEUR")
+        .expect("le secret de fixture est assez long");
+    let json =
+        serde_json::to_value(super::render_history_scripts(&state, &redactor)).expect("le rendu sérialise");
+    assert_eq!(
+        json,
+        json!([
+            {
+                "session": "s-scripts",
+                "at": state_at_rfc3339(),
+                "kind": { "type": "user_message", "turn": 1, "text": "bonjour" }
+            },
+            {
+                "session": "s-scripts",
+                "at": state_at_rfc3339(),
+                "kind": {
+                    "type": "tool_call_summary",
+                    "turn": 1,
+                    "tool": "rhai_pad",
+                    "call_id": "call-1",
+                    "has_result": true
+                }
+            },
+            {
+                "session": "s-scripts",
+                "at": state_at_rfc3339(),
+                "kind": {
+                    "type": "script",
+                    "agent": "dev",
+                    "script": "let cle = \"*redacted secret*\";",
+                    "script_truncated": false,
+                    "duration_ms": 0,
+                    "result": "valeur *redacted secret* terminee",
+                    "truncated": false,
+                    "error": null
+                }
+            },
+            {
+                "session": "s-scripts",
+                "at": state_at_rfc3339(),
+                "kind": {
+                    "type": "turn_ended",
+                    "turn": 1,
+                    "outcome": "valid",
+                    "response": "reponse"
+                }
+            }
+        ]),
+        "l'événement tool_call_summary est suivi du script relu de l'état, expurgé"
+    );
+
+    let (db, _hub, manager) = setup().await;
+    persister_chez_alice(&db, &state).await;
+    let alice = token_for(&db, "alice").await;
+    let (status, body) = serve_json(
+        app(manager, db),
+        get_json(
+            "/api/v1/lymaille/conversations/s-scripts/history?scripts=true",
+            &alice,
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "l'historique avec l'option se relit : {body}"
+    );
+    let events = body["events"].as_array().expect("evenements en tableau");
+    let types: Vec<&str> = events
+        .iter()
+        .map(|event| event["kind"]["type"].as_str().expect("kind.type present"))
+        .collect();
+    assert_eq!(
+        types,
+        vec!["user_message", "tool_call_summary", "script", "turn_ended"],
+        "l'option rend le script apres l'appel rhai_pad : {events:?}"
+    );
+    let script = &events[2]["kind"];
+    assert_eq!(script["agent"], json!("dev"), "l'agent est celui de la session");
+    assert_eq!(
+        script["duration_ms"],
+        json!(0),
+        "la duree n'est pas conservee dans l'etat persiste"
+    );
+    assert!(
+        script["error"].is_null(),
+        "l'etat ne distingue pas l'echec : {script}"
+    );
+    assert_eq!(
+        script["script"],
+        json!("let cle = \"SECRET-CONNU-DU-REDACTEUR\";"),
+        "sans secret declare, la route rend le script de l'etat (limite du Must)"
+    );
+    assert_eq!(
+        script["result"],
+        json!("valeur SECRET-CONNU-DU-REDACTEUR terminee"),
+        "sans secret declare, la route rend le resultat de l'etat (limite du Must)"
+    );
+}
+
+/// Scenario « sans l'option, l'historique reste muet sur les scripts (issue #144) » : la même
+/// session — au niveau du mapping, le rendu sans l'option est strictement celui d'avant
+/// l'amendement (aucun événement `script`, le `tool_call_summary` seul pour l'appel) ; au
+/// niveau HTTP, `GET …/history` et `GET …/history?scripts=false` servent la même réponse, sans
+/// aucun événement `script`.
+#[tokio::test(flavor = "multi_thread")]
+async fn sans_l_option_l_historique_reste_muet_sur_les_scripts() {
+    let state = session_rhai_pad();
+    let json = serde_json::to_value(super::render_history(&state, &::lymaille::Redactor::new()))
+        .expect("le rendu sérialise");
+    assert_eq!(
+        json,
+        json!([
+            {
+                "session": "s-scripts",
+                "at": state_at_rfc3339(),
+                "kind": { "type": "user_message", "turn": 1, "text": "bonjour" }
+            },
+            {
+                "session": "s-scripts",
+                "at": state_at_rfc3339(),
+                "kind": {
+                    "type": "tool_call_summary",
+                    "turn": 1,
+                    "tool": "rhai_pad",
+                    "call_id": "call-1",
+                    "has_result": true
+                }
+            },
+            {
+                "session": "s-scripts",
+                "at": state_at_rfc3339(),
+                "kind": {
+                    "type": "turn_ended",
+                    "turn": 1,
+                    "outcome": "valid",
+                    "response": "reponse"
+                }
+            }
+        ]),
+        "sans l'option, le rendu est strictement celui d'avant l'amenement"
+    );
+
+    let (db, _hub, manager) = setup().await;
+    persister_chez_alice(&db, &state).await;
+    let alice = token_for(&db, "alice").await;
+    let routeur = app(manager, db);
+    let uri = "/api/v1/lymaille/conversations/s-scripts/history";
+    let (status, sans, _) = serve_raw(routeur.clone(), get_json(uri, &alice)).await;
+    let (status_faux, avec, _) = serve_raw(routeur, get_json(&format!("{uri}?scripts=false"), &alice)).await;
+    assert_eq!(status, StatusCode::OK, "l'historique se relit");
+    assert_eq!(status_faux, StatusCode::OK, "scripts=false se relit");
+    assert_eq!(sans, avec, "scripts=false est exactement l'absence de l'option");
+    let rendu: serde_json::Value = serde_json::from_slice(&sans).expect("l'historique se parse");
+    let types: Vec<&str> = rendu["events"]
+        .as_array()
+        .expect("evenements en tableau")
+        .iter()
+        .map(|event| event["kind"]["type"].as_str().expect("kind.type present"))
+        .collect();
+    assert_eq!(
+        types,
+        vec!["user_message", "tool_call_summary", "turn_ended"],
+        "aucun evenement script sans l'option : {types:?}"
+    );
+}
+
+/// Scenario « l'option ne livre que `rhai_pad` et refuse une valeur invalide (issue #144) » : un
+/// message d'assistant portant un `ToolCall` d'un autre outil, avec arguments et résultat —
+/// `GET …/history?scripts=true` rend un `tool_call_summary` sans `script` ni argument, et
+/// `GET …/history?scripts=oui` rend `422`.
+#[tokio::test(flavor = "multi_thread")]
+async fn l_option_ne_livre_que_rhai_pad_et_refuse_une_valeur_invalide() {
+    let (db, _hub, manager) = setup().await;
+    let state = state_history_fixture(
+        "s-autre-outil",
+        json!([
+            { "role": "user", "content": "bonjour" },
+            {
+                "role": "assistant",
+                "content": "",
+                "reasoning": null,
+                "tool_calls": [
+                    {
+                        "id": "call-9",
+                        "name": "lookup",
+                        "arguments": { "cle": "ARGUMENT-PRIVE" }
+                    }
+                ]
+            },
+            {
+                "role": "tool_result",
+                "call_id": "call-9",
+                "tool": "lookup",
+                "content": "CONTENU-PRIVE",
+                "original_chars": null
+            },
+            { "role": "assistant", "content": "reponse", "reasoning": null, "tool_calls": [] }
+        ]),
+    );
+    persister_chez_alice(&db, &state).await;
+    let alice = token_for(&db, "alice").await;
+    let uri = "/api/v1/lymaille/conversations/s-autre-outil/history";
+
+    let (status, body) = serve_json(
+        app(manager.clone(), db.clone()),
+        get_json(&format!("{uri}?scripts=true"), &alice),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "l'option se relit : {body}");
+    let events = body["events"].as_array().expect("evenements en tableau");
+    let types: Vec<&str> = events
+        .iter()
+        .map(|event| event["kind"]["type"].as_str().expect("kind.type present"))
+        .collect();
+    assert_eq!(
+        types,
+        vec!["user_message", "tool_call_summary", "turn_ended"],
+        "un autre outil ne rend aucun script : {events:?}"
+    );
+    let texte = body.to_string();
+    assert!(
+        !texte.contains("ARGUMENT-PRIVE"),
+        "les arguments des autres outils ne sortent jamais : {texte}"
+    );
+    assert!(
+        !texte.contains("CONTENU-PRIVE"),
+        "le contenu de leurs ToolResult ne sort jamais : {texte}"
+    );
+
+    let (status, _) = serve_json(app(manager, db), get_json(&format!("{uri}?scripts=oui"), &alice)).await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "une valeur non booleenne est refusee"
+    );
+}
+
 // ── Contrôles `Must` hors scénarios ──────────────────────────────────────
 
 /// `Must` : liste expurgée et filtres — la liste d'alice rend ses deux résumés à six clés,

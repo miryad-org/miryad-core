@@ -289,10 +289,15 @@ impl ProfileStore for SeaProfileStore {
             .await
             .map_err(|err| AgentsError::Store(db_text(&err)))?;
         stored
-            .map(|value| {
-                serde_json::from_value::<ModelProfile>(value).map_err(|_cause| {
+            .map(|value| -> Result<ModelProfile, AgentsError> {
+                let profile = serde_json::from_value::<ModelProfile>(value.clone()).map_err(|_cause| {
                     AgentsError::Store(format!("stored model profile {name} is unreadable"))
-                })
+                })?;
+                // Raisonnement diffusé par défaut (`../reasoning.sdd`, amendement lymaille 0.7.3) :
+                // la présence du réglage se lit dans le JSON **stocké** (lu avant désérialisation,
+                // `ModelProfile` n'expose pas `reasoning_events()`), le défaut ne vise que le
+                // profil rendu au moteur — le JSON stocké n'est jamais réécrit.
+                Ok(crate::lymaille::reasoning::apply_default(&value, profile))
             })
             .transpose()
     }
@@ -576,13 +581,19 @@ mod tests {
             .await
             .expect("l'admin écrit le provider");
 
+        // Amendement lymaille 0.7.3 (`../reasoning.sdd`) : `get_profile` applique le plafond par
+        // défaut du raisonnement au profil rendu (cellule jamais posée dans ce binaire :
+        // `Some(DEFAULT_REASONING_CAP_CHARS)`) ; le JSON stocké reste sans `reasoning_events`.
+        let attendu = stored_profile
+            .clone()
+            .with_reasoning_events(crate::lymaille::reasoning::DEFAULT_REASONING_CAP_CHARS);
         assert_eq!(
             SeaProfileStore::new(db.clone(), identity.clone(), "root".to_string())
                 .get_profile("qwen")
                 .await
                 .expect("lecture du profil"),
-            Some(stored_profile),
-            "le profil relu égale l'original"
+            Some(attendu),
+            "le profil relu égale l'original augmenté du plafond par défaut"
         );
         assert_eq!(
             SeaProviderStore::new(db.clone(), identity.clone(), "n'importe-qui".to_string())
@@ -601,6 +612,53 @@ mod tests {
             resolved.context_size(),
             262_144,
             "l'écrasement du profil l'emporte sur la détection"
+        );
+    }
+
+    /// `Scenario` « `get_profile` applique le défaut sans le persister » (`../reasoning.sdd`) : un
+    /// profil stocké sans `reasoning_events` est rendu avec le plafond par défaut, et la ligne
+    /// stockée est relue inchangée — le défaut n'existe que dans le profil rendu au moteur.
+    /// Aucune pose de `configure_reasoning` dans ce binaire de tests : le défaut effectif est
+    /// `Some(DEFAULT_REASONING_CAP_CHARS)`.
+    #[tokio::test]
+    async fn get_profile_applique_le_defaut_sans_le_persister() {
+        let db = test_db().await;
+        user(&db, "root", true).await;
+        let identity = Identity::new(db.clone());
+        SeaProfileStore::new(db.clone(), identity.clone(), "root".to_string())
+            .put_profile(&profile("qwen"))
+            .await
+            .expect("l'admin écrit le profil sans réglage");
+
+        let rendu = SeaProfileStore::new(db.clone(), identity, "root".to_string())
+            .get_profile("qwen")
+            .await
+            .expect("lecture du profil")
+            .expect("le profil est présent");
+        let json = serde_json::to_value(&rendu).expect("sérialisation du profil rendu");
+        assert_eq!(
+            json.get("reasoning_events")
+                .and_then(|reglage| reglage.get("cap_chars"))
+                .and_then(serde_json::Value::as_u64),
+            Some(crate::lymaille::reasoning::DEFAULT_REASONING_CAP_CHARS),
+            "le profil rendu porte le plafond par défaut"
+        );
+
+        let select = Query::select()
+            .column(Alias::new("profile"))
+            .from(Alias::new("miryad_lymaille_profiles"))
+            .to_owned();
+        let row = db.query_one(&select).await.expect("relecture de la ligne");
+        let stocke = row
+            .map(|ligne| ligne.try_get::<Option<serde_json::Value>>("", "profile"))
+            .transpose()
+            .expect("lecture de la colonne JSON stockée")
+            .flatten();
+        assert!(
+            stocke
+                .as_ref()
+                .is_none_or(|valeur| valeur.get("reasoning_events").is_none()),
+            "le JSON stocké reste sans `reasoning_events` : {stocke:?}"
         );
     }
 

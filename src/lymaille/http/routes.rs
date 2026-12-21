@@ -9,12 +9,16 @@ use axum::extract::rejection::JsonRejection;
 use axum::http::StatusCode;
 use serde::Deserialize;
 use serde::Serialize;
+use std::time::Duration;
 use zeroize::Zeroizing;
 
 use ::lymaille::DraftKind;
 use ::lymaille::Message;
+use ::lymaille::RHAI_PAD_TOOL;
 use ::lymaille::Redactor;
 use ::lymaille::ReviewState;
+use ::lymaille::ScriptInput;
+use ::lymaille::ScriptRecord;
 use ::lymaille::SessionFilter;
 use ::lymaille::SessionId;
 use ::lymaille::SessionKind;
@@ -26,6 +30,7 @@ use ::lymaille::Timestamp;
 use crate::auth::AuthPrincipal;
 use crate::auth::MiryadAuthState;
 use crate::auth::PrincipalSource;
+use crate::lymaille::definitions::toolset::DEFAULT_RENDER_CAP_CHARS;
 use crate::lymaille::error::LymailleError;
 use crate::lymaille::identity::Identity;
 use crate::lymaille::interactive::activation::activate_toolset;
@@ -33,6 +38,7 @@ use crate::lymaille::interactive::activation::discard_draft;
 use crate::lymaille::interactive::event::SessionEvent;
 use crate::lymaille::interactive::event::SessionEventKind;
 use crate::lymaille::interactive::event::SessionOutcome;
+use crate::lymaille::interactive::event::borne_script;
 use crate::lymaille::interactive::manager::ListedConversation;
 use crate::lymaille::interactive::manager::SessionHandle;
 use crate::lymaille::interactive::manager::SessionManager;
@@ -143,6 +149,15 @@ pub(super) struct ListQuery {
     kind: Option<String>,
     limit: Option<String>,
     context: Option<String>,
+}
+
+/// Filtre `?scripts=` de l'historique (issue #144) : booléen, défaut `false` ; toute valeur
+/// non booléenne est refusée en `422` (`Must` de `./routes.sdd`). La valeur est portée en
+/// chaîne et parsée à la main — même motif que le filtre `kind` de la liste : le refus est un
+/// `422` à texte fixe, jamais une rejection d'extracteur.
+#[derive(Deserialize)]
+pub(super) struct HistoryQuery {
+    scripts: Option<String>,
 }
 
 /// Résumés expurgés rendus par `GET /conversations` : six clés par ligne, le détail (fonctions,
@@ -359,18 +374,36 @@ pub(super) async fn resume_conversation(
     }))
 }
 
+/// Valeur du paramètre `scripts` de l'historique (issue #144, amendement de `./routes.sdd`) :
+/// `true` et `false` seulement, `false` quand le paramètre est absent — toute autre valeur est
+/// un `422` à texte fixe.
+fn scripts_flag(query: &HistoryQuery) -> Result<bool, RestError> {
+    match query.scripts.as_deref() {
+        None | Some("false") => Ok(false),
+        Some("true") => Ok(true),
+        Some(_autre) => Err(RestError::InvalidInput("invalid scripts filter".to_owned())),
+    }
+}
+
 /// `GET /conversations/{id}/history` : l'état persisté rendu sous les types du flux SSE
-/// (`DEC-30`). Session inconnue ou d'un autre : le même `404` que partout.
+/// (`DEC-30`). Session inconnue ou d'un autre : le même `404` que partout. L'option
+/// `?scripts=true` (issue #144) ajoute, après le résumé de chaque appel `rhai_pad`, l'événement
+/// `Script` relu de l'état ; sans elle, le rendu est strictement celui d'avant l'amendement.
 pub(super) async fn history(
     State(auth): State<MiryadAuthState>,
     principal: AuthPrincipal,
     Path(id): Path<String>,
+    Query(query): Query<HistoryQuery>,
 ) -> Result<Json<HistoryBody>, RestError> {
+    let include_scripts = scripts_flag(&query)?;
     let session = parse_session(&id)?;
     let state = load_state(&auth.db, &principal.subject, &session).await?;
-    Ok(Json(HistoryBody {
-        events: history_events(&state),
-    }))
+    let events = if include_scripts {
+        render_history_scripts(&state, &Redactor::new())
+    } else {
+        history_events(&state)
+    };
+    Ok(Json(HistoryBody { events }))
 }
 
 /// `DELETE /conversations/{id}` : fermeture — la session d'un autre est le même `404` qu'une
@@ -550,6 +583,113 @@ fn render_history(state: &SessionState, redactor: &Redactor) -> Vec<SessionEvent
         }
     }
     events
+}
+
+/// Rendu de l'état persisté avec l'option `scripts=true` (issue #144, amendement de
+/// `./routes.sdd`) : le rendu standard — `render_history`, **inchangé** pour le cas sans
+/// option — complété d'un `SessionEventKind::Script` **après** le `ToolCallSummary` de chaque
+/// appel `rhai_pad`. Les arguments des autres outils et le contenu de leurs `ToolResult` ne
+/// sortent jamais.
+fn render_history_scripts(state: &SessionState, redactor: &Redactor) -> Vec<SessionEvent> {
+    let mut rendered = Vec::new();
+    for event in render_history(state, redactor) {
+        let call_id = rhai_pad_call_id(&event);
+        let script = call_id.map(|call_id| script_event(state, &event, call_id, redactor));
+        rendered.push(event);
+        if let Some(script) = script {
+            rendered.push(script);
+        }
+    }
+    rendered
+}
+
+/// L'identifiant d'appel d'un `ToolCallSummary` nommé `rhai_pad` (issue #144) — `None` pour
+/// tout autre outil : l'option ne livre que `rhai_pad` (`Must` de `./routes.sdd`).
+fn rhai_pad_call_id(event: &SessionEvent) -> Option<&str> {
+    match &event.kind {
+        SessionEventKind::ToolCallSummary { tool, call_id, .. } if tool == RHAI_PAD_TOOL => {
+            Some(call_id.as_str())
+        }
+        _ => None,
+    }
+}
+
+/// L'événement `Script` relu de l'état persisté pour un appel `rhai_pad` (issue #144,
+/// amendement de `./routes.sdd`) : `script` = l'argument `script` du `ToolCall` (chaîne ;
+/// absent ou non chaîne → `""`), `result` = le `content` du `Message::ToolResult` de même
+/// `call_id` (`""` s'il n'existe pas encore), l'un et l'autre passés au `Redactor` du chemin
+/// d'affichage via `ScriptRecord::new` (plafond de rendu `DEFAULT_RENDER_CAP_CHARS`) puis le
+/// source borné à 16 384 caractères comme le direct (`borne_script`) ; `truncated` et
+/// `script_truncated` en découlent. `agent` est le nom de l'agent de la session, `duration_ms`
+/// vaut `0` (la durée n'est pas conservée dans l'état persisté — limite assumée) et `error`
+/// vaut `None` (l'état ne distingue pas l'échec). L'événement porte l'instant et la session du
+/// résumé qui le précède (la variante `Script` ne porte pas de rang de tour).
+fn script_event(
+    state: &SessionState,
+    summary: &SessionEvent,
+    call_id: &str,
+    redactor: &Redactor,
+) -> SessionEvent {
+    let script = tool_call_script(state, call_id);
+    let result = tool_result_content(state, call_id);
+    // 8 000 tient dans un `usize` sur toute plateforme supportée ; le repli est défensif,
+    // jamais atteint (aucun `unwrap` en production).
+    let render_cap = usize::try_from(DEFAULT_RENDER_CAP_CHARS).unwrap_or(usize::MAX);
+    let record = ScriptRecord::new(
+        redactor,
+        render_cap,
+        ScriptInput::new(state.agent().name(), &script, &result, Duration::ZERO),
+    );
+    let (script, script_truncated) = borne_script(&record.script);
+    SessionEvent {
+        session: summary.session.clone(),
+        at: summary.at.clone(),
+        kind: SessionEventKind::Script {
+            agent: record.agent.clone(),
+            script,
+            script_truncated,
+            duration_ms: record.duration_ms,
+            result: record.result.clone(),
+            truncated: record.truncated,
+            error: None,
+        },
+    }
+}
+
+/// L'argument `script` d'un appel de l'état (issue #144) : chaîne ; absent ou non chaîne →
+/// `""` (`Must` de `./routes.sdd`).
+fn tool_call_script(state: &SessionState, call_id: &str) -> String {
+    state
+        .history()
+        .messages()
+        .iter()
+        .find_map(|message| match message {
+            Message::Assistant { tool_calls, .. } => tool_calls.iter().find(|call| call.id() == call_id),
+            _ => None,
+        })
+        .and_then(|call| call.arguments().get("script"))
+        .and_then(|script| script.as_str())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Le `content` du `Message::ToolResult` de même `call_id` (issue #144) : `""` s'il n'existe
+/// pas encore (`Must` de `./routes.sdd`).
+fn tool_result_content(state: &SessionState, call_id: &str) -> String {
+    state
+        .history()
+        .messages()
+        .iter()
+        .find_map(|message| match message {
+            Message::ToolResult {
+                call_id: result_id,
+                content,
+                ..
+            } if result_id == call_id => Some(content.as_str()),
+            _ => None,
+        })
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// Instant amont en RFC 3339 UTC (même conversion que `../interactive/event.rs`, fonction privée

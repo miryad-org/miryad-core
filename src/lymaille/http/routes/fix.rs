@@ -80,6 +80,10 @@ pub const KNOWN_EVENT_TYPES: &[&str] = &[
     "empty_response",
     "user_message",
     "tool_call_summary",
+    "reasoning_delta",
+    "turn_stats",
+    "context_usage",
+    "context_compacted",
     "other",
     "host",
 ];

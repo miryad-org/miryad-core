@@ -1,0 +1,70 @@
+Spec: launcher — RunLauncher, la couture par laquelle l'hôte lance les runs des liaisons de données
+
+Platform: Rust/miryad-core/lib — feature `triggers`
+
+Purpose:
+  Issue #145 : `TriggersConsumer` et la chaîne horaire lancent aujourd'hui une liaison de données par `trigger_run_keyed` (lecture de la définition du propriétaire, puis
+    appel direct de l'ingress Restate). Un hôte dont les runs portent un contexte et un index propres (identité, projet, portée, `triggered_by`, ligne d'index, contrôles
+    avant lancement) ne peut donc pas utiliser les liaisons de données : le run déclenché contournerait ces trois choses. Ce fichier définit la couture optionnelle :
+    un trait asynchrone `RunLauncher`, posé sur `TriggersConfig`, appelé **à la place** de `trigger_run_keyed` pour les liaisons de **données** (événements et horaire).
+    Les liaisons internes (feeds, embedding) ne passent jamais par le lanceur. Sans lanceur posé : comportement actuel inchangé. Fichier neuf.
+    L'exactement-un-run reste porté par la clé de run déterministe : l'hôte doit la transmettre telle quelle à l'ingress.
+
+Owns:
+  ./launcher.rs
+
+Can modify:
+  ./mod.rs : la déclaration `mod launcher;` (module `pub`) et les ré-exports plats `RunLauncher`, `LaunchRequest`, `LaunchTrigger`, `LaunchOutcome`, `LaunchError`, seulement.
+
+References:
+  ./config.sdd — pose et lecture du lanceur ; ./consumer.sdd, ./schedule.sdd — appelants ; ./model.sdd — `event_run_key`, `schedule_run_key` ;
+    /src/workflow/client.sdd — `trigger_run_keyed_with_context`, `KeyedRun`, `RunHandle` ; /src/events/model.sdd — `Event` ;
+    /dsd/miryad-core/triggers.md — `FR-3`, `DEC-4` ; issue miryad-org/miryad-core#145
+
+Exposes:
+  `#[async_trait::async_trait] pub trait RunLauncher: Send + Sync { async fn launch(&self, request: LaunchRequest<'_>) -> Result<LaunchOutcome, LaunchError>; }`
+  `#[non_exhaustive] pub struct LaunchRequest<'a>` — champs publics en lecture : `binding_id: i64`, `binding_name: &'a str` (le nom de la **liaison**, arbitré 2026-12-21 : c'est ce que le code transmet ; le nom de la définition du propriétaire vit dans `workflow_name`),
+    `owner_subject: &'a str`, `definition: &'a DagSteps` (la définition **du propriétaire**, lue en base), `vars: &'a serde_json::Map<String, serde_json::Value>`
+    (déjà calculées : `event_vars` ou `schedule_vars`), `trigger: LaunchTrigger<'a>`, `run_key: &'a str` (clé déterministe déjà calculée), `workflow_name: Option<&'a str>`
+    (le nom filtré par `workflow_name_or_none`).
+  `#[non_exhaustive] pub enum LaunchTrigger<'a> { Event(&'a Event), Slot(u64) }` — l'événement qui tire la liaison, ou le créneau horaire (`slot_of`).
+  `#[non_exhaustive] pub struct LaunchOutcome { pub handle: RunHandle, pub already_accepted: bool }` — la même forme que `KeyedRun`.
+  `#[non_exhaustive] pub enum LaunchError { Retryable(String), Permanent(String) }` — `Display` rend le texte donné par l'hôte, sans le journaliser ailleurs que par le code.
+
+Must:
+  Chaque type public ci-dessus a un constructeur public (`LaunchRequest` est construit par la crate seulement, mais `LaunchOutcome::new(handle, already_accepted)` et
+    `LaunchError::retryable(text)` / `permanent(text)` existent pour l'hôte et pour les tests). `LaunchRequest` n'est jamais `Clone` ni sérialisé.
+  `Retryable` : le tir est rejoué (même classement que `Tirage::Retentable` du consommateur, et `Err(JobUnavailable)` de la chaîne horaire) ; `Permanent` : aucun rejeu
+    (`Tirage::Casse` côté consommateur, `Ok` après journal côté horaire).
+  Le texte d'une `LaunchError` n'est **jamais** journalisé au niveau `info` ou au-dessus ni copié dans un événement ; seuls l'identifiant de la liaison et le code `MRD-TRIGGERS-012`
+    (échec local de lancement, `./error.sdd`) sont tracés. `Debug` de `LaunchRequest` ne rend ni `vars`, ni la définition, ni le `subject`.
+  Le trait est objet-sûr : la configuration le tient par `Arc<dyn RunLauncher>`.
+  Compiler sous `#[cfg(feature = "triggers")]`.
+
+Must not:
+  Lancer elle-même quoi que ce soit : ce fichier est déclaratif (types et trait), aucune requête, aucune horloge, aucun `tokio::spawn`.
+  Être appelé pour une liaison interne (`InternalBinding`).
+
+Depends on:
+  `async-trait`, `serde_json`, `crate::workflow::definition::DagSteps`, `crate::workflow::client::RunHandle`, `crate::events::Event`.
+
+Tasks:
+  [x] #145 Tests d'abord (construction des types, objet-sûreté `Arc<dyn RunLauncher>`, `Debug` sans fuite), puis ./launcher.rs et la déclaration de ./mod.rs. Les adaptations de ./config.rs, ./consumer.rs, ./schedule.rs et de /src/workflow/client.rs sont des tâches de leurs propres specs (amendées #145) et se font **après** celle-ci. — Validé 2026-12-21 (validator Sonnet PASS, batterie de lot : cinq profils, hack, tree, lint, bancs PostgreSQL)
+
+Done when:
+  Chaque `Scenario` a un test nommé distinct et vert, sous `triggers` ; la batterie de /tooling.sdd est verte sur les cinq profils.
+
+Scenario: un lanceur factice est objet-sûr et rend l'issue donnée
+  Given un `RunLauncher` factice qui rend `LaunchOutcome::new(handle, true)`, tenu par `Arc<dyn RunLauncher>`
+  When on appelle `launch` avec une `LaunchRequest` construite par un test interne
+  Then l'issue rendue porte `already_accepted == true` et le `run_key` du handle
+
+Scenario: les erreurs de lancement se classent
+  Given `LaunchError::retryable("x")` et `LaunchError::permanent("y")`
+  When on les compare
+  Then `Retryable` et `Permanent` sont distincts et leur `Display` rend le texte donné
+
+Scenario: le Debug d'une requête ne fuit rien
+  Given une `LaunchRequest` dont `vars` porte `{"secret": "S3CRET"}`, `owner_subject` vaut `alice` et dont la définition porte un step nommé `visible`
+  When on formate la requête avec `{:?}`
+  Then la sortie ne contient ni `S3CRET`, ni `alice`, ni `visible`

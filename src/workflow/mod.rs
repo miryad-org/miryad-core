@@ -38,10 +38,10 @@ mod template;
 // `pub(crate)` d'un enfant) reste volontairement hors de cette liste (`Must not` de ./mod.sdd) :
 // jamais atteint depuis l'extérieur de la crate.
 pub use client::{
-    InvocationFilter, InvocationStatus, JournalEntry, RunHandle, WorkflowConfig, cancel_invocation,
+    InvocationFilter, InvocationStatus, JournalEntry, KeyedRun, RunHandle, WorkflowConfig, cancel_invocation,
     invocation_journal, invocation_statuses, list_invocations, register_deployment, reject_awakeable,
-    resolve_awakeable, trigger_run, trigger_run_named, trigger_run_named_with_context,
-    trigger_run_with_context,
+    resolve_awakeable, trigger_run, trigger_run_keyed_with_context, trigger_run_named,
+    trigger_run_named_with_context, trigger_run_with_context,
 };
 pub use definition::{
     ActiveModel as WorkflowDefinitionActiveModel, Column as WorkflowDefinitionColumn, DagSteps,
@@ -127,6 +127,8 @@ mod tests {
         // Amendement 2026-12-05 (`on_failure`, issue #26, DSD `workflow` `FR-22`) : l'énumération
         // de la politique d'échec en position de type — sans jamais nommer `definition`.
         fn witness_on_failure(_: Option<crate::workflow::OnFailure>) {}
+        // Amendement #145 : `KeyedRun` en position de type — sans jamais nommer `client`.
+        fn witness_keyed_run(_: Option<crate::workflow::KeyedRun>) {}
         witness_execution(None, None, None, None);
         witness_definition(None, None, None, None);
         witness_lot_26(None, None, None, None);
@@ -134,6 +136,7 @@ mod tests {
         witness_predicate(None, None);
         witness_periodic(None, None, None);
         witness_on_failure(None);
+        witness_keyed_run(None);
         // Neuvième chemin : `configure_policy`, référencé en valeur sans être appelé — sa sémantique
         // `OnceLock` est prouvée par `tests/workflow_policy.rs`, hors de ce scénario.
         std::hint::black_box(crate::workflow::configure_policy);
@@ -150,6 +153,9 @@ mod tests {
         // Amendement 2026-11-27 (`events#FR-8`, case C2-10) : `trigger_run_named` en position de
         // valeur, sans appel (mêmes motifs que ci-dessus) — sans jamais nommer `client`.
         std::hint::black_box(crate::workflow::trigger_run_named);
+        // Amendement #145 : `trigger_run_keyed_with_context` en position de valeur, sans appel
+        // (mêmes motifs que ci-dessus) — sans jamais nommer `client`.
+        std::hint::black_box(crate::workflow::trigger_run_keyed_with_context);
     }
 
     /// Scenario « les steps croisés n'existent que sous leur croisement de features » : ces deux tests

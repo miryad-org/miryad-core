@@ -1,0 +1,84 @@
+Spec: lock — up_locked, la montée des migrations sérialisée entre réplicas (verrou consultatif PostgreSQL)
+
+Platform: Rust/miryad-core/lib — feature `db` (le module `migration` n'existe pas sans elle)
+
+Purpose:
+  Issue #142 : sur une base PostgreSQL vierge, deux réplicas qui jouent `MigratorTrait::up` ensemble se disputent la création de la table de suivi
+    (`sea_orm_migration::migrator::exec::install` émet `CREATE TABLE IF NOT EXISTS` sans verrou, non atomique sous PostgreSQL : le perdant
+    viole `pg_type_typname_nsp_index` et sort). Ce fichier fournit le point d'entrée qui **sérialise** la montée : un verrou consultatif PostgreSQL
+    pris avant `up` et relâché après. Il est générique sur le `MigratorTrait`, pour que l'application consommatrice l'applique aussi à son propre
+    migrateur (table de suivi propre, exposée à la même course). Sans PostgreSQL (SQLite, tests), c'est `up` sans verrou. Fichier neuf.
+    Arbitrage : la forme `pg_advisory_xact_lock` dans une transaction tenue sur une connexion du pool suit le précédent de `../lymaille/turn_lock.sdd`.
+
+Owns:
+  ./lock.rs
+
+Can modify:
+  ./mod.rs : la déclaration `mod lock;` et le ré-export `pub use lock::up_locked;`, seulement.
+
+References:
+  ./mod.sdd — `Migrator`, table de suivi `seaql_migrations_miryad_core` ; ../lymaille/turn_lock.sdd — précédent du verrou consultatif transactionnel ;
+    ../test_pg.sdd — `test_db`, `fresh_schema` (banc PostgreSQL des tests) ; issue miryad-org/miryad-core#142
+  `sea_orm_migration::MigratorTrait::up` (sea-orm-migration 2.0.4, `src/migrator.rs`)
+
+Exposes:
+  `pub async fn up_locked<M: sea_orm_migration::MigratorTrait>(db: &sea_orm::DatabaseConnection, steps: Option<u32>) -> Result<(), sea_orm::DbErr>`
+  `pub(crate) const LOCK_KEY: i64` — les huit premiers octets (big-endian) du SHA-256 de la chaîne `miryad_core_migrations`, lue comme `i64`
+    (`sha2`, déjà au graphe par `db`). La valeur est calculée une fois et figée dans un test.
+
+Accepts:
+  `db` : la connexion de l'application. `steps` : le nombre de migrations à appliquer, comme `MigratorTrait::up` (`None` : toutes).
+
+Returns:
+  `Ok(())` quand `M::up(db, steps)` a réussi, sous le verrou sur PostgreSQL.
+
+Raises:
+  `Err(DbErr)` : celle de `M::up` telle quelle, ou celle de l'ouverture de la transaction, de la prise du verrou (y compris l'expiration de
+    `lock_timeout`) ou de la validation. Rien n'est converti en code `MRD-*` : le contrat des erreurs de migration reste celui de `./mod.sdd` (`DbErr` brut).
+
+Must:
+  Backend `DatabaseBackend::Postgres` : ouvrir une transaction (`TransactionTrait::begin`) sur `db`, y exécuter `SET LOCAL lock_timeout = '300s'` puis
+    `SELECT pg_advisory_xact_lock($1)` (clé `LOCK_KEY`, valeur liée, **bloquante** : un réplica attend que l'autre ait fini), puis appeler `M::up(db, steps)` sur
+    `db` (une autre connexion du pool, jamais la transaction du verrou), puis **valider** la transaction (le verrou est libéré par la fin de la transaction).
+    Si `M::up` échoue, la transaction est annulée et l'erreur de `up` est rendue.
+  Tout autre backend (SQLite, MySQL) : `M::up(db, steps)` directement, sans transaction ni verrou.
+  Le verrou est lié à la transaction (`xact`) : une connexion perdue ou un processus tué libère le verrou côté PostgreSQL ; aucune table n'est écrite.
+  Un second appel après que le premier a fini ne fait rien de plus (la table de suivi existe, `up` n'applique que ce qui reste) : l'idempotence de `up` est conservée.
+  Le bloc `//!` de ./lock.rs documente que le pool de l'application doit offrir au moins **deux** connexions (une tient le verrou, `up` en emprunte une autre) ;
+    un pool d'une seule connexion échoue sur l'expiration d'acquisition de sqlx, il ne reste pas bloqué indéfiniment.
+  `tracing::debug!` autorisé pour « acquired » et « released » ; aucune trace de la clé au niveau `info` ou au-dessus.
+
+Must not:
+  Modifier `Migrator`, sa liste de migrations ou sa table de suivi (`./mod.sdd`), ni aucune migration committée.
+  Exécuter `M::up` sur la connexion qui porte le verrou, ni attendre le verrou sans borne (`lock_timeout` toujours posé).
+  Panique, `unwrap`, `expect`, `println!`.
+
+Depends on:
+  `sea-orm`, `sea-orm-migration`, `sha2` (déjà au graphe sous `db`), `tracing`.
+
+Tasks:
+  [x] #142 Convertir les Scenario en tests nommés (le test PostgreSQL concurrent sur `crate::test_pg`), les voir échouer, puis écrire ./lock.rs et la déclaration/ré-export de ./mod.rs. Fichiers : ./lock.rs, ./mod.rs (déclaration seulement). Documenter `up_locked` dans le README si la section migrations existe (hors `Owns` : proposer, ne pas écrire). — Validé 2026-12-21 (validator Sonnet PASS, batterie de lot : cinq profils, hack, tree, lint, bancs PostgreSQL)
+
+Done when:
+  Chaque `Scenario` a un test nommé distinct et vert ; le test concurrent tourne sur le banc PostgreSQL (`test_pg`) et échouerait sans le verrou (le test le prouve en appelant aussi `up` nu sur deux tâches : au moins un échec sur dix essais n'est pas exigé, seul `up_locked` doit réussir dix fois sur dix).
+  La batterie de /tooling.sdd est verte sur les cinq profils (le fichier compile sous `db`).
+
+Scenario: sans PostgreSQL, up_locked équivaut à up
+  Given une base SQLite en mémoire vierge
+  When `up_locked::<Migrator>(&db, None)` est appelée, puis une seconde fois
+  Then les deux appels rendent `Ok(())` et les migrations sont appliquées une seule fois (table de suivi `seaql_migrations_miryad_core` identique après le second appel)
+
+Scenario: deux montées simultanées sur une base PostgreSQL vierge réussissent toutes deux
+  Given un schéma PostgreSQL neuf (`crate::test_pg`), vierge, avec un pool d'au moins quatre connexions
+  When deux tâches appellent ensemble `up_locked::<Migrator>(&db, None)` (dix essais, schéma recréé à chaque essai)
+  Then les deux appels rendent `Ok(())` à chaque essai et la table de suivi porte chaque migration une seule fois
+
+Scenario: l'erreur de up est rendue et le verrou est libéré
+  Given un `MigratorTrait` de test dont la seule migration échoue en `up`, sur PostgreSQL
+  When `up_locked` est appelée, puis une seconde fois
+  Then les deux appels rendent `Err(DbErr)` (le second n'attend pas le verrou : il est libéré) et aucun appel ne dépasse quelques secondes
+
+Scenario: la clé est stable
+  Given la chaîne `miryad_core_migrations`
+  When on lit les huit premiers octets de son SHA-256 en `i64` big-endian
+  Then la valeur est celle de `LOCK_KEY` (valeur littérale figée dans le test)

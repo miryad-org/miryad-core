@@ -14,6 +14,7 @@ References:
   ../identity.sdd — `check_write`, `classify`
   `lymaille::agents::catalog` — traits `AgentStore` (`get_agent`, `put_agent`), `ProfileStore` (`get_profile`, `put_profile`,
     `resolve_profile` à implémentation par défaut), `ProviderStore` (`get_provider`, `put_provider`)
+  **Amendement lymaille 0.7.3** : `SeaProfileStore::get_profile` passe le JSON stocké lu et le profil désérialisé à `crate::lymaille::reasoning::apply_default(&stored, profil)` avant de le rendre (le raisonnement diffusé par défaut, ../reasoning.sdd) ; le JSON stocké n'est jamais modifié.
 
 Must:
   **Amendement du 2026-12-03 (lot 6, case A6, relevé à sa validation)** : `SeaAgentStore::put_agent` contrôle, après `validate()`, le prompt comme gabarit par `lymaille::check_template("system prompt", prompt)` ; un refus rend `AgentsError::InvalidDefinition { id, reason: "system prompt template invalid" }` (variante à champs de `lymaille` 0.5.2), raison fixe, sans ligne du gabarit, et rien n'est écrit — même règle que les hooks de ../definitions/agent.sdd et ../definitions/private_agent.sdd, par symétrie avec `check_toolset` de ./toolset.sdd.

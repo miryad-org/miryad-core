@@ -14,6 +14,7 @@ pub mod consumer;
 pub mod entity;
 pub mod error;
 pub mod firing;
+pub mod launcher;
 pub(crate) mod migration;
 pub mod model;
 pub mod schedule;
@@ -24,6 +25,7 @@ pub mod schedule;
 pub use config::{InternalBinding, TriggersConfig, configure};
 pub use consumer::TriggersConsumer;
 pub use error::{TriggersError, TriggersFailure};
+pub use launcher::{LaunchError, LaunchOutcome, LaunchRequest, LaunchTrigger, RunLauncher};
 // ./mod.sdd `Exposes` : ré-export consommé par `/src/migration/mod.rs` depuis le clos de la
 // case d'assemblage (`/src/migration/mod.sdd`, amendement 2026-11-24).
 pub(crate) use migration::migrations;
@@ -44,7 +46,7 @@ mod tests {
         // Témoins en position de type : chaque type nommé en paramètre `Option`, jamais
         // instancié (les liaisons `_…` sont proscrites sous harnais pedantic —
         // `no_effect_underscore_binding`). Aucun chemin nommé ne cite `config`, `consumer`,
-        // `entity`, `error`, `migration`, `model` ni `schedule`.
+        // `entity`, `error`, `launcher`, `migration`, `model` ni `schedule`.
         fn witness_error(
             _: Option<crate::triggers::TriggersError>,
             _: Option<crate::triggers::TriggersFailure>,
@@ -57,10 +59,22 @@ mod tests {
         }
         fn witness_consumer(_: Option<crate::triggers::TriggersConsumer>) {}
         fn witness_job(_: Option<crate::triggers::TriggersJob>) {}
+        // Amendement #145 (`./launcher.sdd`) : les cinq ré-exports plats du lanceur optionnel,
+        // en position de type — `RunLauncher` derrière `Box<dyn …>` comme le témoin de
+        // `EventConsumer` ci-dessous.
+        fn witness_launcher(
+            _: Option<Box<dyn crate::triggers::RunLauncher>>,
+            _: Option<crate::triggers::LaunchRequest<'_>>,
+            _: Option<crate::triggers::LaunchTrigger<'_>>,
+            _: Option<crate::triggers::LaunchOutcome>,
+            _: Option<crate::triggers::LaunchError>,
+        ) {
+        }
         witness_error(None, None);
         witness_config(None, None);
         witness_consumer(None);
         witness_job(None);
+        witness_launcher(None, None, None, None, None);
         // Constantes et fonctions référencées en valeur sans être appelées (les constantes ne
         // portent qu'une valeur — la position de type est impossible) ; leur sémantique est
         // prouvée dans les tests inline de leurs fichiers.

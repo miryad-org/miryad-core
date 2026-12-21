@@ -34,6 +34,7 @@ Must:
   `POST /toolsets/{name}/activate` → `200` `ActivationReport` ; `DELETE /toolsets/{name}/draft` → `204` (si un brouillon existait, sinon `404`).
   Traduction d'erreur : `UnknownSubject`/`Forbidden` → `403`, `NotFound` → `404`, `Conflict` → `409`, `InvalidDefinition` → `422`, `Store`/autre → `500`
     avec code `MRD-LYMAILLE-*` ; message à texte fixe, jamais le contenu d'un message, d'un jeton, d'un prompt ni d'une URL.
+  **Amendement #144 (option, pas un revirement de DEC-30)** : `GET /conversations/{id}/history?scripts=true` (booléen, défaut `false`, valeur non booléenne → `422`). Sans l'option, le rendu est strictement celui d'avant. Avec elle, pour chaque `ToolCall` nommé `rhai_pad` d'un message d'assistant, **après** son `ToolCallSummary`, l'historique rend un `SessionEventKind::Script` équivalent à celui du direct : `script` = l'argument `script` du `ToolCall` (chaîne ; absent ou non chaîne → `""`), `result` = le `content` du `Message::ToolResult` de même `call_id` (`""` s'il n'existe pas encore), l'un et l'autre passés au `Redactor` du chemin d'affichage via `ScriptRecord::new` de `lymaille` (plafond de rendu `DEFAULT_RENDER_CAP_CHARS`, `../definitions/toolset.rs`) puis le source borné à 16 384 caractères comme le direct (`borne_script`) ; `truncated`/`script_truncated` en découlent ; `agent` = le nom de l'agent de la session (`SessionState::agent()`) ; `duration_ms` = `0` (la durée n'est pas conservée dans l'état persisté — limite assumée, documentée dans la spec de l'événement) ; `error` = `None` (l'état ne distingue pas l'échec). Les arguments des autres outils et le contenu de leurs `ToolResult` ne sortent toujours jamais. La route de lecture n'ayant pas la liste des secrets de la session, l'expurgation est celle d'un `Redactor` sans secret déclaré (même limite que `render_history`) ; le client doit afficher « détail non conservé » pour un script antérieur au format qui ne porterait pas de résultat.
   **Amendement du 2026-11-13 (issue #72)** : les structs de corps de requête et de réponse que ./routes.rs possède (ouverture, message, historique, reprise, événements d'histoire) dérivent `ts_rs::TS` sans changer leur sérialisation (champs `u64` annotés `#[ts(type = "number")]`, dates `string`) ; ils sont exportés par `export_typescript` de ../interactive/event.sdd. Les types déjà exportés (`SessionEvent`…) ne sont pas dupliqués. Arbitré par Sébastien le 2026-11-16 : `CancelledBody`, `ListBody`/`SessionItem` et `ActivationBody` dérivent `TS` de la même façon (`SessionItem` sans `&'static str`, JSON inchangé) ; `CreateBody.agent` s'exporte `agent?: string` (`#[ts(optional)]`, serde inchangé) ; `mod routes` est `pub(crate)` dans ./mod.rs et les cinq structs de corps sont `pub(crate)` (visibilité seule, requise par `export_typescript` ; aucune exposition publique).
   Compiler sous `#[cfg(feature = "lymaille")]`.
   **Amendement du 2026-12-07 (lot 9, DSD `miryad-core/delegation-sessions` `FR-6`, `AC-6`)** : chaque ligne de `GET /conversations` porte `armed: boolean` — vrai si la session est **épinglée dans ce processus** (`SessionManager::is_pinned`, ../interactive/manager.sdd) ; faux sans délégation, sans état armé, ou si le plafond a refusé l'épinglage. Aucune autre information sur l'état de délégation (ni watcher, ni minuteur, ni run) n'est exposée. `SessionItem.ts` porte `armed: boolean`.
@@ -115,6 +116,8 @@ Tasks:
     Validé 2026-12-10 (`cargo test --all-features` 2502 verts, 0 échec ; clippy `complet`, `defaut`, `workflow,lymaille` et `lymaille` propres ; `specdd lint`). L'`#[allow(dead_code)]` de `SessionManager::is_pinned` disparaît.
   [x] Issues #114, #122 : tests d'abord, puis ./routes.rs ; après ../interactive/manager.sdd. Validé 2026-12-14 (validator PASS, batterie complète et banc PostgreSQL).
 
+  [x] #144 Option `scripts` de l'historique : tests d'abord (les trois Scenario #144), puis ./routes.rs (paramètre de requête, rendu des `Script`). Ne pas modifier `render_history` pour le cas sans option. — Validé 2026-12-21 (validator Sonnet PASS, batterie de lot : cinq profils, hack, tree, lint, bancs PostgreSQL)
+
 Done when:
   Les `Scenario` sont verts sous `lymaille` ; la spec est relue et approuvée avant ./routes.rs.
 
@@ -184,3 +187,18 @@ Scenario: un tour texte, outil, texte n'a qu'une fin
   Given un historique d'un tour : texte, appel d'outil, résultat, texte
   When l'historique est lu
   Then `user_message`, `text_delta`, `tool_call_summary`, `turn_ended` avec le dernier texte
+
+Scenario: l'historique avec scripts=true rend le source et le résultat d'un rhai_pad, expurgés (issue #144)
+  Given une session persistée dont un message d'assistant porte un `ToolCall` `rhai_pad` (argument `script` contenant un secret connu du `Redactor`) suivi de son `Message::ToolResult`
+  When `GET …/history?scripts=true`
+  Then l'événement `tool_call_summary` est suivi d'un événement `script` dont `script` et `result` sont ceux de l'état, le secret masqué ; `agent` est celui de la session, `duration_ms` vaut `0`, `error` est absent
+
+Scenario: sans l'option, l'historique reste muet sur les scripts (issue #144)
+  Given la même session
+  When `GET …/history` puis `GET …/history?scripts=false`
+  Then aucun événement `script` n'apparaît, et la réponse est identique à celle d'avant l'amendement (`tool_call_summary` seul)
+
+Scenario: l'option ne livre que rhai_pad et refuse une valeur invalide (issue #144)
+  Given un message d'assistant portant un `ToolCall` d'un autre outil, avec arguments et résultat
+  When `GET …/history?scripts=true`, puis `GET …/history?scripts=oui`
+  Then le premier rend un `tool_call_summary` sans `script` ni argument ; le second rend `422`

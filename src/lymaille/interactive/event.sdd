@@ -11,6 +11,9 @@ Purpose:
 Owns:
   ./event.rs
 
+Can modify:
+  ../http/routes/fix.rs — `KNOWN_EVENT_TYPES` seulement (ajout des quatre types ci-dessous)
+
 References:
   /dsd/miryad-core/lymaille.md — `FR-15`, `DEC-24`, `DEC-30`, `AC-20` ; ./hub.sdd — diffusion et `publish_host` ; ../http/sse.sdd — sérialisation ; ../http/routes.sdd — historique
   `lymaille::session::{Event, EventKind, Outcome, ScriptRecord, McpRecord}` — API vérifiée en source (lymaille 0.2.0)
@@ -55,6 +58,7 @@ Must:
     16 384 caractères (`script_truncated` dit s'il a été coupé, à une frontière de caractère) ; un événement journalisé sans ces deux champs se
     relit avec `""` et `false`. L'ancienne règle « ni texte de script » est levée pour le propriétaire de la session ; les arguments MCP restent
     exclus.
+  **Amendement lymaille 0.7.3 (issues lymaille#48 et #49)** : quatre variantes de `SessionEventKind` reflètent les quatre nouvelles variantes de `lymaille::EventKind` (jusque-là dans `Other`), sérialisées `type` en `snake_case`, champs `snake_case`, tous les entiers `#[ts(type = "number")]` : `ReasoningDelta { turn, text }` (`reasoning_delta` ; texte déjà masqué et plafonné par l'amont) ; `TurnStats { turn, elapsed_ms, inference_ms, tools_ms, steps, prompt_tokens, completion_tokens, reasoning_tokens: Option<u64>, ttft_ms: Vec<Option<u64>>, mean_ttft_ms: Option<u64>, tokens_per_second_milli: Option<u64> }` (`turn_stats` ; les trois `Option` omis du JSON quand absents, `ttft_ms` rend `null` pour une tentative sans texte) ; `ContextUsage { used, max, estimated: bool }` (`context_usage`) ; `ContextCompacted { before, after }` (`context_compacted`). Le mappage copie les champs sans transformation ni nouveau masquage. `KNOWN_EVENT_TYPES` (../http/routes/fix.rs) gagne les quatre noms, et les types TypeScript exportés suivent (`ts-rs`). Un événement journalisé avant l'amendement se relit inchangé.
 
 Must not:
   Reprendre dans un événement les arguments d'un appel MCP, un secret, le corps d'une mémoire ou un contenu de session autre que le texte du tour ; interpréter,
@@ -100,6 +104,8 @@ Tasks:
   [x] Export TypeScript des variantes de délégation (lot 9, run F-a) : test d'abord (`SessionEventKind.ts` contient les trois variantes, `watchers` typé `Array<string>`, aucun fichier nouveau ; la liste `EXPECTED_EXPORTS` est inchangée), puis ./event.rs si une annotation `#[ts(...)]` manque. Après la case précédente.
     Validé 2026-12-07 (même synthèse validator) : verte d'emblée après la case précédente — `ts-rs` exporte les trois variantes dès leur déclaration, aucune annotation `#[ts(...)]` n'a manqué ; le test sert de verrou (noms, `watchers: Array<string>`, liste de fichiers inchangée).
   [x] Issues #124, #125 : les champs et leur export TypeScript ; tests d'abord (le `Scenario` du résumé de script suit). Validé 2026-12-14 (validator PASS, batterie complète et banc PostgreSQL).
+
+  [x] lymaille 0.7.3 Refléter les quatre nouvelles variantes : tests d'abord (un par Scenario ci-dessous : mappage de chacune, optionnels omis, `ttft_ms` avec `null`, noms `snake_case`, export TypeScript), puis ./event.rs et `KNOWN_EVENT_TYPES`. Après la montée de `lymaille` en 0.7.3 (tâche de /Cargo.toml faite avant). — Validé 2026-12-21 (validator Sonnet PASS, batterie de lot : cinq profils, hack, tree, lint, bancs PostgreSQL)
 
 Done when:
   Les `Scenario` sont verts sous `lymaille` ; la spec est relue et approuvée avant ./event.rs.
@@ -184,3 +190,23 @@ Scenario: un événement journalisé avant ces champs se relit
   Given le JSON d'un `script` et d'un `turn_ended` sans les champs neufs
   When il est désérialisé
   Then il se relit avec les valeurs absentes
+
+Scenario: reasoning_delta est reflété sans transformation (lymaille 0.7.3)
+  Given un `EventKind::ReasoningDelta { turn: 3, text: "pense" }` amont
+  When il est mappé puis sérialisé
+  Then le JSON est `{"type":"reasoning_delta","turn":3,"text":"pense"}`
+
+Scenario: turn_stats omet les optionnels absents et garde les tentatives sans texte (lymaille 0.7.3)
+  Given un `EventKind::TurnStats` amont avec `reasoning_tokens`, `mean_ttft_ms` et `tokens_per_second_milli` absents et `ttft_ms == [Some(120), None]`
+  When il est mappé puis sérialisé
+  Then le JSON a `"type":"turn_stats"`, `"ttft_ms":[120,null]` et aucune des trois clés absentes ; avec ces trois valeurs présentes, elles apparaissent
+
+Scenario: context_usage et context_compacted sont reflétés (lymaille 0.7.3)
+  Given `EventKind::ContextUsage { used: 900, max: 4096, estimated: true }` et `EventKind::ContextCompacted { before: 3900, after: 800 }`
+  When ils sont mappés puis sérialisés
+  Then les JSON sont `{"type":"context_usage","used":900,"max":4096,"estimated":true}` et `{"type":"context_compacted","before":3900,"after":800}`, et aucun des deux ne tombe dans `Other`
+
+Scenario: les quatre types sont connus de la liste des types d'événements (lymaille 0.7.3)
+  Given `KNOWN_EVENT_TYPES`
+  When on la lit
+  Then elle contient `reasoning_delta`, `turn_stats`, `context_usage` et `context_compacted`

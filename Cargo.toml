@@ -54,6 +54,8 @@ clap = { version = "4", features = ["derive"] }
 axum = "0.8"
 openidconnect = "4.0"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+# Dépendance directe (déjà dans le graphe en 1.x) : `http::Response::builder()` de `http_body::buffer_capped`.
+http = "1"
 # Validation du contenu `ca_cert` (au moins un bloc PEM `CERTIFICATE` décodable) par l'itérateur
 # PEM vendu, arbitrage `oidc.sdd` 2026-09-27 — unifiée avec le 1.15.1 déjà dans le graphe rustls.
 rustls-pki-types = "1"
@@ -93,7 +95,7 @@ zeroize = { version = "1.9.1", optional = true }
 # (`mcp-http`, `rig`) ; `fs` et `shell` ne sont jamais activés (relais de `vynil-core`, DSD `OI-1`).
 # La feature amont `ts-rs` (montée 0.3.0, mod.sdd amendement 2026-11-13) dérive `TS` sur les types de
 # définition ; elle ne tire `ts-rs` dans le graphe que sous notre feature `lymaille`.
-lymaille = { version = "0.7.2", optional = true, features = ["ts-rs"] }
+lymaille = { version = "0.7.3", optional = true, features = ["ts-rs"] }
 # Provider `ring` du provider TLS de src/lymaille/tls.sdd (DSD `DEC-4`) ; `rustls` est déjà dans
 # le graphe via `reqwest`, aucune dépendance de fond nouvelle.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"], optional = true }

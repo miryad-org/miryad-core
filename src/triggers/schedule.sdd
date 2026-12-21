@@ -25,6 +25,7 @@ Exposes:
   `start_triggers(config: &WorkflowConfig, http: &reqwest::Client) -> Result<(), WorkflowError>` — `start_periodic(config, http, "triggers:sync")`, idempotent, à appeler au démarrage de chaque réplique ; la synchronisation démarre le reste.
   Coutures `pub(crate)` `interval_avec`, `tick_avec` (configuration `Option<&TriggersConfig>`) et `sync_chains_avec` : les surfaces publiques lisent `current()` puis les appellent.
   `pub(crate) fn code_du_tirage(err: &WorkflowError) -> &'static str` — le code de journal d'un lancement ou d'un démarrage en échec, partagé avec ./consumer.sdd, jamais recopié.
+  **Amendement #145** : même couture que ./consumer.sdd pour le tir d'une liaison **horaire de données** (`LaunchTrigger::Slot(créneau)`, `run_key` = `schedule_run_key(id, créneau)`, `vars` = `schedule_vars`) : quand `config.launcher()` rend `Some`, il remplace `trigger_run_keyed` ; `Retryable` rend `Err(JobUnavailable)` (l'horloge rejoue le tick), `Permanent` rend `Ok` après journal `012`. Les liaisons **internes** gardent `trigger_run_keyed` quel que soit le lanceur.
 
 Must:
   Un échec **passager** (`DbErr` de connexion ou de requête, ingress injoignable ou rejet `RunRejected` `009`) est journalisé (`tracing::error!`, clé et code seulement) et rend `Err(JobUnavailable)` : l'horloge rejoue ce tick, la ligne étant
@@ -110,6 +111,8 @@ Tasks:
     Validé 2026-11-27 (synthèse validator PASS : @code_du_tirage `pub(crate)` — une seule définition, zéro copie — branchée à @start_periode qui ne code plus `009` en dur ; @scenario_un_demarrage_de_chaine_en_echec_local_se_journalise_012 vert nommément (montage `ftp://` = @InvalidConfig sans requête, @Some(0), journal `012` avec la clé, absence globale de `009`) ; tests `009` existants intacts et verts ; batterie ciblée fmt + triggers + `--all-features` + clippy `triggers` et défaut `@-D warnings` + @specdd lint verts).
     [?] Le validator : @#[must_use] ajouté à @code_du_tirage en la rendant `pub(crate)` (fonction pure, aucune sous-feature du harnais déclenchée, cohérent avec @definition_illisible du même fichier). Choix provisoire : conservé ; retirer ne changerait rien d'observable.
 
+  [x] #145 Appeler le lanceur pour les liaisons horaires de données : tests d'abord (Scenarios #145), puis ./schedule.rs. Après la tâche #145 de ./config.sdd. — Validé 2026-12-21 (validator Sonnet PASS, batterie de lot : cinq profils, hack, tree, lint, bancs PostgreSQL)
+
 Done when:
   Les `Scenario` sont verts sur `triggers` et `--all-features` ; la spec est relue et approuvée avant ./schedule.rs.
 
@@ -172,3 +175,13 @@ Scenario: les échecs définitifs d'un tir rendent Ok
   Given tour à tour : une définition absente, une définition illisible, un propriétaire sans compte, puis un `triggers:sync` dont la base est en erreur
   When `tick` est appelé dans chaque cas
   Then les quatre rendent `Ok` sans lancement ; les trois premiers journalisent `010`, `010`, `011`
+
+Scenario: un lanceur posé remplace l'ingress pour une liaison horaire de données, pas pour une interne (issue #145)
+  Given une configuration avec un lanceur enregistreur, une liaison horaire de données échue et une `InternalBinding` échue, avec un ingress factice enregistreur
+  When la chaîne horaire tire les deux
+  Then le lanceur reçoit la seule liaison de données (`trigger == Slot(créneau)`, `run_key == schedule_run_key(id, créneau)`) ; l'ingress reçoit la seule liaison interne
+
+Scenario: les erreurs du lanceur se classent pour l'horloge (issue #145)
+  Given un lanceur qui rend `LaunchError::retryable("x")`, puis `LaunchError::permanent("y")`
+  When la chaîne horaire tire la liaison de données
+  Then le premier tir rend `Err(JobUnavailable)` et le second rend `Ok` après journal `012`

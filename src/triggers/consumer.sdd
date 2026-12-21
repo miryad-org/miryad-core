@@ -28,6 +28,7 @@ Exposes:
         (`pub(crate) const i64 = 10`) soit **strictement postérieur** à l'instant courant → liaison reportée à cette échéance ; la comparaison porte sur les instants complets, jamais sur des secondes entières (arbitré 2026-11-27). Sinon tirer, et au succès (accepté ou rejoué) insérer la ligne. Les autres types ne lisent ni n'écrivent cette table.
   `pub(crate) fn echeance_cadence(fired_at: DateTimeUtc, now: DateTimeUtc) -> Option<DateTimeUtc>` — la décision de cadence, pure : `Some(fired_at + CADENCE_SECS)` si cette échéance est strictement postérieure à `now`, `None` sinon.
   Couture `pub(crate) lancer_pour_evenement(db, config, event)` : `handle` est la lecture de `current()` suivie de cet appel.
+  **Amendement #145** : quand `config.launcher()` rend `Some`, `tirer_liaison` appelle `launcher.launch(LaunchRequest { … })` **à la place** de `trigger_run_keyed` (trigger `LaunchTrigger::Event(event)`, `run_key` = `event_run_key(liaison.id, event.id)`, `owner_subject` du propriétaire, `definition` du propriétaire lue en base, `vars` = `event_vars`) ; `Ok(_)` (issue neuve ou `already_accepted`) est un succès ; `LaunchError::Retryable` rend `Tirage::Retentable` et `LaunchError::Permanent` rend `Tirage::Casse`, tracés par le seul code (`MRD-TRIGGERS-012`) et l'identifiant de la liaison, jamais par le texte de l'erreur. Sans lanceur : comportement inchangé.
 
 Must:
   Traiter **toutes** les liaisons correspondantes même si l'une échoue : une liaison en échec ne prive jamais les autres. Ne jamais lancer deux fois le même run pour (liaison, événement) : la clé est déterministe (`./model.sdd`).
@@ -117,6 +118,8 @@ Tasks:
     Validé 2026-11-27 (synthèse validator PASS : le filtre passe par @crate::events::model::scope_covers — ligne unique du diff de production, aucune copie ; @scenario_le_filtre_de_portee_ne_deborde_pas_sur_un_nom_voisin rouge d'abord pour la bonne raison (`« feeds/12 ».starts_with(« feeds/1 »)`), vert nommément avec preuve de la requête unique et de sa clé ; filtres existants non dénaturés ; batterie ciblée verte).
     [!] Question commune aux deux volets de S1 (cfg de l'@allow(dead_code) de @scope_covers) : voir la ligne [!] sous la case S1 de ../events/model.sdd — non bloquant pour S1, resserrage à inscrire à N5/N6.
 
+  [x] #145 Appeler le lanceur de la configuration quand il est posé : tests d'abord (les trois Scenario #145 ci-dessous), puis ./consumer.rs. Après les tâches #145 de ./launcher.sdd et ./config.sdd. — Validé 2026-12-21 (validator Sonnet PASS, batterie de lot : cinq profils, hack, tree, lint, bancs PostgreSQL)
+
 Done when:
   Les `Scenario` sont verts sur `triggers` et `--all-features` ; la spec est relue et approuvée avant ./consumer.rs.
 
@@ -199,3 +202,18 @@ Scenario: un report prime sur un échec retentable
   Given un événement `workflow.run.finished`, une liaison cadencée (tir il y a 3 s) et une liaison libre dont le lancement échoue
   When `handle` est appelé
   Then il rend `Ok(Deferred)` à l'échéance de la liaison cadencée, jamais `Err`
+
+Scenario: un lanceur posé reçoit la requête complète à la place de l'ingress (issue #145)
+  Given une configuration avec un lanceur enregistreur, une liaison d'événement dont la définition du propriétaire existe, et un ingress factice qui échoue le test s'il est appelé
+  When le consommateur remet un événement qui correspond à la liaison
+  Then le lanceur reçoit une requête dont `run_key == event_run_key(liaison.id, event.id)`, `owner_subject` du propriétaire, `vars == event_vars(…)`, `trigger == Event(event)` et la définition du propriétaire ; l'ingress n'est jamais appelé ; la remise est un succès
+
+Scenario: les erreurs du lanceur se classent comme celles de l'ingress (issue #145)
+  Given un lanceur qui rend `LaunchError::retryable("x")`, puis un autre qui rend `LaunchError::permanent("y")`
+  When le consommateur remet le même événement
+  Then la première remise est retentable et la seconde est cassée ; aucune trace de niveau `info` ou plus ne contient `x` ni `y`
+
+Scenario: sans lanceur, l'ingress est appelé comme avant (issue #145)
+  Given une configuration sans lanceur et un ingress factice
+  When le consommateur remet un événement qui correspond à la liaison
+  Then l'ingress reçoit un `POST` sur la clé déterministe, comme avant l'amendement

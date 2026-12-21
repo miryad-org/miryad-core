@@ -512,3 +512,5 @@ Scenario: sous feeds et embedding, la vectorisation des entrées ferme la liste
   Given les graphes `feeds,embedding` et `--all-features`
   When les noms de @migrations sont lus et la chaîne complète montée sur SQLite
   Then `m20261130_000001_add_feed_entry_embedding` est le dernier nom, juste après `m20261129_000001_create_feeds`, et les quatre tables `miryad_feeds*` existent
+
+  **Amendement #142 (2026-12-21)** : `mod lock; pub use lock::up_locked;` — montée sérialisée par verrou consultatif PostgreSQL, voir ./lock.sdd.

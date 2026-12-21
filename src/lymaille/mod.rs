@@ -119,6 +119,12 @@ pub(crate) mod natives;
 /// intégrale à `rest::core` (`src/lymaille/resource_module.sdd`).
 pub mod resource_module;
 
+/// Raisonnement du modèle diffusé par défaut (`src/lymaille/reasoning.sdd`, arbitrage du
+/// 2026-12-21) : plafond par défaut configurable par l'hôte, appliqué aux profils **lus** par le
+/// store qui ne portent pas leur propre réglage. Privé : l'API est le ré-export à plat
+/// `configure_reasoning` / `DEFAULT_REASONING_CAP_CHARS` ci-dessous.
+mod reasoning;
+
 /// Résolution des références d'authentification des providers (`src/lymaille/secret.sdd`).
 pub mod secret;
 
@@ -181,6 +187,7 @@ pub use interactive::{
 };
 pub use mcp_access::{RoleBinding, SeaHostMcpAuth, SeaMcpAuth, resolve_role, server_for};
 pub use migration::migrations;
+pub use reasoning::{DEFAULT_REASONING_CAP_CHARS, configure_reasoning};
 pub use script_runner::{ScriptLimits, ScriptRunner};
 pub use secret::{EnvSecretResolver, SecretResolver};
 pub use store::{

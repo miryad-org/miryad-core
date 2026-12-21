@@ -1,0 +1,67 @@
+Spec: reasoning — le raisonnement du modèle diffusé par défaut, plafond configurable par l'hôte
+
+Platform: Rust/miryad-core/lib — `std::sync::OnceLock` ; feature `lymaille`
+
+Purpose:
+  lymaille 0.7.3 (issue lymaille#48) émet `ReasoningDelta` seulement si le profil de modèle appelle `ModelProfile::with_reasoning_events(cap_chars)`. Arbitrage du
+    développeur principal du 2026-12-21 : **le raisonnement est le défaut, son absence est l'option**. Ce fichier porte le plafond par défaut et sa configuration :
+    256 Ki caractères par tour (`262_144`, l'équivalent de 64 Ki jetons à environ 4 caractères par jeton), posé par l'hôte avant le premier tour par `configure_reasoning`,
+    désactivable. Il s'applique aux profils **lus** par le store (`SeaProfileStore::get_profile`, ./store/catalog.rs) qui ne portent pas déjà leur propre réglage ; un profil
+    qui porte `reasoning_events` garde sa valeur (`cap_chars: 0` n'émet rien : c'est la façon, par profil, de désactiver). Fichier neuf.
+
+Owns:
+  ./reasoning.rs
+
+Can modify:
+  ./mod.rs : la déclaration `mod reasoning;` et le ré-export `pub use reasoning::{configure_reasoning, DEFAULT_REASONING_CAP_CHARS};`, seulement.
+  ./store/catalog.rs : l'appel à `reasoning::apply_default` dans `get_profile`, seulement (la spec de ce fichier est amendée en conséquence).
+
+References:
+  ./store/catalog.sdd — `get_profile` ; ./interactive/event.sdd — `reasoning_delta` ; `lymaille::{ModelProfile, ReasoningEventsConfig}` (lymaille 0.7.3, `agents/profile.sdd`) ; issue lymaille#48
+
+Exposes:
+  `pub const DEFAULT_REASONING_CAP_CHARS: u64 = 262_144;`
+  `pub fn configure_reasoning(cap_chars: Option<u64>) -> Result<(), LymailleError>` — pose **une fois** le plafond par défaut du processus : `Some(n)` (y compris `Some(0)`, qui n'émet rien) ou `None` (aucun défaut : seuls les profils qui portent leur propre réglage émettent). Second appel : `Err(LymailleError::Config("reasoning default already configured"))` sans changement (même doctrine que `triggers::configure`).
+  `pub(crate) fn apply_default(stored: &serde_json::Value, profile: ModelProfile) -> ModelProfile` — `stored` est le JSON **stocké** du profil, tel que lu en base **avant** désérialisation (lymaille 0.7.3 n'expose pas `reasoning_events()` sur `ModelProfile`, seulement sur `ResolvedProfile` : la présence du réglage se lit donc dans le JSON stocké). Si `stored` porte une clé `reasoning_events` non nulle, le profil est rendu tel quel ; sinon, si le défaut effectif est `Some(cap)`, le profil `.with_reasoning_events(cap)` ; si le défaut effectif est `None`, le profil tel quel. Le défaut effectif, **sans** `configure_reasoning`, est `Some(DEFAULT_REASONING_CAP_CHARS)`. Une variante interne `apply_default_avec(stored, profile, defaut: Option<u64>)` permet de tester sans l'état du processus.
+
+Must:
+  `apply_default` est pur (aucune E/S) ; ne modifie ni le nom, ni le fournisseur, ni aucun autre champ du profil. Ne persiste rien : le JSON stocké du profil reste inchangé, la valeur par défaut n'existe que dans le profil rendu au moteur.
+  Un profil lu par la route REST des ressources (`../definitions/profile.rs`) n'est pas concerné : il rend le JSON stocké, sans le défaut.
+  Aucune trace du texte du raisonnement ; `tracing::debug!` autorisé pour « default applied ».
+
+Must not:
+  Lire l'environnement du processus. Poser un défaut implicite plus grand que `DEFAULT_REASONING_CAP_CHARS`. Panique, `unwrap`, `expect`.
+
+Depends on:
+  `lymaille` 0.7.3, `crate::lymaille::error::LymailleError`.
+
+Tasks:
+  [x] lymaille 0.7.3 Tests d'abord (les cinq Scenario), puis ./reasoning.rs, la déclaration de ./mod.rs et l'appel dans ./store/catalog.rs. Après la montée de `lymaille` en 0.7.3. Les tests de `configure_reasoning` (cellule de processus) vivent dans un test d'intégration dédié `/tests/lymaille_reasoning.rs` (un processus par fichier de `tests/`), ou, à défaut, `apply_default` est testée par une fonction interne prenant le défaut en paramètre (`apply_default_avec(profile, defaut)`) pour ne pas dépendre de l'état du processus. — Validé 2026-12-21 (validator Sonnet PASS, batterie de lot : cinq profils, hack, tree, lint, bancs PostgreSQL)
+
+Done when:
+  Chaque `Scenario` a un test nommé distinct et vert ; la batterie de /tooling.sdd est verte sur les profils qui compilent `lymaille`.
+
+Scenario: sans configuration, un profil sans réglage reçoit le plafond par défaut
+  Given un JSON stocké de profil sans clé `reasoning_events`, le `ModelProfile` désérialisé, et aucune configuration posée
+  When `apply_default` est appelée
+  Then le profil rendu porte `reasoning_events` à `DEFAULT_REASONING_CAP_CHARS` (relu en sérialisant le profil rendu, ou par le `ResolvedProfile::reasoning_events()` d'une résolution)
+
+Scenario: un profil qui porte son réglage le garde
+  Given un JSON stocké portant `"reasoning_events": {"cap_chars": 1000}`, puis un autre portant `{"cap_chars": 0}` (profils désérialisés de ces JSON)
+  When `apply_default` est appelée sur chacun
+  Then les valeurs `1000` et `0` sont conservées
+
+Scenario: configure_reasoning(Some(n)) change le défaut, None le retire
+  Given un processus où `configure_reasoning(Some(4096))` a été posé, puis (dans un autre processus de test) `configure_reasoning(None)`
+  When `apply_default` est appelée sur un profil sans réglage
+  Then le premier rend `4096`, le second rend le profil sans `reasoning_events`
+
+Scenario: la configuration ne se pose qu'une fois
+  Given `configure_reasoning(Some(4096))` déjà posé
+  When `configure_reasoning(Some(8192))` est appelée
+  Then `Err(LymailleError::Config(…))` est rendue et le défaut reste `4096`
+
+Scenario: get_profile applique le défaut sans le persister
+  Given un profil stocké sans `reasoning_events`, lu par `SeaProfileStore::get_profile`
+  When on relit ensuite la ligne stockée
+  Then le profil rendu par `get_profile` porte le plafond par défaut et le JSON stocké est inchangé

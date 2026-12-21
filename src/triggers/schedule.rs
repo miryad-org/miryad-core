@@ -27,6 +27,10 @@ use super::entity;
 use super::error::TriggersError;
 use super::error::TriggersFailure;
 use super::firing;
+use super::launcher::LaunchError;
+use super::launcher::LaunchRequest;
+use super::launcher::LaunchTrigger;
+use super::launcher::RunLauncher;
 use super::model::internal_run_key;
 use super::model::schedule_run_key;
 use super::model::schedule_vars;
@@ -227,7 +231,10 @@ async fn tick_interne(
 /// la lecture `DbErr::Json`/`Type`/`TryIntoErr` —, `Ok` sinon), puis lancer avec
 /// `schedule_run_key(id, créneau de l'échéance)` et `schedule_vars`. Une erreur de base de
 /// connexion ou de requête est **passagère** : `Err(JobUnavailable)`, l'échéance est rejouée
-/// (`Must`, amendement 2026-11-26).
+/// (`Must`, amendement 2026-11-26). Quand un lanceur est posé sur la configuration
+/// (amendement #145), c'est `launcher.launch` qui est appelé **à la place** de
+/// `trigger_run_keyed` pour cette liaison horaire de données ; sans lanceur, le chemin Restate
+/// direct est inchangé.
 async fn tick_donnees(
     config: &TriggersConfig,
     db: &DatabaseConnection,
@@ -293,6 +300,23 @@ async fn tick_donnees(
     let creneau = slot_of(due_ms, liaison.interval_secs.unwrap_or(0));
     let cle = schedule_run_key(id, creneau);
     let vars = schedule_vars(&liaison.vars, id, creneau);
+    // Amendement #145 (`./schedule.sdd`, `Exposes`) : un lanceur posé sur la configuration est
+    // appelé **à la place** de `trigger_run_keyed` pour cette liaison horaire de données ; les
+    // liaisons internes gardent le chemin direct.
+    if let Some(lanceur) = config.launcher() {
+        return tirer_via_lanceur(
+            // Déréférencement explicite : la coercion `&Arc<dyn RunLauncher>` →
+            // `&dyn RunLauncher` n'est pas portée par rustc (mesuré, repro hors crate).
+            &**lanceur,
+            key,
+            &liaison,
+            &proprietaire,
+            &definition_lue.steps,
+            &vars,
+            creneau,
+        )
+        .await;
+    }
     match trigger_run_keyed(
         config.workflow(),
         config.http(),
@@ -317,6 +341,56 @@ async fn tick_donnees(
                 "triggers schedule tick launch failed"
             );
             rejouer_si_passager(&err)
+        }
+    }
+}
+
+/// Le tir d'une liaison horaire de données par le lanceur de l'hôte (amendement #145,
+/// `Exposes`) : appelé **à la place** de `trigger_run_keyed`, avec `LaunchTrigger::Slot(créneau)`,
+/// `run_key` = `schedule_run_key(id, créneau)` et `vars` = `schedule_vars`. Le texte d'une
+/// `LaunchError` n'est jamais tracé (`Must` de ./launcher.sdd) : seuls la clé et le code `012`
+/// (échec local de lancement, ./error.sdd) sont journalisés. `Retryable` rend `Err(JobUnavailable)`
+/// — l'horloge rejoue le tick ; `Permanent` rend `Ok` après journal `012`.
+async fn tirer_via_lanceur(
+    lanceur: &dyn RunLauncher,
+    key: &str,
+    liaison: &entity::Model,
+    proprietaire: &user::Model,
+    definition: &definition::DagSteps,
+    vars: &serde_json::Map<String, serde_json::Value>,
+    creneau: i64,
+) -> Result<(), JobUnavailable> {
+    // La clé est recalculée ici plutôt que passée : la détermination est celle de
+    // `schedule_run_key(id, créneau)`, preuve par ./model.sdd.
+    let cle = schedule_run_key(liaison.id, creneau);
+    match lanceur
+        .launch(LaunchRequest {
+            binding_id: i64::from(liaison.id),
+            binding_name: &liaison.name,
+            owner_subject: &proprietaire.subject,
+            definition,
+            vars,
+            // Le créneau est toujours positif depuis l'horloge Restate ; une échéance négative
+            // (hors contrat) ne peut pas porter un `Slot` : 0 plutôt qu'un panic.
+            trigger: LaunchTrigger::Slot(u64::try_from(creneau).unwrap_or_default()),
+            run_key: &cle,
+            workflow_name: workflow_name_or_none(&liaison.workflow_name),
+        })
+        .await
+    {
+        // `Ok` : issue neuve ou `already_accepted` — dans les deux cas, succès.
+        Ok(_) => Ok(()),
+        Err(err) => {
+            tracing::error!(
+                key,
+                code = TriggersError::Internal.code(),
+                "triggers schedule tick launch failed"
+            );
+            match err {
+                // `Retryable` : l'horloge rejoue le tick ; `Permanent` : aucun rejeu.
+                LaunchError::Retryable(_) => Err(JobUnavailable),
+                LaunchError::Permanent(_) => Ok(()),
+            }
         }
     }
 }
@@ -483,8 +557,14 @@ mod tests {
     use crate::triggers::config::InternalBinding;
     use crate::triggers::config::TriggersConfig;
     use crate::triggers::entity;
+    use crate::triggers::launcher::LaunchError;
+    use crate::triggers::launcher::LaunchOutcome;
+    use crate::triggers::launcher::LaunchRequest;
+    use crate::triggers::launcher::LaunchTrigger;
+    use crate::triggers::launcher::RunLauncher;
     use crate::users::user;
     use crate::users::user::SYSTEM_SUBJECT;
+    use crate::workflow::client::RunHandle;
     use crate::workflow::client::WorkflowConfig;
     use crate::workflow::definition;
     use crate::workflow::definition::DagSteps;
@@ -1551,5 +1631,167 @@ mod tests {
             "sync_chains sans configuration journalise 004 et rend Ok(0)"
         );
         assert!(stub.requetes().is_empty(), "rien n'est lancé sans configuration");
+    }
+
+    // ── Amendement #145 : le lanceur de l'hôte ──
+
+    /// Issue enregistrement d'un lancement par le lanceur recordeur (#145).
+    type Enregistrement = (i64, String, Option<u64>);
+
+    /// Lanceur recordeur (#145, `Scenario` « un lanceur posé remplace l'ingress... ») :
+    /// enregistre ce qui lui est lancé (liaison, clé de run, créneau s'il est `Slot`) et rend
+    /// une issue neutre.
+    struct LanceurRecordeur {
+        demandes: Arc<Mutex<Vec<Enregistrement>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl RunLauncher for LanceurRecordeur {
+        async fn launch(&self, request: LaunchRequest<'_>) -> Result<LaunchOutcome, LaunchError> {
+            let slot = match request.trigger {
+                LaunchTrigger::Slot(creneau) => Some(creneau),
+                LaunchTrigger::Event(_) => None,
+            };
+            self.demandes.lock().expect("mutex du lanceur record").push((
+                request.binding_id,
+                request.run_key.to_string(),
+                slot,
+            ));
+            Ok(LaunchOutcome::new(
+                RunHandle {
+                    run_key: request.run_key.to_string(),
+                    invocation_id: "invocation-lanceur".to_string(),
+                },
+                false,
+            ))
+        }
+    }
+
+    /// Lanceur rejetant au texte marqué (#145, `Scenario` « les erreurs du lanceur se classent
+    /// pour l'horloge ») : `rejouable` rend `LaunchError::retryable(...)`, sinon
+    /// `LaunchError::permanent(...)`. Les textes sont des marques qu'**aucune** trace ne doit
+    /// jamais rendre (`Must` de ./launcher.sdd).
+    struct LanceurRejetant {
+        rejouable: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl RunLauncher for LanceurRejetant {
+        async fn launch(&self, _request: LaunchRequest<'_>) -> Result<LaunchOutcome, LaunchError> {
+            if self.rejouable {
+                Err(LaunchError::retryable("marque-rejouable-x"))
+            } else {
+                Err(LaunchError::permanent("marque-definitive-y"))
+            }
+        }
+    }
+
+    /// Scenario « un lanceur posé remplace l'ingress pour une liaison horaire de données, pas
+    /// pour une interne » (#145) : le lanceur enregistreur ne reçoit que la liaison de données
+    /// (`trigger == Slot(créneau)`, `run_key == schedule_run_key(id, créneau)`) ; l'ingress
+    /// enregistreur ne reçoit que la liaison interne, quel que soit le lanceur.
+    #[tokio::test]
+    async fn scenario_un_lanceur_pose_remplace_l_ingress_pour_une_donnees_pas_pour_une_interne() {
+        let stub = StubIngress::spawn(vec![accepted()]);
+        let demandes = Arc::new(Mutex::new(Vec::new()));
+        let config = config_interne(&stub.url).with_launcher(Arc::new(LanceurRecordeur {
+            demandes: Arc::clone(&demandes),
+        }));
+        tick_avec(
+            Some(&config),
+            &db_vierge(),
+            "triggers:internal-feeds-poll",
+            DUE_FIXE_MS,
+        )
+        .await
+        .expect("la liaison interne tire");
+        tick_avec(Some(&config), &db_liaison_7(), "triggers:7", DUE_FIXE_MS)
+            .await
+            .expect("la liaison de données tire par le lanceur");
+        let demandes = demandes.lock().expect("mutex du lanceur record").clone();
+        assert_eq!(
+            demandes.len(),
+            1,
+            "seule la liaison de données passe par le lanceur : {demandes:?}"
+        );
+        let Some((binding_id, run_key, slot)) = demandes.first() else {
+            panic!("une demande est attendue");
+        };
+        assert_eq!(*binding_id, 7, "la liaison enregistrée est la 7");
+        let creneau = crate::triggers::model::slot_of(DUE_FIXE_MS, 60);
+        assert_eq!(
+            run_key,
+            &crate::triggers::model::schedule_run_key(7, creneau),
+            "run_key = schedule_run_key(id, créneau)"
+        );
+        assert_eq!(
+            *slot,
+            Some(u64::try_from(creneau).expect("le créneau de la fixture est positif")),
+            "trigger == Slot(créneau)"
+        );
+        let requetes = stub.requetes();
+        assert_eq!(
+            requetes.len(),
+            1,
+            "l'ingress ne reçoit que la liaison interne : {}",
+            requetes.len()
+        );
+        assert!(
+            requetes
+                .first()
+                .is_some_and(|(_, uri, _)| uri.contains("trg-i-feeds-poll")),
+            "l'ingress reçoit la liaison interne : {:?}",
+            requetes.first().map(|(_, uri, _)| uri)
+        );
+    }
+
+    /// Scenario « les erreurs du lanceur se classent pour l'horloge » (#145) :
+    /// `LaunchError::retryable(...)` rend `Err(JobUnavailable)` — l'horloge rejoue le tick ;
+    /// `LaunchError::permanent(...)` rend `Ok` après journal `012` avec la clé. Aucun `009`
+    /// (le lanceur n'a jamais contacté l'ingress) et le texte d'une erreur n'est jamais tracé.
+    #[tokio::test]
+    async fn scenario_les_erreurs_du_lanceur_se_classent_pour_l_horloge() {
+        let (_garde, traces) = capturer_traces();
+        // `Retryable` : l'horloge rejoue le tick.
+        let config =
+            config_seche("http://127.0.0.1:1").with_launcher(Arc::new(LanceurRejetant { rejouable: true }));
+        let rendu = tick_avec(Some(&config), &db_liaison_7(), "triggers:7", DUE_FIXE_MS).await;
+        assert_eq!(
+            rendu,
+            Err(JobUnavailable),
+            "`Retryable` : l'horloge rejoue le tick"
+        );
+        // `Permanent` : Ok après journal 012, aucune rafale.
+        let config =
+            config_seche("http://127.0.0.1:1").with_launcher(Arc::new(LanceurRejetant { rejouable: false }));
+        let rendu = tick_avec(Some(&config), &db_liaison_7(), "triggers:7", DUE_FIXE_MS).await;
+        assert_eq!(rendu, Ok(()), "`Permanent` : Ok, pas de rafale de reprise");
+        assert!(
+            traces
+                .lignes()
+                .iter()
+                .any(|(niveau, ligne)| *niveau == tracing::Level::ERROR
+                    && ligne.contains("MRD-TRIGGERS-012")
+                    && ligne.contains("triggers:7")),
+            "l'échec définitif est journalisé 012 avec la clé : {:?}",
+            traces.lignes()
+        );
+        assert!(
+            traces
+                .lignes()
+                .iter()
+                .all(|(_, ligne)| !ligne.contains("MRD-TRIGGERS-009")),
+            "aucun 009 : le lanceur n'a jamais contacté l'ingress : {:?}",
+            traces.lignes()
+        );
+        assert!(
+            traces
+                .lignes()
+                .iter()
+                .all(|(_, ligne)| !ligne.contains("marque-rejouable")
+                    && !ligne.contains("marque-definitive")),
+            "le texte d'une erreur de lancement n'est jamais tracé : {:?}",
+            traces.lignes()
+        );
     }
 }
