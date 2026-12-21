@@ -75,6 +75,7 @@ Must:
     par les deux surfaces » est porté par @AuthPrincipal, pas par ce fichier ; le rendu `401`
     texte reste commun quel que soit l'extracteur rejeteur car @Rejection = @AuthError chez les
     deux (./error.sdd).
+  **Amendement audit 2026-12-18, constat 3 (arbitré 2026-12-21)** : le `derive(Debug)` d'`AuthUser` est remplacé par un `Debug` manuel qui rend `id_token` sous la forme `<redacted>` ; `subject` et `email` restent rendus. Cet amendement **remplace** la justification « aucun secret à rédiger » du 2026-09-27 et le `Scenario` « Debug affiche les trois champs sans panic », qui devient « Debug affiche subject et email, jamais le JWT ».
 
 Must not:
   Évaluer rôles, groupes, ownership ou ligne @users : @rbac relit
@@ -199,6 +200,8 @@ Tasks:
     crate d'intégration séparée requise. Réalisé 2026-09-30 (vague B1, validator PASS) : les 11
     `Scenario` ont leur test nommé distinct vert, production inchangée (mod tests uniquement)
 
+  [x] audit-3b `Debug` manuel d'`AuthUser` : test d'abord (le `Scenario` réécrit, rouge avec le derive), puis ./middleware.rs ; le test existant `debug_displays_three_fields_without_panic` est réécrit sur le nouveau contrat. — Validé 2026-12-21 (validator Sonnet PASS, batterie de lot : cinq profils, hack, tree, lint, bancs PostgreSQL)
+
 Done when:
   Les 11 `Scenario` (10 originaux, 1 nouveau sur `Debug`) ont chacun au moins un test nommé
     distinct et vert dans ./middleware.rs (au moins 11 tests contre 2 aujourd'hui), chaque @Then
@@ -288,8 +291,13 @@ Scenario: état composé de l'app consommatrice via FromRef explicite
   And l'état réflexif nu (@S = @MiryadAuthState) marche par l'impl blanket d'axum-core 0.5.6 —
     les deux formes d'état sont le contrat générique
 
-Scenario: Debug affiche les trois champs sans panic
+Scenario: Debug affiche les trois champs sans panic (remplacé par « Debug affiche subject et email, jamais le JWT » ci-dessous, audit-3b)
   Given un @AuthUser construit par littéral (@subject `user-123`, @email @Some, @id_token un JWT)
   When il est formaté par `{:?}`
   Then la sortie contient les trois valeurs, sans panic (arbitré 2026-09-27 — aucun secret à
     rédiger, ces champs sont déjà connus du porteur authentifié)
+
+Scenario: Debug affiche subject et email, jamais le JWT (audit-3b)
+  Given un @AuthUser construit par littéral (@subject `user-123`, @email @Some, @id_token `header.payload.sig`)
+  When il est formaté par `{:?}`
+  Then la sortie contient `AuthUser`, `user-123`, l'email et `<redacted>`, et ne contient ni `header` ni `payload` ni `sig`

@@ -65,6 +65,7 @@ Must:
   Le step ne fait aucune nouvelle tentative : une erreur retryable est laissée au retry Restate
     (@StepError { retryable: true }, ./dispatcher.sdd).
   Compiler uniquement sous `#[cfg(all(feature = "workflow", feature = "systemone"))]`.
+  **Amendement audit 2026-12-18, constat 7 (arbitré 2026-12-21)** : l'erreur du client est convertie en `StepError.message` par un message **générique** par classe (`System One: erreur de transport`, `System One: réponse hors 2xx (<status>)`, `System One: réponse invalide`), jamais par `err.to_string()` ; le détail (corps tronqué compris) est tracé au niveau `debug` par le step, jamais au-dessus. `retryable` reste celui de `SystemOneError::retryable()`.
 
 Must not:
   Interpréter `instructions` ou `criteria` (opaques, transmis tels quels) ni réécrire `answers`.
@@ -101,6 +102,8 @@ Tasks:
     Validé 2026-10-13 (validator) : quatorze tests nommés verts (onze Scenario + `validate`/`extract` purs + gates
     multiples sur une question), clippy `workflow,systemone` sans écart. Ré-export et déclaration sous
     `all(workflow, systemone)` en place ; le test de chemins plats reste à la tâche de ./mod.sdd (lot suivant).
+
+  [x] audit-7b Messages génériques dans `StepError` : test d'abord (Scenario ci-dessous), puis ./systemone_step.rs. Après audit-7a. — Validé 2026-12-21 (validator Sonnet PASS, batterie de lot : cinq profils, hack, tree, lint, bancs PostgreSQL)
 
 Done when:
   Les `Scenario` ont chacun un test nommé vert sous `all(workflow, systemone)` et `--all-features` ;
@@ -166,3 +169,8 @@ Scenario: la config est rendue avant run
   Given un DAG dont un step amont sort `{"text": "panne"}` et `config.state = "{{inputs.fetch.text}}"`
   When le step est exécuté via ./dispatcher.sdd
   Then la requête reçue par le serveur porte `"state": "panne"` — preuve de l'intégration avec ./template.sdd, sans code de rendu dans ce fichier
+
+Scenario: l'erreur d'un step System One ne porte pas le corps distant (audit-7b)
+  Given un client factice qui échoue avec `Status { status: 502, body: "etat-sensible" }`
+  When le step s'exécute
+  Then `StepError.message` contient `502` mais ni `etat-sensible` ni le corps, et `retryable` vaut `true`

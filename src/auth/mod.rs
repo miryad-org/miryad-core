@@ -696,9 +696,11 @@ mod tests {
 
     /// Parcours « callback succès » partagé par les tests `db` du `Scenario`, paramétré par
     /// `secure_cookies` (un test par valeur, arbitré 2026-09-29) : `MockOidcClient` en mode
-    /// configurable, `MockDatabase` préparée pour `resolve_user`, `ensure_group` et la lecture des
-    /// appartenances, pending au bon CSRF. Rend la réponse servie, les traces captées, l'`exp`
-    /// du JWT de session et une poignée clonée de la base, pour relire le journal des requêtes.
+    /// configurable, `MockDatabase` préparée pour `resolve_user`, le verrou `SELECT … FOR
+    /// UPDATE` de la réconciliation (amendement audit 2026-12-18 constat 2,
+    /// `../users/membership.sdd`), `ensure_group` et la lecture des appartenances, pending au
+    /// bon CSRF. Rend la réponse servie, les traces captées, l'`exp` du JWT de session et une
+    /// poignée clonée de la base, pour relire le journal des requêtes.
     #[cfg(feature = "db")]
     async fn serve_callback_success(secure: bool) -> (Served, Vec<String>, u64, DatabaseConnection) {
         let exp = now_secs() + 3600;
@@ -711,9 +713,19 @@ mod tests {
             },
             groups: vec!["admin".to_string()],
         };
-        // Trois lectures, zéro écriture : l'utilisateur existe, le groupe `admin` existe,
-        // l'appartenance est déjà à jour (`sync_group_memberships` ne deleting ni insérant rien).
+        // Quatre lectures, zéro écriture : l'utilisateur existe — lu par `resolve_user`, puis
+        // re-lu et verrouillé (`SELECT … FOR UPDATE`, amendement audit 2026-12-18 constat 2,
+        // arbitréd 2026-12-21 : `../users/membership.sdd`) en tête de la réconciliation ; le
+        // groupe `admin` existe ; l'appartenance est déjà à jour (`sync_group_memberships` ne
+        // supprimant ni insérant rien).
         let db = MockDatabase::new(DatabaseBackend::Sqlite)
+            .append_query_results([[user::Model {
+                id: 1,
+                subject: "user-1".to_string(),
+                email: Some("user-1@example.com".to_string()),
+                display_name: None,
+                created_at: chrono::Utc::now(),
+            }]])
             .append_query_results([[user::Model {
                 id: 1,
                 subject: "user-1".to_string(),

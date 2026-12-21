@@ -19,6 +19,8 @@ use restate_sdk::prelude::{
     ObjectContext,
 };
 
+use crate::http_body::read_text_truncated;
+use crate::workflow::client::RESTATE_ERROR_BODY_BYTES;
 use crate::workflow::client::WorkflowConfig;
 use crate::workflow::error::WorkflowError;
 use crate::workflow::error::classify_transport_error;
@@ -310,7 +312,10 @@ pub async fn start_periodic(
         .map_err(classify_transport_error)?;
     let statut = reponse.status();
     if !statut.is_success() {
-        let corps = reponse.text().await.map_err(classify_transport_error)?;
+        // Amendement audit-5 (2026-12-21, ./periodic.sdd) : corps d'erreur tronqué à
+        // 4 096 octets **avant stockage** dans `RestateRejected` — même plafond et même
+        // lecteur que ./client.rs (`RESTATE_ERROR_BODY_BYTES`).
+        let corps = read_text_truncated(reponse, RESTATE_ERROR_BODY_BYTES).await;
         return Err(WorkflowError::RestateRejected {
             status: statut.as_u16(),
             body: corps,
@@ -825,5 +830,70 @@ mod tests {
             .unwrap_or_else(|| panic!("requête sans fin d'en-têtes : {requete}"));
         let corps = &requete[fin_des_en_tetes + 4..];
         assert!(corps.is_empty(), "le corps doit être vide, reçu : {corps:?}");
+    }
+
+    /// Scenario « le corps d'erreur de start est tronqué avant stockage (audit-5e) » : un
+    /// ingress factice répond `500` avec un corps de 100 Kio → `RestateRejected { body }`
+    /// porte au plus 4 096 octets. La troncature est **avant stockage** dans la variante
+    /// (amendement audit-5 de ./periodic.sdd, via `crate::http_body::read_text_truncated` et
+    /// `crate::workflow::client::RESTATE_ERROR_BODY_BYTES`), pas seulement au rendu `Display`.
+    #[tokio::test]
+    async fn corps_erreur_de_start_tronque_avant_stockage() {
+        let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:0") else {
+            panic!("impossible de binder un port libre sur 127.0.0.1");
+        };
+        let Ok(addr) = listener.local_addr() else {
+            panic!("adresse locale indisponible");
+        };
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+            let mut buf: Vec<u8> = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let Ok(lu) = std::io::Read::read(&mut stream, &mut chunk) else {
+                    return;
+                };
+                if lu == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..lu]);
+                if buf.windows(4).position(|w| w == b"\r\n\r\n").is_some() {
+                    break;
+                }
+            }
+            let tete =
+                "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 100000\r\nconnection: close\r\n\r\n";
+            let _ = std::io::Write::write_all(&mut stream, tete.as_bytes());
+            // Le client s'arrête de lire à 4 096 octets puis referme la connexion :
+            // l'écriture du reste du corps peut échouer (pipe rompu), sans conséquence
+            // sur le contrat testé — le corps stocké est ce qui a été lu sous plafond.
+            for piece in vec![b'x'; 100_000].chunks(4096) {
+                if std::io::Write::write_all(&mut stream, piece).is_err() {
+                    break;
+                }
+            }
+            let _ = std::io::Write::flush(&mut stream);
+        });
+        let config = WorkflowConfig {
+            admin_url: format!("http://127.0.0.1:{}", addr.port()),
+            ingress_url: format!("http://127.0.0.1:{}", addr.port()),
+            deployment_url: "http://127.0.0.1:9080".to_string(),
+        };
+        let rendu = start_periodic(&config, &client_test(), "sonde:a").await;
+        let Err(err) = rendu else {
+            panic!("le 500 avec un corps de 100 Kio devait rendre un Err");
+        };
+        let WorkflowError::RestateRejected { status, body } = err else {
+            panic!("variante attendue RestateRejected : {err:?}");
+        };
+        assert_eq!(status, 500, "le statut observé est reporté");
+        assert!(
+            body.len() <= 4_096,
+            "le corps stocké porte au plus 4 096 octets (tronqué avant stockage) : {}",
+            body.len()
+        );
     }
 }

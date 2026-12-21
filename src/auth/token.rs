@@ -70,12 +70,20 @@ fn generate_token() -> String {
 /// Empreinte du secret : HMAC-SHA256 des octets UTF-8 de `token` (préfixe `mrd_` inclus),
 /// clé par le poivre `pepper`, rendue en hexadécimal minuscule (`64` caractères).
 ///
+/// Un jeton **blanc** (chaîne vide ou espaces seuls, `trim().is_empty()`) est refusé
+/// (`AuthError::InvalidToken`, `MRD-AUTH-014`) avant tout calcul — amendement audit
+/// 2026-12-18 constat 1, arbitré 2026-12-21 (`src/auth/token.sdd` `Must`) : `validate_token`,
+/// `ensure_token` et tout futur appelant en héritent, la base n'est pas interrogée.
+///
 /// Retour : `Result<String, AuthError>` depuis l'arbitrage du 2026-09-30
 /// (option a) — le refus de `KeyInit::new_from_slice` (infaillible en pratique, clé de longueur
 /// libre vérifiée source hmac-0.13.0) devient `AuthError::Internal` (`MRD-AUTH-018`) de charge
 /// utile littérale `token hash construction failed`, propagé par `?` par les appelants ;
 /// remplace l'`expect` sous `#[allow(clippy::expect_used)]`, purgé.
 fn hash_token(token: &str, pepper: &str) -> Result<String, AuthError> {
+    if token.trim().is_empty() {
+        return Err(AuthError::InvalidToken);
+    }
     let mut mac = Hmac::<Sha256>::new_from_slice(pepper.as_bytes())
         .map_err(|_| AuthError::Internal("token hash construction failed".to_string()))?;
     mac.update(token.as_bytes());
@@ -87,6 +95,10 @@ fn hash_token(token: &str, pepper: &str) -> Result<String, AuthError> {
 /// récupérable ensuite.
 ///
 /// # Errors
+///
+/// `AuthError::InvalidToken` (`MRD-AUTH-014`) — `subject` **blanc** (chaîne vide ou espaces
+/// seuls), refusé avant toute requête : aucune ligne ne porte jamais un titulaire blanc
+/// (amendement audit 2026-12-18 constat 1, arbitré 2026-12-21).
 ///
 /// `AuthError::Database` (`MRD-AUTH-016`) — toute panne de base sur l'`insert` de la ligne
 /// (erreur remontée nue du `DbErr` via `From<sea_orm::DbErr>`).
@@ -101,6 +113,9 @@ pub async fn issue_token(
     expires_at: Option<DateTimeUtc>,
     pepper: &str,
 ) -> Result<IssuedToken, AuthError> {
+    if subject.trim().is_empty() {
+        return Err(AuthError::InvalidToken);
+    }
     let token = generate_token();
     let active = ActiveModel {
         subject: Set(subject.to_string()),
@@ -127,8 +142,11 @@ pub async fn issue_token(
 ///
 /// `AuthError::InvalidToken` (`MRD-AUTH-014`) — aucune ligne ne correspond à l'empreinte (token
 /// jamais émis, révoqué — la révocation étant physique, inexistant et révoqué sont indiscernables
-/// —, chaîne vide ou hors format), ou `UPDATE` de `last_used_at` échouant par `RecordNotUpdated`
-/// / relecture par `RecordNotFound` : la ligne a été révoquée entre lecture et écriture.
+/// —, hors format), ou jeton **blanc** (chaîne vide ou espaces seuls — refusé par `hash_token`
+/// avant tout calcul, amendement audit 2026-12-18 constat 1, arbitré 2026-12-21 : la base n'est
+/// pas interrogée, même si l'empreinte de la chaîne vide existe en base), ou `UPDATE` de
+/// `last_used_at` échouant par `RecordNotUpdated` / relecture par `RecordNotFound` : la ligne a
+/// été révoquée entre lecture et écriture.
 ///
 /// `AuthError::TokenExpired` (`MRD-AUTH-015`) — la ligne trouvée porte un `expires_at` antérieur
 /// ou égal à l'instant de validation (borne `≤` inclusive).
@@ -205,6 +223,11 @@ pub async fn revoke_token(db: &DatabaseConnection, id: i32) -> Result<(), AuthEr
 ///
 /// # Errors
 ///
+/// `AuthError::InvalidToken` (`MRD-AUTH-014`) — `subject` **blanc** (chaîne vide ou espaces
+/// seuls, refusé par cette garde avant toute requête) ou jeton **blanc** (chaîne vide ou
+/// espaces seuls, refusé par `hash_token` avant tout calcul) — amendement audit 2026-12-18
+/// constat 1, arbitré 2026-12-21 : aucune ligne ne porte jamais un titulaire blanc.
+///
 /// `AuthError::TokenHashConflict` (`MRD-AUTH-017`) — l'empreinte de la valeur fournie existe déjà
 /// en base sous un `subject` différent de celui demandé (ressource déjà allouée) ; la collision
 /// vaut aussi pour une insertion perdue sur l'index UNIQUE face à un titulaire concurrent
@@ -226,6 +249,9 @@ pub async fn ensure_token(
     expires_at: Option<DateTimeUtc>,
     pepper: &str,
 ) -> Result<(), AuthError> {
+    if subject.trim().is_empty() {
+        return Err(AuthError::InvalidToken);
+    }
     let hash = hash_token(token, pepper)?;
     let existing = Entity::find().filter(Column::TokenHash.eq(&hash)).one(db).await?;
     if let Some(existing) = existing {
@@ -513,8 +539,9 @@ mod tests {
         assert!(matches!(result, Err(AuthError::InvalidToken)));
     }
 
-    /// `Scenario` : « chaîne vide est rejetée en inconnue » — hachée et cherchée
-    /// comme une autre, sans panic ni erreur de base.
+    /// `Scenario` : « chaîne vide est rejetée en inconnue » — depuis l'amendement audit-1
+    /// (arbitré 2026-12-21), la chaîne vide est refusée par `hash_token` avant tout calcul :
+    /// toujours `MRD-AUTH-014`, jamais `MRD-AUTH-016`, sans panic ni erreur de base.
     #[tokio::test]
     async fn empty_string_is_rejected_as_unknown() {
         let db = test_db().await;
@@ -936,5 +963,120 @@ mod tests {
             .expect("row still present");
         assert_eq!(row.last_used_at, None, "l'horodatage en échec n'est pas posé");
         assert_eq!(row.token_hash, hmac_hex(&issued.token, PEPPER));
+    }
+
+    // ——— audit-1 (amendement 2026-12-18, arbitré 2026-12-21) ———
+
+    /// `Scenario` (audit-1) : « un token blanc ne se provisionne pas » — `ensure_token`
+    /// refuse un token vide puis un token d'espaces seuls, avant toute requête : la table
+    /// `miryad_api_tokens` ne contient aucune ligne.
+    #[tokio::test]
+    async fn blank_token_is_never_provisioned() {
+        let db = test_db().await;
+
+        let empty = ensure_token(&db, "alice", "n", "", None, PEPPER).await;
+        assert!(
+            matches!(empty, Err(AuthError::InvalidToken)),
+            "un token vide doit être refusé avant toute requête (MRD-AUTH-014) : {empty:?}"
+        );
+        let blank = ensure_token(&db, "alice", "n", "   ", None, PEPPER).await;
+        assert!(
+            matches!(blank, Err(AuthError::InvalidToken)),
+            "un token blanc (espaces seuls) doit être refusé avant toute requête (MRD-AUTH-014) : {blank:?}"
+        );
+
+        let count = Entity::find().all(&db).await.expect("query succeeds").len();
+        assert_eq!(count, 0, "miryad_api_tokens ne contient aucune ligne");
+    }
+
+    /// `Scenario` (audit-1) : « un token blanc ne s'authentifie jamais, ligne vide
+    /// préexistante comprise » — héritage d'un provisionnement antérieur : une ligne porte
+    /// l'empreinte HMAC de la chaîne vide. `validate_token("")` doit la rendre
+    /// `InvalidToken` sans aucune requête, et `last_used_at` de la ligne reste inchangé.
+    #[tokio::test]
+    async fn blank_token_never_authenticates_even_with_legacy_empty_hash_row() {
+        // Preuve « aucune requête » : `MockDatabase` scripté avec la ligne legacy — si
+        // `validate_token` interrogeait la base, il la trouverait, stamperait
+        // `last_used_at` et rendrait `Ok` (ou échouerait autrement sur l'`UPDATE` non
+        // scripté) : dans les deux cas, jamais `InvalidToken`.
+        let legacy_hash = hmac_hex("", PEPPER);
+        let mock = MockDatabase::new(DbBackend::Sqlite)
+            .append_query_results([[Model {
+                id: 1,
+                subject: "legacy".to_string(),
+                name: "legacy row".to_string(),
+                token_hash: legacy_hash.clone(),
+                created_at: Utc::now(),
+                expires_at: None,
+                last_used_at: None,
+            }]])
+            .into_connection();
+        let mocked = validate_token(&mock, "", PEPPER).await;
+        assert!(
+            matches!(mocked, Err(AuthError::InvalidToken)),
+            "un token blanc ne s'authentifie jamais, même si l'empreinte de la chaîne vide \
+             existe en base — et sans aucune requête : {mocked:?}"
+        );
+
+        // Et sur base réelle : la ligne legacy (empreinte de la chaîne vide, `last_used_at`
+        // sentinel) survit intacte au refus.
+        let db = test_db().await;
+        db.execute_unprepared(&format!(
+            "INSERT INTO miryad_api_tokens (subject, name, token_hash, created_at, last_used_at) \
+             VALUES ('legacy', 'legacy row', '{legacy_hash}', '2026-01-01T00:00:00Z', \
+             '2026-01-02T00:00:00Z')"
+        ))
+        .await
+        .expect("premise row inserts");
+        let before = Entity::find()
+            .filter(Column::TokenHash.eq(&legacy_hash))
+            .one(&db)
+            .await
+            .expect("query succeeds")
+            .expect("legacy row exists");
+        assert!(
+            before.last_used_at.is_some(),
+            "premise : la ligne legacy porte un `last_used_at` sentinel"
+        );
+
+        let result = validate_token(&db, "", PEPPER).await;
+        assert!(
+            matches!(result, Err(AuthError::InvalidToken)),
+            "un token blanc ne s'authentifie jamais, ligne vide préexistante comprise : {result:?}"
+        );
+
+        let after = Entity::find()
+            .filter(Column::TokenHash.eq(&legacy_hash))
+            .one(&db)
+            .await
+            .expect("query succeeds")
+            .expect("legacy row still exists");
+        assert_eq!(
+            after.last_used_at, before.last_used_at,
+            "last_used_at de la ligne legacy reste inchangé"
+        );
+    }
+
+    /// `Scenario` (audit-1) : « un subject blanc est refusé à l'émission et au
+    /// provisionnement » — `issue_token` refuse un `subject` vide, `ensure_token` un
+    /// `subject` d'espaces seuls, avant toute requête : aucune ligne n'est écrite.
+    #[tokio::test]
+    async fn blank_subject_is_refused_at_issue_and_provision() {
+        let db = test_db().await;
+
+        let issued = issue_token(&db, "", "n", None, PEPPER).await;
+        assert!(
+            matches!(issued, Err(AuthError::InvalidToken)),
+            "un subject vide doit être refusé à l'émission avant toute requête (MRD-AUTH-014) : {:?}",
+            issued.as_ref().err()
+        );
+        let provisioned = ensure_token(&db, "  ", "n", "secret", None, PEPPER).await;
+        assert!(
+            matches!(provisioned, Err(AuthError::InvalidToken)),
+            "un subject blanc doit être refusé au provisionnement avant toute requête (MRD-AUTH-014) : {provisioned:?}"
+        );
+
+        let count = Entity::find().all(&db).await.expect("query succeeds").len();
+        assert_eq!(count, 0, "aucune ligne n'est écrite");
     }
 }

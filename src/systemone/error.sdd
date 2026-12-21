@@ -30,6 +30,8 @@ Must:
   Pas de `impl From<reqwest::Error>` : le client choisit la variante explicitement (une erreur de
     corps de réponse est `InvalidResponse`, pas `Transport`).
   Compiler sous `#[cfg(feature = "systemone")]` (porté par ./mod.rs via la racine).
+  **Amendement audit 2026-12-18, constat 7 (arbitré 2026-12-21)** : `Display` de `SystemOneError::Status` ne rend **plus** `body` : `MRD-SYSTEMONE-003: system one rejected request (status {status})` (statut seul, le `: {body}` final est retiré). Le champ `body` (tronqué à 512 caractères) reste disponible pour un journal contrôlé de l'appelant, jamais dans un message propagé à un utilisateur ou à un workflow.
+  **Complément audit-7 (2026-12-21, validation)** : `Debug` de `SystemOneError` est écrit à la main : la variante `Status` rend `body` sous la forme `<redacted>` (`status` rendu) ; les autres variantes gardent leur rendu actuel. Le message de la variante `Config` dans l'erreur d'un step est `System One: erreur de configuration` (arbitré 2026-12-21, ./../workflow/systemone_step.sdd).
 
 Must not:
   Embarquer la clé d'API ou l'en-tête `Authorization` dans un message d'erreur ou un `Debug`.
@@ -43,6 +45,10 @@ Tasks:
     Non couvert par un `Scenario` : `Transport` retryable sur délai/connexion (règle du `Must`, vérifiée à la lecture).
   [x] Purge `#[non_exhaustive]` (amendement 2026-12-05, DSD `miryad-core` `DEC-5`, case P de /miryad-core.sdd) : retirer l'attribut de `SystemOneError` dans ./error.rs ; retirer, dans la crate et dans `tests/`, les bras `_` que ce retrait rend inutiles (`unreachable_patterns`) ; aucun `Scenario` neuf, aucun code `MRD-*` neuf, comportement inchangé. Rupture listée au CHANGELOG 0.5.0.
     Validé 2026-12-05 (validator PASS : attribut retiré des dix-huit enums, grep ne rend que `MatrixMessage`/`HostCall`, trois bras `other @ …::Invalid(_)` et deux `_` de `tests/` retirés à comportement constant ; batterie complet/defaut/vanyline + clippy par feature verts, specdd lint 0/0).
+
+  [x] audit-7a `Display` de `Status` sans corps : test d'abord (Scenario ci-dessous, et les tests existants qui attendent le corps dans le message sont réécrits), puis ./error.rs. — Validé 2026-12-21 (validator Sonnet PASS, batterie de lot : cinq profils, hack, tree, lint, bancs PostgreSQL)
+
+  [x] audit-7c `Debug` manuel de `SystemOneError` (body expurgé) : test d'abord (Scenario ci-dessous), puis ./error.rs. — Validé 2026-12-21 (validator Sonnet PASS, batterie de lot : cinq profils, hack, tree, lint, bancs PostgreSQL)
 
 Done when:
   Les `Scenario` ont chacun un test nommé vert sous `systemone` ; la spec est relue et approuvée avant ./error.rs.
@@ -61,3 +67,13 @@ Scenario: config et réponse invalides ne se rejouent pas
   Given `Config("x")` et `InvalidResponse("y")`
   When `retryable()` est appelé
   Then le résultat est `false` dans les deux cas
+
+Scenario: le message d'une erreur de statut ne contient pas le corps (audit-7a)
+  Given `SystemOneError::Status { status: 400, body: "secret-du-serveur" }`
+  When on la formate par `Display` et `Debug`
+  Then `Display` vaut `MRD-SYSTEMONE-003: system one rejected request (status 400)` et ne contient pas `secret-du-serveur` ; le champ `body` reste lisible par accès direct
+
+Scenario: le Debug d'une erreur de statut ne contient pas le corps (audit-7c)
+  Given `SystemOneError::Status { status: 400, body: "secret-du-serveur" }`
+  When on la formate par `{:?}`
+  Then la sortie contient `400` et `<redacted>` et ne contient pas `secret-du-serveur`

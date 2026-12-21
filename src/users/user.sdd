@@ -74,6 +74,7 @@ Must:
     par la crate (arbitré par Sébastien le 2026-09-29) ; une migration committée ne se réécrit pas.
   @users::user::Relation reste vide, durablement (arbitré par Sébastien le 2026-09-29) : aucune exposition relationnelle à
     verrouiller ailleurs, le `Must not` ci-dessous en est le verrou.
+  **Amendement audit 2026-12-18, constat 1 (arbitré 2026-12-21)** : `resolve_user` refuse un `subject` **blanc** (`subject.trim().is_empty()`) comme le `subject` réservé : `DbErr::Custom("subject vide ou blanc : ne désigne aucun utilisateur")`, avant toute requête, sans ligne créée.
 
 Must not:
   Modifier @users::user::Relation pour naviguer vers @users::membership::Entity sans arbitrage de
@@ -166,7 +167,7 @@ Handles:
     nature de l'@sea_orm::DbErr — tombe dans la même branche de rebond ; si le rebond ne trouve
     aucune ligne, le @sea_orm::DbErr de l'insertion d'origine est propagé verbatim, sans trace
     @warn (arbitré 2026-09-29, `Must`).
-  @email @None → colonne NULL à la création ; @subject vide → une ligne avec `subject = ''` est
+  @email @None → colonne NULL à la création ; @subject vide → une ligne avec `subject = ''` est [PÉRIMÉ : remplacé par l'amendement audit-1 de ce fichier — token et subject blancs refusés]
     posée sans protestation (aucune garde locale, cf. [arbitré 2026-09-29]).
   Sujets de service (`system:`…) créés par @users::ensure_service_account → même get-or-create,
     @email NULL.
@@ -209,6 +210,8 @@ Tasks:
     `resolve_user`, avant toute requête : `DbErr::Custom` nu sans code `MRD-*`, relecture par `Column::Subject` rendant `None` en base
     SQLite migrée). Garde posée avant le `find` comme avant l'`insert` : la réserve interdit aussi la lecture d'une ligne qui porterait ce
     subject. tests par défaut 17 suites vertes (dont `users::user` 12/12), clippy défaut `--all-targets -D warnings` sans warning, fmt propre.
+
+  [x] audit-1 Refuser le subject blanc dans `resolve_user` : test d'abord (Scenario ci-dessous), puis ./user.rs. — Validé 2026-12-21 (validator Sonnet PASS, batterie de lot : cinq profils, hack, tree, lint, bancs PostgreSQL)
 
 Done when:
   Chacun des 8 `Scenario` dispose d'au moins un test distinct nommé exerçant son `Then`, le nombre
@@ -254,7 +257,7 @@ Scenario: deux subjects qui ne diffèrent que par la casse sont deux utilisateur
   When @resolve_user est appelée pour `sub-CASE` puis pour `sub-case`
   Then deux lignes distinctes existent avec deux @id distincts
 
-Scenario: subject vide est posé sans garde
+Scenario: subject vide est posé sans garde (PÉRIMÉ — remplacé par « un subject blanc ne crée aucun utilisateur (audit-1) » ; son test a été supprimé)
   Given une base migrée vide
   When @resolve_user est appelée avec `""` comme @subject
   Then le @Ok rend une ligne dont @subject est la chaîne vide
@@ -266,3 +269,8 @@ Scenario: l'entité n'expose que les cinq colonnes de la migration
   Then exactement les colonnes `id`, `subject`, `email`, `display_name`, `created_at` apparaissent
   And un aller-retour insertion-relecture rend @email NULL et @display_name NULL quand ils ont été
     créés à NULL
+
+Scenario: un subject blanc ne crée aucun utilisateur (audit-1)
+  Given une base vide
+  When `resolve_user(db, "", None)`, puis `resolve_user(db, "  ", None)`
+  Then les deux rendent `Err(DbErr::Custom(…))` et `miryad_users` ne contient aucune ligne

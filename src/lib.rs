@@ -172,6 +172,14 @@ pub mod auth;
 #[cfg(feature = "static-frontend")]
 pub mod frontend;
 
+/// Lecture bornée des corps de réponses HTTP (`./http_body.sdd`) : plafond d'octets sur
+/// l'en-tête `Content-Length` annoncé puis lecture par morceaux, pour tous les clients
+/// sortants de la crate. Sans gating de feature.
+// Les helpers ont des appelants sous features différentes (`matrix`, `workflow`, `systemone`) :
+// aucun sous-ensemble de features ne les utilise tous (./http_body.sdd).
+#[allow(dead_code)]
+pub(crate) mod http_body;
+
 /// Représentation intermédiaire par entité pour le générateur frontend TypeScript (feature `db`).
 ///
 /// Voir [`ir::resource_ir`] et [`ir::IrRegistry`].

@@ -85,6 +85,8 @@ fn chemins_plats_resolvent_depuis_l_exterieur() {
     // Amendement 2026-12-05 (`on_failure`, issue #26, DSD `workflow` `FR-22`) : l'énumération de
     // la politique d'échec en position de type — sans jamais nommer `definition`.
     fn witness_on_failure(_: Option<miryad_core::workflow::OnFailure>) {}
+    // Amendement #145 : `KeyedRun` en position de type — sans jamais nommer `client`.
+    fn witness_keyed_run(_: Option<miryad_core::workflow::KeyedRun>) {}
     witness_execution(None, None, None, None);
     witness_definition(None, None, None, None);
     witness_lot_26(None, None, None, None);
@@ -111,9 +113,13 @@ fn chemins_plats_resolvent_depuis_l_exterieur() {
     std::hint::black_box(miryad_core::workflow::trigger_run_named);
     // Amendement #148 : les deux fonctions publiques avec context en position de valeur, sans
     // appel (mêmes motifs que ci-dessus) — sans jamais nommer `client`.
-    // `trigger_run_keyed_with_context` reste `pub(crate)` : il n'a pas de chemin plat ici.
     std::hint::black_box(miryad_core::workflow::trigger_run_with_context);
     std::hint::black_box(miryad_core::workflow::trigger_run_named_with_context);
+    // Amendement #145 : `trigger_run_keyed_with_context` (position de valeur, sans appel — mêmes
+    // motifs que ci-dessus) et `KeyedRun` (position de type) rejoignent la liste plate — sans
+    // jamais nommer `client`.
+    std::hint::black_box(miryad_core::workflow::trigger_run_keyed_with_context);
+    witness_keyed_run(None);
 }
 
 /// Scenario « les steps croisés n'existent que sous leur croisement de features » : depuis l'extérieur de

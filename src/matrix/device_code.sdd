@@ -29,7 +29,7 @@ References:
   /home/coder/projets/kydah/box/messaging/palpo/AGENTS.md — déploiement : MAS devant Palpo, `delegated_auth`
 
 Must:
-  @DeviceCodePrompt — struct `pub`, `#[derive(Debug, Clone)]`, champs `pub` : `verification_uri: String`,
+  @DeviceCodePrompt — struct `pub`, `#[derive(Clone)]` + `Debug` manuel (audit-3d), champs `pub` : `verification_uri: String`,
     `verification_uri_complete: Option<String>`, `user_code: String`, `expires_in_secs: u64`. C'est ce
     que l'application montre à l'opérateur (log, message, console).
   `pub(crate) struct DeviceCodeTokens` — `client_id: String`, `user_id: String`, `device_id: String`,
@@ -77,6 +77,14 @@ Must:
     Raison (amendement 2026-10-18) : sous `tokio::time::pause`, attendre une E/S réelle compte comme inactivité et
     l'horloge saute ; les Scenario de temps se prouvent donc sur cette fonction, sans réseau, en temps simulé.
   Compiler sous `#[cfg(feature = "matrix")]`.
+  **Amendement audit 2026-12-18, constat 3 (arbitré 2026-12-21)** : `DeviceCodePrompt` n'est plus `#[derive(Debug)]` : `Debug` manuel qui rend `user_code` et `verification_uri_complete` (qui contient déjà le code) sous la forme `<redacted>` (`Some(<redacted>)` pour la seconde quand elle est présente, `None` sinon) ; `verification_uri` et `expires_in_secs` restent rendus. `Clone` inchangé. Les champs restent `pub` : `on_prompt` les affiche à l'opérateur.
+  **Amendement audit 2026-12-18, constat 4 (arbitré 2026-12-21)** : la découverte (étape 1) est **validée avant tout usage** des endpoints, par une fonction pure `validate_metadata(homeserver: &Url, meta: &AuthMetadata) -> Result<(), MatrixError>` appelée par `discover` :
+    (a) `issuer` est **obligatoire** (`AuthMetadata` le porte, `String`), URL absolue valide ; un champ absent ou invalide → `MatrixError::Login("métadonnées de découverte refusées")` ;
+    (b) `token_endpoint`, `device_authorization_endpoint` et `registration_endpoint` (quand ils sont présents) sont des URL absolues **de même origine que `issuer`** (schéma, hôte, port) ; une origine différente → le même refus ;
+    (c) le schéma de l'`issuer` est `https`, **sauf** quand l'URL du homeserver configuré est elle-même `http` (banc e2e, développement) : alors `http` est admis, jamais plus permissif que le homeserver ;
+    (d) **(complété 2026-12-21 : les adresses IPv6 mappées IPv4, `::ffff:a.b.c.d`, sont ramenées à leur IPv4 (`to_canonical()`) avant le test de classe)** un hôte littéral en adresse de bouclage, privée (RFC 1918, ULA `fc00::/7`), lien-local, non spécifiée, ou le nom `localhost`, est refusé pour l'`issuer` **sauf** quand l'hôte du homeserver configuré est lui-même dans cette classe (un homeserver public ne peut pas rediriger l'OAuth vers le réseau interne).
+    Le message de refus est fixe : aucune URL, aucun fragment des métadonnées n'y figure ni n'est tracé au-delà de `debug` (code du motif seulement : `issuer_missing`, `origin_mismatch`, `scheme`, `internal_host`). Les redirections restent refusées (`send`). Les endpoints validés sont ceux utilisés aux étapes 2, 4 et 6 : aucun autre n'est lu.
+  **Amendement audit 2026-12-18, constat 5 (arbitré 2026-12-21)** : toutes les réponses lues par ce fichier (découverte, enregistrement, demande de code, interrogation du jeton, `whoami`) passent par `crate::http_body::read_capped`/`read_json_capped` avec `MATRIX_MAX_BODY_BYTES = 262_144` (256 Kio, `pub(crate) const`) au lieu de `resp.json()`/`resp.text()` ; un corps trop gros rend `MatrixError::Login("réponse trop volumineuse")` (message fixe) pour la découverte, l'enregistrement et la demande de code, et une erreur retryable `Network` pour l'interrogation et le `whoami` (le serveur peut se corriger).
 
 Must not:
   Journaliser (`tracing`) un `device_code`, un jeton ou un `user_code` (le `user_code` n'est transmis qu'à
@@ -136,6 +144,14 @@ Tasks:
     (client `reqwest` en `redirect::Policy::none()`) relève de ./client.sdd, Tâche C ; la garde de délai tronque à la
     seconde (le dernier sondage peut être sauté de moins d'une seconde avant `expires_in`).
 
+  [x] audit-3d `Debug` manuel de `DeviceCodePrompt` : test d'abord, puis ./device_code.rs. — Validé 2026-12-21 (validator Sonnet PASS, batterie de lot : cinq profils, hack, tree, lint, bancs PostgreSQL)
+
+  [x] audit-4 Valider la découverte : tests d'abord (les cinq Scenario « audit-4 », la fonction pure `validate_metadata` testée sans réseau, plus un test de bout en bout sur un serveur factice qui annonce un endpoint d'une autre origine et vérifie qu'aucune requête n'y part), puis ./device_code.rs. Les tests existants dont le serveur factice annonce `http://127.0.0.1:…` restent verts (homeserver `http` loopback). — Validé 2026-12-21 (validator Sonnet PASS, batterie de lot : cinq profils, hack, tree, lint, bancs PostgreSQL)
+
+  [x] audit-5c Plafonner la lecture des corps Matrix : test d'abord, puis ./device_code.rs. Après ./../http_body.sdd. — Validé 2026-12-21 (validator Sonnet PASS, batterie de lot : cinq profils, hack, tree, lint, bancs PostgreSQL)
+
+  [x] audit-4b IPv6 mappées IPv4 : test d'abord (Scenario ci-dessous), puis ./device_code.rs (`internal_ip` canonicalise). — Validé 2026-12-21 (validator Sonnet PASS, batterie de lot : cinq profils, hack, tree, lint, bancs PostgreSQL)
+
 Done when:
   Les `Scenario` sont verts ; le spike est consigné (ci-dessus) ; la spec est relue et approuvée avant
     ./device_code.rs.
@@ -179,3 +195,43 @@ Scenario: aucun secret n'est journalisé
   Given un subscriber `tracing` capturant les événements
   When `login` s'exécute jusqu'au succès
   Then aucun événement ne contient le `device_code`, le `user_code` ni les jetons
+
+Scenario: le Debug de l'invite device code ne rend ni le code ni l'URL complète (audit-3d)
+  Given un `DeviceCodePrompt` avec `user_code` `WXYZ-9876` et `verification_uri_complete` `https://mas.example/link?code=WXYZ-9876`
+  When il est formaté par `{:?}`
+  Then la sortie contient `verification_uri` (l'URL sans code) et `<redacted>`, et ne contient ni `WXYZ-9876` ni le paramètre `code=`
+
+Scenario: un issuer absent ou invalide est refusé (audit-4)
+  Given des métadonnées sans `issuer`, puis avec `issuer = "pas une url"`
+  When `validate_metadata` est appelée avec un homeserver `https://matrix.example`
+  Then les deux rendent `MatrixError::Login("métadonnées de découverte refusées")`
+
+Scenario: un endpoint d'une autre origine que l'issuer est refusé (audit-4)
+  Given `issuer = "https://mas.example"` et `token_endpoint = "https://evil.example/token"`
+  When `validate_metadata` est appelée
+  Then le refus est rendu ; avec `token_endpoint = "https://mas.example/oauth2/token"`, `Ok(())`
+
+Scenario: https est exigé sauf pour un homeserver http (audit-4)
+  Given `issuer = "http://mas.example"` et tous les endpoints à cette origine
+  When `validate_metadata` est appelée avec un homeserver `https://matrix.example`, puis avec un homeserver `http://127.0.0.1:8008` et `issuer = "http://127.0.0.1:8080"`
+  Then le premier est refusé ; le second est accepté
+
+Scenario: un homeserver public ne peut pas annoncer un issuer interne (audit-4)
+  Given `issuer = "https://10.0.0.5"` (puis `https://localhost`, `https://[::1]`, `https://169.254.169.254`) et des endpoints à la même origine
+  When `validate_metadata` est appelée avec un homeserver `https://matrix.example`
+  Then les quatre sont refusés ; avec un homeserver `http://127.0.0.1:8008` et `issuer = "http://127.0.0.1:8080"`, accepté
+
+Scenario: aucune requête ne part vers un endpoint refusé (audit-4)
+  Given un serveur factice dont la découverte annonce un `device_authorization_endpoint` d'une autre origine que son `issuer`
+  When le flux est lancé
+  Then il échoue avec le refus fixe et le serveur factice d'arrivée n'a reçu aucune requête
+
+Scenario: une réponse Matrix de 1 Mio est refusée avec un message fixe (audit-5c)
+  Given un serveur factice dont la découverte répond avec un corps de 1 Mio
+  When le flux est lancé
+  Then `MatrixError::Login("réponse trop volumineuse")` est rendu ; la même taille à l'interrogation du jeton rend une erreur `Network` retryable
+
+Scenario: une adresse IPv6 mappée IPv4 interne est refusée (audit-4b)
+  Given `issuer = "https://[::ffff:127.0.0.1]"`, puis `https://[::ffff:10.0.0.5]` et `https://[::ffff:169.254.169.254]`, endpoints à la même origine
+  When `validate_metadata` est appelée avec un homeserver `https://matrix.example`
+  Then les trois sont refusés ; `https://[::ffff:93.184.216.34]` (publique) est accepté

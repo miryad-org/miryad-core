@@ -1936,3 +1936,67 @@ async fn réponse_admin_sans_rows_est_une_erreur() {
     assert_eq!(status, 200);
     assert!(body.contains("trousers"), "corps verbatim : {body}");
 }
+
+/// Scenario « le corps d'erreur Restate est tronqué avant stockage » (audit-5d) : un ingress
+/// factice répond `500` avec un corps de 100 Kio → `RestateRejected { body }` porte au plus
+/// 4 096 octets. La troncature est **avant stockage** dans la variante (amendement audit
+/// 2026-12-21, ./client.sdd `RESTATE_ERROR_BODY_BYTES`), pas seulement au rendu `Display`
+/// (./error.sdd garde sa troncature d'affichage à 1 KiB, indépendante).
+#[tokio::test]
+async fn corps_erreur_restate_tronque_avant_stockage() {
+    let stub = StubServer::spawn(500, "x".repeat(100_000));
+    let Err(err) = trigger_run(
+        &stub.config(),
+        &test_http(),
+        &dag_fixture(),
+        &serde_json::Map::new(),
+        None,
+    )
+    .await
+    else {
+        panic!("le 500 avec corps d'erreur devait rendre un Err");
+    };
+    let WorkflowError::RestateRejected { status, body } = err else {
+        panic!("variante attendue RestateRejected : {err:?}");
+    };
+    assert_eq!(status, 500, "statut observé");
+    assert!(
+        body.len() <= 4_096,
+        "le corps stocké porte au plus 4 096 octets (tronqué avant stockage) : {}",
+        body.len()
+    );
+}
+
+/// Scenario « un corps de succès Restate trop gros est refusé (audit-5d) » : un ingress
+/// factice répond `200` avec un corps de 9 Mio (au-delà de `RESTATE_MAX_BODY_BYTES`,
+/// 8 Mio) → `WorkflowError::ResponseTooLarge` (`MRD-WORKFLOW-010`, ./error.sdd, message
+/// fixe sans contenu de la réponse), jamais un `RunHandle` décodé d'un corps non borné.
+#[tokio::test]
+async fn corps_succes_restate_trop_gros_refuse() {
+    let neuf_mio = 9 * 1024 * 1024;
+    assert!(
+        neuf_mio > 8_388_608,
+        "le corps de test (9 Mio) dépasse le plafond contractuel de 8 Mio"
+    );
+    let stub = StubServer::spawn(200, "x".repeat(neuf_mio));
+    let Err(err) = trigger_run(
+        &stub.config(),
+        &test_http(),
+        &dag_fixture(),
+        &serde_json::Map::new(),
+        None,
+    )
+    .await
+    else {
+        panic!("un corps de succès de 9 Mio devait rendre un Err");
+    };
+    assert!(
+        matches!(err, WorkflowError::ResponseTooLarge),
+        "variante attendue ResponseTooLarge : {err:?}"
+    );
+    assert_eq!(
+        err.to_string(),
+        "MRD-WORKFLOW-010: restate response too large",
+        "message fixe, aucun contenu de la réponse (./error.sdd)"
+    );
+}

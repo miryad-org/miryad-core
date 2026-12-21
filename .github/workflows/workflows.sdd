@@ -165,6 +165,7 @@ Must:
     qui n'expire pas), crée un second compte à mot de passe tiré au hasard et écrit dans `$WORK/env` `MIRYAD_MATRIX_MAS_URL`,
     `MIRYAD_MATRIX_PASSWORD_USER` et `MIRYAD_MATRIX_PASSWORD`. Le job `profil` ne change pas : le nouveau banc est un
     `#[ignore]` de `matrix_live`.
+  **Amendement audit 2026-12-18, constat 6 (arbitré 2026-12-21)** : `../../e2e/matrix-up.sh` ne rend jamais ses secrets lisibles par les autres utilisateurs de la machine. Le script pose `umask 077` en tête, crée `$WORK` (et `$WORK/mas`, `$WORK/palpo`) en mode `700` et **vérifie** ce mode avant d'écrire un secret (`stat -c %a "$WORK"` ≠ `700` → échec, message sur stderr, rien d'écrit). Les fichiers lus par les conteneurs (`mas/encryption`, `mas/matrix_secret`, `mas/rsa_key`, `mas/config.yaml`, `palpo/palpo.toml`) restent lisibles de l'uid du conteneur, que le script ne connaît pas (rootless ou non) : leur protection est le répertoire parent `700`, qu'aucun autre utilisateur ne traverse ; le `chmod -R a+rX` ne s'applique qu'à `$WORK/mas` et `$WORK/palpo`, jamais à `$WORK` ni à un parent. `$WORK/env` reste en mode `600`. Les secrets passés aux conteneurs en variables d'environnement (`POSTGRES_PASSWORD`, `PALPO_DB__URL`, `PALPO_ADMIN__MAS_SECRET`) le sont par des fichiers `--env-file` en mode `600` sous `$WORK` (jamais par `-e` : un argument de ligne de commande est lisible dans `/proc/<pid>/cmdline` par les autres utilisateurs). Le fichier `mas/config.yaml`, qui porte le mot de passe PostgreSQL, est lu du conteneur MAS : sa protection est le répertoire parent `700` (voir ci-dessus).
 
 Must not:
   Publier alors que les tests ou le harnais ont échoué.
@@ -282,6 +283,10 @@ Tasks:
   [x] E6 — course `--lib matrix::` dans `../../e2e/pg-tests.sh` ; preuve : verte sur le banc local, sous `--all-features` et sous les features des deux profils.
   [x] E5 — banc de renouvellement de session (#133) : `../../e2e/matrix-up.sh` ; preuve : verte sur le banc local, puis lancement
     `workflow_dispatch` de `./e2e.yml`.
+
+  [x] audit-6 Durcir les permissions de ../../e2e/matrix-up.sh (amendement ci-dessus) : `umask 077`, `$WORK` en `700` vérifié, `chmod -R a+rX` limité à `$WORK/mas` et `$WORK/palpo` ; preuve : `bash -n`, et un test shell `e2e/matrix-up.sh` exécuté avec `ENGINE=true` ne peut pas tourner sans conteneurs, donc la preuve est une relecture du validator + `stat` d'un `$WORK` factice par le bloc de garde extrait. — Validé 2026-12-21 (validator Sonnet PASS, batterie de lot : cinq profils, hack, tree, lint, bancs PostgreSQL)
+
+  [x] audit-6b Passer les secrets des conteneurs par `--env-file` en mode 600 dans ../../e2e/matrix-up.sh (complément ci-dessus) ; preuve : `bash -n`, et relecture du validator (aucun `-e` portant un secret). — Validé 2026-12-21 (validator Sonnet PASS, batterie de lot : cinq profils, hack, tree, lint, bancs PostgreSQL)
 
 Done when:
   La CI prouve les tests, le harnais et le formatage sur chaque combinaison de features, et un

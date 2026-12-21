@@ -9,6 +9,7 @@ use openidconnect::{
 
 use crate::auth::config::OidcConfig;
 use crate::auth::error::AuthError;
+use crate::http_body::{BodyError, read_capped};
 
 type BuiltCoreClient = CoreClient<
     EndpointSet,
@@ -22,7 +23,7 @@ type BuiltCoreClient = CoreClient<
 /// Identité extraite d'un `id_token` OIDC vérifié — c'est ce qui finit dans le cookie de session
 /// (cf. `auth::cookie`). Ne porte pas les groupes : ceux-ci sont éphémères, consommés une seule
 /// fois par `sync_group_memberships` au login (cf. `OidcLoginResult`), jamais persistés ici.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct OidcIdentity {
     /// `id_token` `JWT` brut — signature et nonce vérifiés en amont par `exchange_code` ; c'est
     /// lui que le cookie de session scelle et relit tel quel.
@@ -35,6 +36,21 @@ pub struct OidcIdentity {
     /// Claim standard `preferred_username` — identifiant nommé garanti unique par le
     /// fournisseur, optionnel comme `email` (cf. `oidc.sdd`, ajout du 2026-09-27).
     pub preferred_username: Option<String>,
+}
+
+/// `Debug` manuel (audit-3a, amendement 2026-12-21, `CON-1` du DSD `auth` prévaut) : `id_token`
+/// est rendu `<redacted>` — jamais le `JWT`, ni un préfixe, ni sa longueur ; `subject`, `email`
+/// et `preferred_username` restent rendus. `OidcLoginResult` garde son `derive(Debug)` et hérite
+/// de cette rédaction par son champ `identity`.
+impl std::fmt::Debug for OidcIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OidcIdentity")
+            .field("id_token", &"<redacted>")
+            .field("subject", &self.subject)
+            .field("email", &self.email)
+            .field("preferred_username", &self.preferred_username)
+            .finish()
+    }
 }
 
 /// Résultat complet d'un échange de code réussi. `groups` (claim `groups`, spécifique à
@@ -158,10 +174,16 @@ fn build_http_client(config: &OidcConfig) -> Result<reqwest::Client, AuthError> 
         .map_err(|e| AuthError::Oidc(format!("MRD-AUTH-008: failed to build OIDC HTTP client: {e}")))
 }
 
+/// Plafond de lecture du corps des réponses `HTTP` lues par l'adaptateur de transport
+/// (document de découverte, JWKS, réponse de jeton) — amendement audit 2026-12-18, constat 5
+/// (arbitré 2026-12-21, `oidc.sdd`) : 1 Mio. Un corps trop gros ou une lecture en échec rend
+/// l'erreur de transport existante de l'adaptateur, aucun contenu du corps dans le message.
+pub(crate) const OIDC_MAX_BODY_BYTES: usize = 1_048_576;
+
 async fn send_http_request(
     client: &reqwest::Client,
     request: HttpRequest,
-) -> Result<HttpResponse, reqwest::Error> {
+) -> Result<HttpResponse, BodyError> {
     let (parts, body) = request.into_parts();
     let mut builder = client.request(
         reqwest::Method::from_bytes(parts.method.as_str().as_bytes()).unwrap_or(reqwest::Method::GET),
@@ -174,7 +196,11 @@ async fn send_http_request(
 
     let status = response.status();
     let headers = response.headers().clone();
-    let body = response.bytes().await?.to_vec();
+    // Lecture bornée (audit-5a) : remplace `response.bytes()` — un corps trop gros ou une
+    // lecture en échec rend `BodyError`, absorbé par le chemin de transport existant de
+    // l'adaptateur (`005` pour la découverte et le JWKS, `009` pour l'échange) ; aucun
+    // nouveau code `MRD-*`, aucun contenu du corps dans le message.
+    let body = read_capped(response, OIDC_MAX_BODY_BYTES).await?;
     // Construction infaillible d'une `HttpResponse` depuis un statut et des en-têtes déjà validés
     // par `reqwest` : `Response::new` puis mutateurs directs, plus d'`expect` sur un `Result`
     // (purge `expect_used` de `tooling.sdd`, cf. `oidc.sdd` — le seul arrêt par panic du fichier

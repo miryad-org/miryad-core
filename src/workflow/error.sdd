@@ -95,6 +95,7 @@ Must:
   Valider la configuration avant tout appel réseau (arbitré par Sébastien le 2026-09-29) : @WorkflowError::InvalidConfig
     (`MRD-WORKFLOW-007`), construit par les validateurs d'entrée de ./client.rs et ./periodic.rs (voir `Raises`) ;
     jamais par @classify_transport_error, qui ne voit plus une URL invalide.
+  **Amendement audit-5d (2026-12-21, lève « aucune variante nouvelle » pour ce seul cas)** : une variante unitaire `WorkflowError::ResponseTooLarge`, code `MRD-WORKFLOW-010`, `#[error("MRD-WORKFLOW-010: restate response too large")]`, rendue quand une réponse de Restate dépasse `RESTATE_MAX_BODY_BYTES` (./client.sdd). Aucun contenu de la réponse dans le message. Les matches exhaustifs sur `WorkflowError` de la crate gagnent le bras (classement : comme `Serialization`, rejet déterministe non retentable).
 
 Must not:
   Exposer le corps intégral d'une réponse Restate sans limite documentée si ce corps peut porter un
@@ -209,6 +210,8 @@ Tasks:
     Validé 2026-11-15 (batterie complète verte — hors `lymaille-pg`, tâche #81 lot 2 ; relecture `spec-dd` + batterie tenue par le primary). Arbitré « variantes existantes » : aucun code dans ./error.rs ; réutilisation `RestateUnreachable`/`RestateRejected`/`Serialization`/`InvalidConfig` (les noms réels ; « `Transport` » de l'arbitrage désignait la famille transport).
     d'administration inattendue). À décider à l'écriture de la spec de ./client.sdd ; une variante ajoutée amende ./error.sdd (`Must`, `Scenario` des codes) avant le code.
 
+  [x] audit-5d Ajouter `ResponseTooLarge` : test d'abord (Display et code), puis ./error.rs ; les matches exhaustifs des autres fichiers sont ajustés dans la tâche de leur propre spec (le compilateur les désigne). — Validé 2026-12-21 (validator Sonnet PASS, batterie de lot : cinq profils, hack, tree, lint, bancs PostgreSQL)
+
 Done when:
   Les `Scenario` ci-dessous ont chacun au moins un test nommé distinct et vert, sur la feature
     `workflow` seule et en cumul avec chaque autre feature de /tooling.sdd qui compile avec elle.
@@ -290,3 +293,8 @@ Scenario: ScriptTimeout se rend avec son code (2026-10-30)
   Given @WorkflowError::ScriptTimeout { seconds: 30 }
   When son @Display est rendu
   Then la chaîne est exactement `MRD-WORKFLOW-009: script exceeded its time limit of 30s`
+
+Scenario: ResponseTooLarge a son code et un message fixe (audit-5d)
+  Given `WorkflowError::ResponseTooLarge`
+  When on la formate par `Display` et `Debug`
+  Then `Display` vaut `MRD-WORKFLOW-010: restate response too large`

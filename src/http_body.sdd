@@ -1,0 +1,73 @@
+Spec: http_body — lecture des corps de réponses HTTP sous plafond d'octets
+
+Platform: Rust/miryad-core/lib — reqwest ; sans feature (disponible partout)
+
+Purpose:
+  Audit 2026-12-18, constat 5 (arbitré 2026-12-21) : OIDC, System One, Matrix et Restate lisent aujourd'hui le corps entier d'une réponse (`bytes()`, `text()`, `json()`) sans borne :
+    un serveur distant ou compromis peut épuiser la mémoire. Ce fichier fournit les trois lectures bornées que tous les clients sortants de la crate utilisent, sur le modèle de
+    `./feeds/fetch.rs` (plafond contrôlé sur `Content-Length`, puis lecture par morceaux). Fichier neuf, `pub(crate)`.
+
+Owns:
+  ./http_body.rs
+
+Can modify:
+  ./lib.rs : la seule déclaration `pub(crate) mod http_body;` (sans gating de compilation : OIDC en dépend), précédée de `#[allow(dead_code)]` (arbitré 2026-12-21 : chaque helper a ses appelants sous une feature différente — `matrix`, `workflow`, `systemone` — aucun sous-ensemble ne les utilise tous ; clippy `-D warnings` échouerait sinon).
+  ../Cargo.toml : la seule ligne `http = "1"` sous `[dependencies]` (arbitré 2026-12-21, déjà dans le graphe en 1.x, motif de `semver`) pour `buffer_capped`.
+
+References:
+  ./feeds/fetch.sdd — précédent de lecture bornée par morceaux ; ./auth/oidc.sdd, ./systemone/client.sdd, ./matrix/device_code.sdd, ./workflow/client.sdd — appelants (amendés audit-5)
+
+Exposes:
+  `pub(crate) enum BodyError { TooLarge, Transport(reqwest::Error), Invalid }` (`Debug`, `Display` à messages fixes sans contenu du corps).
+  `pub(crate) async fn read_capped(response: reqwest::Response, max: usize) -> Result<Vec<u8>, BodyError>` : refuse (`TooLarge`) dès l'en-tête `Content-Length` annoncé > `max`, sinon lit par `chunk()` en cumulant (somme `checked_add`) et refuse dès que le total dépasse `max` ; l'erreur de transport devient `Transport`.
+  `pub(crate) async fn read_json_capped<T: serde::de::DeserializeOwned>(response: reqwest::Response, max: usize) -> Result<T, BodyError>` : `read_capped` puis `serde_json::from_slice` ; échec de décodage → `Invalid`.
+  `pub(crate) async fn buffer_capped(response: reqwest::Response, max: usize) -> Result<reqwest::Response, BodyError>` (amendement audit-5d, 2026-12-21) : `read_capped` puis **reconstruit** une `reqwest::Response` de même statut, mêmes en-têtes et même URL (`http::Response::builder()` + `reqwest::Response::from`) portant les octets lus ; l'appelant décode ensuite comme avant (`json()`, `text()`, `bytes()`) et conserve donc ses erreurs de décodage `reqwest::Error` inchangées. Mêmes erreurs que `read_capped`.
+  `pub(crate) async fn read_text_truncated(response: reqwest::Response, max_bytes: usize) -> String` : lit **au plus** `max_bytes` octets (arrêt dès que le total les atteint, sans erreur de taille), UTF-8 avec perte, coupé à une frontière de caractère ; une erreur de transport rend ce qui a été lu (jamais d'erreur). Sert aux corps d'erreur, tronqués **avant stockage**.
+
+Must:
+  Ne jamais allouer plus de `max` octets (plus une marge d'un morceau) pour un corps ; ne jamais journaliser le contenu d'un corps. Aucun `unwrap`, `expect`, `panic!` ; aucune indexation non gardée (`get(..)`).
+  `max = 0` : `read_capped` refuse tout corps non vide (`TooLarge`), accepte un corps vide.
+
+Must not:
+  Suivre une redirection, lire l'environnement, ou faire autre chose que lire un corps déjà obtenu.
+
+Depends on:
+  `reqwest` (dont `ResponseBuilderExt` pour conserver l'URL), `http` 1 (dépendance directe, arbitré 2026-12-21), `serde`, `serde_json`, `thiserror`.
+
+Tasks:
+  [x] audit-5 Convertir les Scenario en tests nommés (serveur HTTP factice local de test, comme les autres clients), les voir échouer, puis écrire ./http_body.rs et la déclaration de ./lib.rs. Avant les tâches audit-5 des appelants. — Validé 2026-12-21 (validator Sonnet PASS, batterie de lot : cinq profils, hack, tree, lint, bancs PostgreSQL)
+
+  [x] audit-5d Ajouter `buffer_capped` : tests d'abord (les deux Scenario « buffer_capped »), puis ./http_body.rs. Avant la tâche audit-5d de ./workflow/client.sdd. — Validé 2026-12-21 (validator Sonnet PASS, batterie de lot : cinq profils, hack, tree, lint, bancs PostgreSQL)
+
+Done when:
+  Chaque `Scenario` a un test nommé distinct et vert ; la batterie de /tooling.sdd est verte sur les profils `socle` et `defaut` au moins.
+
+Scenario: un corps annoncé plus gros que le plafond est refusé sans lecture
+  Given un serveur factice qui annonce `Content-Length: 2000` et envoie 2000 octets
+  When `read_capped(response, 1000)` est appelée
+  Then `Err(BodyError::TooLarge)` est rendu
+
+Scenario: un corps sans Content-Length qui dépasse le plafond en cours de lecture est refusé
+  Given un serveur factice qui envoie en morceaux, sans `Content-Length`, 3000 octets
+  When `read_capped(response, 1000)` est appelée
+  Then `Err(BodyError::TooLarge)` est rendu et au plus 1000 octets plus un morceau ont été conservés
+
+Scenario: un corps sous le plafond est rendu intact
+  Given un corps de 500 octets
+  When `read_capped(response, 1000)` puis `read_json_capped::<serde_json::Value>` (corps JSON valide) sont appelées
+  Then les octets sont rendus tels quels et le JSON est décodé ; un corps JSON invalide rend `Err(BodyError::Invalid)`
+
+Scenario: le texte d'erreur est tronqué avant stockage
+  Given un corps d'erreur de 100 000 octets, et un corps dont la coupe tomberait au milieu d'un caractère multi-octets
+  When `read_text_truncated(response, 4096)` est appelée
+  Then la chaîne rendue fait au plus 4096 octets et ne contient jamais de caractère coupé (frontière de caractère)
+
+Scenario: buffer_capped rend une réponse décodable comme l'originale (audit-5d)
+  Given un serveur factice qui répond `200` `application/json` `{"a":1}`
+  When `buffer_capped(response, 1000)` est appelée puis `.json::<serde_json::Value>()` sur la réponse rendue
+  Then le statut et l'en-tête `content-type` sont conservés et le JSON est décodé ; un corps JSON invalide rend, au `.json()`, une `reqwest::Error` `is_decode()` (comportement d'une réponse ordinaire)
+
+Scenario: buffer_capped refuse un corps trop gros (audit-5d)
+  Given un serveur factice qui répond avec un corps de 2000 octets
+  When `buffer_capped(response, 1000)` est appelée
+  Then `Err(BodyError::TooLarge)` est rendu

@@ -33,6 +33,7 @@ Must:
     `DELETE /api/v1/lymaille/matrix/links/{mxid}` → `204`/`404`. Monté par l'application, jamais par ./../http/mod.sdd.
   Limite de débit : 5 tentatives de `consume_code` échouées par mxid sur 10 minutes, puis `Forbidden("too many attempts")` (compteur en mémoire du processus).
   Compiler sous `#[cfg(all(feature = "lymaille", feature = "matrix"))]`.
+  **Amendement audit 2026-12-18, constat 3 (arbitré 2026-12-21)** : `IssuedCode` n'est plus `#[derive(Debug)]` : `Debug` manuel qui rend `code` sous la forme `<redacted>` et `expires_at` tel quel. `Clone` inchangé. Le champ `code` reste `pub` : l'appelant légitime l'affiche à l'utilisateur.
 
 Must not:
   Stocker un code en clair ; distinguer « code inconnu » et « expiré » ; lier un mxid sans code valide ; faire confiance au nom d'affichage ou au
@@ -47,6 +48,8 @@ Exposes:
 Tasks:
   [x] Dépendances `sha2`, `getrandom`, `subtle` (amendement `Cargo.toml` avec accord si absentes du graphe) ; tests d'abord (SQLite mémoire, horloge injectée) ; puis ./link.rs.
     Validé 2026-11-06 (validator PASS clôture : les trois dépendances au Cargo.toml via `dep:` et réellement utilisées ; 8 Scenario / 8 tests au Then réel dont les deux erreurs identiques expiration/inconnu, `too many attempts`, purge et routeur oneshot ; SQLite mémoire, horloge injectée).
+
+  [x] audit-3c `Debug` manuel d'`IssuedCode` : test d'abord, puis ./link.rs. — Validé 2026-12-21 (validator Sonnet PASS, batterie de lot : cinq profils, hack, tree, lint, bancs PostgreSQL)
 
 Done when:
   Les `Scenario` sont verts sous `lymaille,matrix` ; la spec est relue et approuvée avant ./link.rs.
@@ -90,3 +93,8 @@ Scenario: délier
   Given une liaison de `alice`
   When `bob` tente `unlink`, puis `alice`
   Then `false`, puis `true`
+
+Scenario: le Debug d'un code émis ne rend jamais le code (audit-3c)
+  Given un `IssuedCode` dont `code` vaut `ABCD-1234`
+  When il est formaté par `{:?}`
+  Then la sortie contient `<redacted>` et `expires_at`, et ne contient pas `ABCD-1234`

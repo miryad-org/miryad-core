@@ -45,6 +45,7 @@ Must:
     (état, `send_after(d)` vers `run(g)`), **puis** `tick(key, due)`. `Err(JobUnavailable)` → `run` rend une erreur retentable : Restate rejoue le handler, le journal redonne les mêmes décisions et le même `due`.
   Un `tick` qui panique est rattrapé, journalisé en `tracing::error!` (clé seulement) et vaut `Ok` : jamais de boucle de reprise sur une panique.
   Une clé dont le préfixe n'a pas de `PeriodicJob` enregistré arrête la chaîne et journalise un avertissement. Router par le préfixe avant le premier `:` ; passer la clé **entière** à la tâche.
+  **Amendement audit-5 (2026-12-21)** : le corps d'une réponse d'erreur de `/Periodic/{clé}/start/send` est lu par `crate::http_body::read_text_truncated(response, crate::workflow::client::RESTATE_ERROR_BODY_BYTES)` — tronqué à 4 096 octets **avant** d'être stocké dans `RestateRejected { body }` — au lieu de `reponse.text()` ; aucune autre ligne du comportement ne change.
 
 Must not:
   Replanifier après le travail. Rendre une erreur **terminale** depuis `run` pour un échec du travail. Lire l'horloge ou appeler `interval` hors d'un `ctx.run`. Contenir une logique métier. Importer `restate-sdk` dans ./client.sdd
@@ -106,6 +107,8 @@ Tasks:
       Ratifié 2026-11-27 (développeur principal) : Le validator : /tests/events_dispatch.rs touché (4 lignes, parité de signature d'`interval`) hors `Can modify` écrit de cette case — adaptation inévitable pour compiler. Options : (a) ajouter /tests/events_dispatch.rs au `Can modify` des cases qui touchent le trait `PeriodicJob` ; (b) retirer au trait toute surface assertie directement par les tests d'intégration. Choix provisoire : adaptation minimale conservée telle quelle. Choix provisoire confirmé.
       Soldé 2026-11-27 (développeur principal) : Le validator (rappel du constat soldé ci-dessus, toujours non tranché) : la contradiction ./error.sdd ↔ la présente sur le constructeur exclusif de `MRD-WORKFLOW-007` attend son arbitrage (option (a) : restreindre la clause d'./error.sdd aux URL de configuration) avant toute évolution du domaine. Résolu : ./error.sdd nomme les deux constructeurs de `007`.
 
+  [x] audit-5e Tronquer le corps d'erreur de `start` : test d'abord (ingress factice qui répond `500` avec 100 Kio : `RestateRejected.body` porte au plus 4 096 octets), puis ./periodic.rs. Après la tâche audit-5d de ./client.sdd. — Validé 2026-12-21 (validator Sonnet PASS, batterie de lot : cinq profils, hack, tree, lint, bancs PostgreSQL)
+
 Done when:
   Les `Scenario` unitaires sont verts sur `workflow` et `--all-features` ; les scénarios Restate ont été exécutés sur le banc ; la spec est relue et approuvée avant ./periodic.rs.
 
@@ -163,3 +166,8 @@ Scenario: un intervalle modifié ne crée pas de seconde chaîne (banc Restate)
   Given une chaîne d'intervalle 30 s
   When l'intervalle passe à 3 s et `start_periodic` est appelée
   Then les ticks arrivent toutes les 3 s, un seul par échéance
+
+Scenario: le corps d'erreur de start est tronqué avant stockage (audit-5e)
+  Given un ingress factice qui répond `500` avec un corps de 100 Kio
+  When la fonction de démarrage périodique est appelée
+  Then `Err(WorkflowError::RestateRejected { body, .. })` porte un `body` d'au plus 4 096 octets

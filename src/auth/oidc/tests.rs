@@ -227,6 +227,10 @@ enum TokenMode {
     Redirect(String),
     /// Accepte la connexion, ne répond jamais (épreuve du `timeout` total).
     Silent,
+    /// `200` avec un corps dépassant le plafond de l'adaptateur de transport (audit-5a) :
+    /// une réponse de jeton valide au reste, paddée d'un champ inconnu ignoré par oauth2
+    /// (aucun `deny_unknown_fields` amont — vérifié dans les sources vendues 5.0.0/4.0.1).
+    OversizedBody,
 }
 
 /// Plan du mock `IdP` : chemins servis, contenu du document de discovery, JWKS, mode token.
@@ -555,6 +559,17 @@ fn build_idp_answer(state: &IdPState, request: &IdPRequest) -> IdPAnswer {
         )),
         TokenMode::Redirect(location) => {
             IdPAnswer::Response(http_status("302 Found", &format!("Location: {location}\r\n"), ""))
+        }
+        TokenMode::OversizedBody => {
+            // Corps de 2 Mio — le double du plafond `OIDC_MAX_BODY_BYTES` (1 Mio) de
+            // l'adaptateur de transport (audit-5a). La réponse est valide au reste
+            // (`padding` est un champ inconnu ignoré à la désérialisation oauth2) : sans
+            // plafond, l'échange réussit.
+            let padding = "x".repeat(2 * 1024 * 1024);
+            let id_token = state.id_token.lock().expect("test mutex is not poisoned").clone();
+            IdPAnswer::Response(http_ok(&format!(
+                r#"{{"access_token":"access-token","token_type":"Bearer","id_token":"{id_token}","padding":"{padding}"}}"#
+            )))
         }
         TokenMode::Silent => IdPAnswer::Hold,
     }
@@ -1984,4 +1999,84 @@ fn verify_bearer_mock_configured_mode_returns_the_configured_result() {
         .verify_bearer("n-importe")
         .expect_err("le mode configuré rend l'erreur fournie");
     assert!(matches!(err, AuthError::BearerExpired), "{err:?}");
+}
+
+// ---- audit-3a (amendement 2026-12-21) : le `Debug` d'une identité OIDC ne rend jamais le JWT ----
+
+#[test]
+fn debug_of_identity_and_login_result_never_renders_the_jwt() {
+    let identity = OidcIdentity {
+        id_token: "header.payload.signature".to_string(),
+        subject: "user-1".to_string(),
+        email: Some("user-1@example.com".to_string()),
+        preferred_username: Some("user-1".to_string()),
+    };
+    let result = OidcLoginResult {
+        identity: identity.clone(),
+        groups: vec!["editors".to_string()],
+    };
+
+    for rendu in [format!("{identity:?}"), format!("{result:?}")] {
+        assert!(
+            rendu.contains("<redacted>"),
+            "l'`id_token` masqué est absent du `Debug` : {rendu}"
+        );
+        assert!(rendu.contains("user-1"), "le `subject` n'est pas rendu : {rendu}");
+        assert!(
+            rendu.contains("user-1@example.com"),
+            "`email` n'est plus rendu (amendement 2026-12-21) : {rendu}"
+        );
+        for forbidden in ["header", "payload", "signature"] {
+            assert!(
+                !rendu.contains(forbidden),
+                "un segment du JWT fuite dans le `Debug` : {rendu}"
+            );
+        }
+    }
+}
+
+// ---- audit-5a (amendement 2026-12-21) : la lecture du corps OIDC est plafonnée à 1 Mio ----
+
+/// `Scenario` « une réponse OIDC plus grosse que 1 Mio est refusée (audit-5a) » : un `IdP`
+/// factice dont `/token` répond un corps de 2 Mio — une réponse de jeton valide au reste
+/// (champ inconnu `padding` ignoré par oauth2) doublant le plafond `OIDC_MAX_BODY_BYTES`
+/// (1 Mio) de l'adaptateur de transport. Avant audit-5a, `response.bytes()` lisait
+/// l'intégralité du corps et l'échange réussissait ; la lecture bornée
+/// (`crate::http_body::read_capped`) doit le refuser sur le chemin de transport existant de
+/// l'adaptateur (`009`), le corps n'est pas conservé au-delà du plafond (garantie portée par
+/// `read_capped` lui-même, testée dans `./http_body.sdd`) et aucun contenu du corps
+/// n'entre dans le message.
+#[tokio::test]
+async fn oversized_oidc_response_is_refused_on_the_existing_transport_path() {
+    let client_id = "test-client";
+    let client_secret = "test-secret";
+    let idp = MockIdP::start(IdPPlan {
+        token_mode: TokenMode::OversizedBody,
+        ..IdPPlan::default()
+    });
+    let (client, nonce, verifier) = client_with_pair(&idp, client_id, client_secret).await;
+
+    // Fixture valide sur tous les autres plans : sans plafond, l'échange réussirait.
+    let token = build_signed_token(
+        &ClaimsFixture::default(),
+        &idp.issuer,
+        client_id,
+        nonce.secret(),
+        client_secret,
+    );
+    idp.set_id_token(token);
+
+    let err = client
+        .exchange_code("the-code", &nonce, &verifier)
+        .await
+        .contract_err("un corps de 2 Mio doit être refusé par la lecture bornée");
+    let payload = oidc_payload(&err);
+    assert!(
+        payload.starts_with("MRD-AUTH-009: OIDC code exchange failed: "),
+        "le refus voyage sur le chemin de transport existant de l'adaptateur : {payload}"
+    );
+    assert!(
+        !payload.contains(&"x".repeat(64)),
+        "aucun contenu du corps dans le message : {payload}"
+    );
 }

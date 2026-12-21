@@ -78,13 +78,25 @@ fn attempts() -> &'static Attempts {
 }
 
 /// Un code à usage unique rendu en clair par `issue_code` : le seul moment où il existe hors de
-/// la base (`./link.sdd`).
-#[derive(Debug, Clone)]
+/// la base (`./link.sdd`). `Debug` manuel (amendement audit 2026-12-18, constat 3) : `code` est
+/// rendu `<redacted>`, `expires_at` tel quel — journaliser ou tracer un `IssuedCode` ne fuite
+/// jamais le code. `Clone` inchangé ; le champ `code` reste `pub` : l'appelant légitime l'affiche
+/// à l'utilisateur.
+#[derive(Clone)]
 pub struct IssuedCode {
     /// Le code en clair, jamais persisté en clair.
     pub code: String,
     /// Instant de consommation (émission + dix minutes).
     pub expires_at: DateTime<Utc>,
+}
+
+impl std::fmt::Debug for IssuedCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IssuedCode")
+            .field("code", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 /// Haché SHA-256 hexadécimal en minuscules du code : la seule forme persistée
@@ -721,6 +733,29 @@ mod tests {
             resolve(&db, "@unlink:srv").await.expect("resolve apres unlink"),
             None,
             "la liaison a disparu"
+        );
+    }
+
+    /// Scenario « le Debug d'un code émis ne rend jamais le code (audit-3c) » : `Debug` manuel,
+    /// `code` rendu `<redacted>`, `expires_at` tel quel, le code en clair jamais rendu.
+    #[test]
+    fn debug_ne_rend_jamais_le_code() {
+        let issued = IssuedCode {
+            code: "ABCD-1234".to_owned(),
+            expires_at: t0(),
+        };
+        let rendu = format!("{issued:?}");
+        assert!(
+            rendu.contains("<redacted>"),
+            "le code est rendu sous la forme <redacted> : {rendu}"
+        );
+        assert!(
+            rendu.contains("expires_at"),
+            "expires_at est rendu tel quel : {rendu}"
+        );
+        assert!(
+            !rendu.contains("ABCD-1234"),
+            "le code en clair ne figure jamais dans le Debug : {rendu}"
         );
     }
 

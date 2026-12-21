@@ -11,6 +11,7 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use tokio::time::{Instant, sleep};
 
+use crate::http_body::{BodyError, read_capped, read_json_capped};
 use crate::matrix::error::MatrixError;
 
 const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
@@ -20,8 +21,13 @@ const DEFAULT_INTERVAL_SECS: u64 = 5;
 const SLOW_DOWN_STEP_SECS: u64 = 5;
 const DEVICE_ID_LEN: usize = 10;
 
+/// Plafond d'octets des corps de réponses Matrix lus par ce fichier
+/// (`src/matrix/device_code.sdd`, audit-5c) : 256 Kio. Un corps plus gros est refusé
+/// par message fixe ; aucun octet de corps n'est conservé ni journalisé.
+pub(crate) const MATRIX_MAX_BODY_BYTES: usize = 262_144;
+
 /// Invite affichée à l'opérateur pour approuver la connexion (`src/matrix/device_code.sdd`).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DeviceCodePrompt {
     /// URL où l'opérateur saisit le code.
     pub verification_uri: String,
@@ -31,6 +37,20 @@ pub struct DeviceCodePrompt {
     pub user_code: String,
     /// Durée de validité du code, en secondes.
     pub expires_in_secs: u64,
+}
+
+impl std::fmt::Debug for DeviceCodePrompt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceCodePrompt")
+            .field("verification_uri", &self.verification_uri)
+            .field(
+                "verification_uri_complete",
+                &self.verification_uri_complete.as_ref().map(|_| "<redacted>"),
+            )
+            .field("user_code", &"<redacted>")
+            .field("expires_in_secs", &self.expires_in_secs)
+            .finish()
+    }
 }
 
 /// Jetons remis par le flux device code (`src/matrix/device_code.sdd`). `Debug` ne montre aucun jeton.
@@ -81,8 +101,12 @@ pub(crate) async fn login(
     on_prompt: impl FnOnce(DeviceCodePrompt),
     http: &reqwest::Client,
 ) -> Result<DeviceCodeTokens, MatrixError> {
+    // L'appelant valide d'abord sa configuration (`login_with_device_code`, ./client.sdd) : ce
+    // parseur est une garde défensive ; une URL non analysable est une erreur de configuration.
+    let homeserver = reqwest::Url::parse(homeserver_url)
+        .map_err(|_| MatrixError::Config("homeserver_url: must be a valid URL".into()))?;
     let base = homeserver_url.trim_end_matches('/');
-    let meta = with_retry(|| discover(http, base)).await?;
+    let meta = with_retry(|| discover(http, base, &homeserver)).await?;
     let device_endpoint = meta
         .device_authorization
         .as_deref()
@@ -134,6 +158,10 @@ pub(crate) async fn login(
 /// Métadonnées de découverte (`src/matrix/device_code.sdd`, étape 1).
 #[derive(Deserialize)]
 struct AuthMetadata {
+    // Absent du JSON → chaîne vide : `validate_metadata` le refuse du message fixe (audit-4),
+    // plutôt qu'une erreur de désérialisation.
+    #[serde(default)]
+    issuer: String,
     #[serde(rename = "token_endpoint")]
     token: String,
     #[serde(rename = "device_authorization_endpoint")]
@@ -254,6 +282,23 @@ fn invalid_response() -> MatrixError {
     MatrixError::Login("réponse invalide du serveur".into())
 }
 
+/// Refus fixe d'un corps trop volumineux pour la découverte, l'enregistrement et la
+/// demande de code (`src/matrix/device_code.sdd`, audit-5c) : message fixe, jamais
+/// aucun octet du corps.
+fn too_large() -> MatrixError {
+    MatrixError::Login("réponse trop volumineuse".into())
+}
+
+/// Erreur `Network` retryable d'un corps trop volumineux pour l'interrogation du jeton
+/// et le `whoami` (`src/matrix/device_code.sdd`, audit-5c) : le serveur peut se
+/// corriger. Message fixe, jamais aucun octet du corps.
+fn too_large_transient() -> MatrixError {
+    MatrixError::Network {
+        message: "réponse trop volumineuse".into(),
+        retryable: true,
+    }
+}
+
 /// Nombre total de tentatives d'une requête hors interrogation (`src/matrix/device_code.sdd`, « Résilience »).
 const RETRY_ATTEMPTS: u32 = 3;
 
@@ -289,11 +334,24 @@ async fn send(req: reqwest::RequestBuilder, url: &str) -> Result<reqwest::Respon
     Ok(resp)
 }
 
-async fn json_ok<T: DeserializeOwned>(resp: reqwest::Response) -> Result<T, MatrixError> {
+/// Lit un corps JSON de réponse réussie sous plafond d'octets (`src/matrix/device_code.sdd`,
+/// audit-5c). `too_large` est l'erreur rendue quand le corps dépasse
+/// [`MATRIX_MAX_BODY_BYTES`] : refus fixe `Login` pour la découverte, l'enregistrement
+/// et la demande de code, `Network` retryable pour le `whoami`.
+async fn json_ok<T: DeserializeOwned>(
+    resp: reqwest::Response,
+    too_large: MatrixError,
+) -> Result<T, MatrixError> {
     if !resp.status().is_success() {
         return Err(status_error(resp.status()));
     }
-    resp.json::<T>().await.map_err(|_| invalid_response())
+    match read_json_capped::<T>(resp, MATRIX_MAX_BODY_BYTES).await {
+        Ok(value) => Ok(value),
+        Err(BodyError::TooLarge) => Err(too_large),
+        Err(BodyError::Transport(_)) => Err(transport()),
+        // Un corps JSON indécodable est une réponse invalide, comme avant le plafond.
+        Err(BodyError::Invalid) => Err(invalid_response()),
+    }
 }
 
 /// Corps `application/x-www-form-urlencoded`, encodé par l'analyseur d'URL déjà présent.
@@ -308,21 +366,117 @@ fn new_device_id() -> String {
     (0..DEVICE_ID_LEN).map(|_| rng.random_range('A'..='Z')).collect()
 }
 
-/// Identité du jeton (étape 7).
+/// Identité du jeton (étape 7). Un corps trop volumineux rend une erreur `Network`
+/// retryable (`src/matrix/device_code.sdd`, audit-5c) : le serveur peut se corriger.
 async fn whoami(http: &reqwest::Client, base: &str, access_token: &str) -> Result<Whoami, MatrixError> {
     let url = format!("{base}/_matrix/client/v3/account/whoami");
     let req = http.get(&url).bearer_auth(access_token);
-    json_ok(send(req, &url).await?).await
+    json_ok(send(req, &url).await?, too_large_transient()).await
 }
 
-async fn discover(http: &reqwest::Client, base: &str) -> Result<AuthMetadata, MatrixError> {
+/// Refus fixe des métadonnées de découverte (`src/matrix/device_code.sdd`, audit-4) : aucune
+/// URL, aucun fragment des métadonnées n'y figure ; le motif n'est tracé qu'au niveau `debug`
+/// (code du motif seulement).
+fn refused_metadata() -> MatrixError {
+    MatrixError::Login("métadonnées de découverte refusées".into())
+}
+
+/// Valide la découverte avant tout usage des endpoints (`src/matrix/device_code.sdd`, audit-4).
+/// Fonction pure, sans réseau. Contrôles, dans l'ordre : `issuer` présent et URL absolue valide ;
+/// endpoints présents à la même origine que l'`issuer` (schéma, hôte, port) ; schéma de l'`issuer`
+/// `https`, ou `http` seulement si le homeserver configuré est lui-même `http` ; hôte de l'`issuer`
+/// interne seulement si l'hôte du homeserver est lui-même dans cette classe.
+fn validate_metadata(homeserver: &reqwest::Url, meta: &AuthMetadata) -> Result<(), MatrixError> {
+    // (a) issuer : obligatoire, URL absolue valide.
+    let Ok(issuer) = reqwest::Url::parse(&meta.issuer) else {
+        tracing::debug!(reason = "issuer_missing");
+        return Err(refused_metadata());
+    };
+
+    // (b) endpoints présents à la même origine que l'issuer.
+    for endpoint in [
+        Some(meta.token.as_str()),
+        meta.device_authorization.as_deref(),
+        meta.registration.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let same_origin = reqwest::Url::parse(endpoint).is_ok_and(|url| url.origin() == issuer.origin());
+        if !same_origin {
+            tracing::debug!(reason = "origin_mismatch");
+            return Err(refused_metadata());
+        }
+    }
+
+    // (c) schéma de l'issuer : https, ou http seulement si le homeserver est lui-même http.
+    let scheme = issuer.scheme();
+    if scheme != "https" && !(scheme == "http" && homeserver.scheme() == "http") {
+        tracing::debug!(reason = "scheme");
+        return Err(refused_metadata());
+    }
+
+    // (d) issuer interne seulement si l'hôte du homeserver est lui-même dans cette classe.
+    if is_internal_host(&issuer) && !is_internal_host(homeserver) {
+        tracing::debug!(reason = "internal_host");
+        return Err(refused_metadata());
+    }
+
+    Ok(())
+}
+
+/// Vrai si l'hôte de l'URL est dans la classe « interne » de l'audit-4 : bouclage, privé
+/// (RFC 1918, ULA `fc00::/7`), lien-local, non spécifiée, ou le nom `localhost`.
+fn is_internal_host(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if host == "localhost" {
+        return true;
+    }
+    // Les hôtes IPv6 sont sérialisés entre crochets (`[::1]`), que l'analyseur `IpAddr`
+    // n'accepte pas.
+    let Ok(ip) = host
+        .trim_matches(|c| c == '[' || c == ']')
+        .parse::<std::net::IpAddr>()
+    else {
+        return false;
+    };
+    internal_ip(ip)
+}
+
+/// Les quatre classes internes de l'audit-4 pour une adresse littérale. Une IPv6 mappée
+/// IPv4 (`::ffff:a.b.c.d`) est ramenée à son IPv4 avant le test de classe (audit-4b) :
+/// la canonicalisation évite qu'une adresse interne échappe au test par la branche
+/// IPv6, dont les méthodes ne connaissent pas les classes IPv4. Les méthodes diffèrent
+/// entre les deux familles : IPv6 n'a ni `is_private` ni `is_link_local` — ses
+/// équivalents sont `is_unique_local` (ULA `fc00::/7`) et `is_unicast_link_local`
+/// (`fe80::/10`).
+fn internal_ip(ip: std::net::IpAddr) -> bool {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(ip) => {
+            ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified()
+        }
+        std::net::IpAddr::V6(ip) => {
+            ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local() || ip.is_unspecified()
+        }
+    }
+}
+
+async fn discover(
+    http: &reqwest::Client,
+    base: &str,
+    homeserver: &reqwest::Url,
+) -> Result<AuthMetadata, MatrixError> {
     let stable = format!("{base}/_matrix/client/v1/auth_metadata");
     let mut resp = send(http.get(&stable), &stable).await?;
     if resp.status() == StatusCode::NOT_FOUND {
         let unstable = format!("{base}/_matrix/client/unstable/org.matrix.msc2965/auth_metadata");
         resp = send(http.get(&unstable), &unstable).await?;
     }
-    json_ok(resp).await
+    let meta: AuthMetadata = json_ok(resp, too_large()).await?;
+    validate_metadata(homeserver, &meta)?;
+    Ok(meta)
 }
 
 async fn register(
@@ -340,7 +494,11 @@ async fn register(
         "redirect_uris": [],
         "client_uri": homeserver,
     });
-    let registered: Registered = json_ok(send(http.post(endpoint).json(&body), endpoint).await?).await?;
+    let registered: Registered = json_ok(
+        send(http.post(endpoint).json(&body), endpoint).await?,
+        too_large(),
+    )
+    .await?;
     Ok(registered.client_id)
 }
 
@@ -356,7 +514,7 @@ async fn request_device_code(
         .post(endpoint)
         .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
         .body(body);
-    json_ok(send(req, endpoint).await?).await
+    json_ok(send(req, endpoint).await?, too_large()).await
 }
 
 /// Une interrogation de l'endpoint de jetons (étape 6) : traduit l'échec technique en issue.
@@ -392,9 +550,16 @@ async fn poll_token_response(
         .body(body);
     let resp = send(req, endpoint).await?;
     let status = resp.status();
-    let text = resp.text().await.map_err(|_| transport())?;
+    // Lecture bornée (audit-5c) : remplace `resp.text()`. Un corps trop volumineux rend
+    // une erreur `Network` retryable (le serveur peut se corriger) ; `read_capped` ne
+    // rend jamais `Invalid`, la branche le couvre avec l'erreur de transport.
+    let bytes = match read_capped(resp, MATRIX_MAX_BODY_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(BodyError::TooLarge) => return Err(too_large_transient()),
+        Err(BodyError::Transport(_) | BodyError::Invalid) => return Err(transport()),
+    };
 
-    let Ok(body) = serde_json::from_str::<TokenBody>(&text) else {
+    let Ok(body) = serde_json::from_slice::<TokenBody>(&bytes) else {
         return Err(if status.is_server_error() {
             status_error(status)
         } else {
@@ -428,6 +593,7 @@ async fn poll_token_response(
 mod tests {
     use std::collections::{HashMap, VecDeque};
     use std::io;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
     use std::time::Duration;
 
@@ -437,7 +603,7 @@ mod tests {
     use axum::response::{IntoResponse, Response};
     use axum::routing::{get, post};
     use axum::{Form, Json, Router};
-    use serde_json::{Value, json};
+    use serde_json::{Value, from_value, json};
     use tokio::time::Instant;
 
     use super::*;
@@ -475,6 +641,12 @@ mod tests {
         expires_in: u64,
         script: Vec<(u16, Value)>,
         whoami_failures: usize,
+        /// Remplace l'endpoint d'autorisation de périphérique annoncé par la découverte
+        /// (audit-4 : endpoint d'une autre origine que l'`issuer`).
+        device_endpoint_override: Option<String>,
+        /// Octets de bourrage ajoutés au corps de la découverte (audit-5c) ; `0` rend les
+        /// métadonnées normales, `1024 * 1024` un corps de 1 Mio au-delà du plafond.
+        discovery_pad_bytes: usize,
     }
 
     impl Setup {
@@ -486,6 +658,8 @@ mod tests {
                 expires_in: 1200,
                 script,
                 whoami_failures: 0,
+                device_endpoint_override: None,
+                discovery_pad_bytes: 0,
             }
         }
     }
@@ -505,6 +679,8 @@ mod tests {
         discovery_hits: Vec<&'static str>,
         whoami_failures: usize,
         whoami_calls: usize,
+        device_endpoint_override: Option<String>,
+        discovery_pad_bytes: usize,
     }
 
     impl Mas {
@@ -514,7 +690,11 @@ mod tests {
                 "token_endpoint": format!("{}/oauth2/token", self.base),
             });
             if self.device {
-                meta["device_authorization_endpoint"] = json!(format!("{}/oauth2/device", self.base));
+                let endpoint = self
+                    .device_endpoint_override
+                    .clone()
+                    .unwrap_or_else(|| format!("{}/oauth2/device", self.base));
+                meta["device_authorization_endpoint"] = json!(endpoint);
             }
             if self.registration {
                 meta["registration_endpoint"] = json!(format!("{}/oauth2/registration", self.base));
@@ -534,6 +714,18 @@ mod tests {
         mas.discovery_hits.push("v1");
         if mas.v1_404 {
             return StatusCode::NOT_FOUND.into_response();
+        }
+        if mas.discovery_pad_bytes > 0 {
+            // audit-5c : la découverte répond un corps de bourrage, au-delà de
+            // `MATRIX_MAX_BODY_BYTES` (256 Kio) quand le bourrage dépasse ce plafond.
+            return (
+                StatusCode::OK,
+                Json(json!({
+                    "issuer": format!("{}/", mas.base),
+                    "padding": "x".repeat(mas.discovery_pad_bytes),
+                })),
+            )
+                .into_response();
         }
         Json(mas.metadata()).into_response()
     }
@@ -614,6 +806,8 @@ mod tests {
                 expires_in: setup.expires_in,
                 script: setup.script.into(),
                 whoami_failures: setup.whoami_failures,
+                device_endpoint_override: setup.device_endpoint_override,
+                discovery_pad_bytes: setup.discovery_pad_bytes,
                 ..Mas::default()
             }));
             let app = Router::new()
@@ -844,6 +1038,35 @@ mod tests {
         }
     }
 
+    // Scenario: le Debug de l'invite device code ne rend ni le code ni l'URL complète (audit-3d)
+    #[test]
+    fn prompt_debug_redacts_code_and_complete_uri() {
+        let prompt = DeviceCodePrompt {
+            verification_uri: "https://mas.example/link".to_owned(),
+            verification_uri_complete: Some("https://mas.example/link?code=WXYZ-9876".to_owned()),
+            user_code: "WXYZ-9876".to_owned(),
+            expires_in_secs: 1200,
+        };
+        let rendered = format!("{prompt:?}");
+
+        assert!(
+            rendered.contains("verification_uri") && rendered.contains("https://mas.example/link"),
+            "verification_uri (l'URL sans code) doit être rendu : {rendered}"
+        );
+        assert!(
+            rendered.contains("<redacted>"),
+            "les champs sensibles doivent être rendus <redacted> : {rendered}"
+        );
+        assert!(
+            !rendered.contains("WXYZ-9876"),
+            "le user_code ne doit pas être rendu : {rendered}"
+        );
+        assert!(
+            !rendered.contains("code="),
+            "l'URL complète ne doit pas être rendue : {rendered}"
+        );
+    }
+
     // Garde hors scénario : la résilience (amendement 2026-10-18) — un échec passager est retenté.
     #[tokio::test(start_paused = true)]
     async fn with_retry_retries_transient_errors_then_succeeds() {
@@ -919,5 +1142,219 @@ mod tests {
             "le login doit survivre à un whoami passager : {tokens:?}"
         );
         assert_eq!(lock(&fake.state).whoami_calls, 2, "un échec puis un succès");
+    }
+
+    /// `AuthMetadata` minimale pour les tests purs de `validate_metadata` (audit-4).
+    fn meta_with(issuer: &str, token: &str) -> AuthMetadata {
+        AuthMetadata {
+            issuer: issuer.to_owned(),
+            token: token.to_owned(),
+            device_authorization: None,
+            registration: None,
+        }
+    }
+
+    /// Le refus fixe de l'audit-4 : `MatrixError::Login` portant exactement le message.
+    fn assert_refused_metadata(result: Result<(), MatrixError>) {
+        match result {
+            Err(MatrixError::Login(message)) => {
+                assert_eq!(
+                    message, "métadonnées de découverte refusées",
+                    "message de refus fixe"
+                );
+            }
+            other => panic!("attendu Err(Login), obtenu : {other:?}"),
+        }
+    }
+
+    // Scenario: un issuer absent ou invalide est refusé (audit-4)
+    #[test]
+    fn missing_or_invalid_issuer_is_refused() {
+        let homeserver = reqwest::Url::parse("https://matrix.example").expect("URL de test");
+
+        // Issuer absent : JSON sans le champ, désérialisé puis refusé.
+        let without_issuer: AuthMetadata = from_value(json!({
+            "token_endpoint": "https://mas.example/oauth2/token",
+            "device_authorization_endpoint": "https://mas.example/oauth2/device",
+            "registration_endpoint": "https://mas.example/oauth2/registration",
+        }))
+        .expect("des métadonnées sans issuer doivent se désérialiser");
+        assert_refused_metadata(validate_metadata(&homeserver, &without_issuer));
+
+        // Issuer invalide.
+        let invalid = meta_with("pas une url", "https://mas.example/oauth2/token");
+        assert_refused_metadata(validate_metadata(&homeserver, &invalid));
+    }
+
+    // Scenario: un endpoint d'une autre origine que l'issuer est refusé (audit-4)
+    #[test]
+    fn endpoint_from_another_origin_than_issuer_is_refused() {
+        let homeserver = reqwest::Url::parse("https://matrix.example").expect("URL de test");
+
+        let evil = meta_with("https://mas.example", "https://evil.example/token");
+        assert_refused_metadata(validate_metadata(&homeserver, &evil));
+
+        let good = meta_with("https://mas.example", "https://mas.example/oauth2/token");
+        assert!(
+            validate_metadata(&homeserver, &good).is_ok(),
+            "un endpoint à l'origine de l'issuer doit être accepté"
+        );
+    }
+
+    // Scenario: https est exigé sauf pour un homeserver http (audit-4)
+    #[test]
+    fn https_is_required_unless_homeserver_is_http() {
+        let public = reqwest::Url::parse("https://matrix.example").expect("URL de test");
+        let local = reqwest::Url::parse("http://127.0.0.1:8008").expect("URL de test");
+
+        // Issuer http sur un homeserver public : refusé.
+        let mut http_issuer = meta_with("http://mas.example", "http://mas.example/oauth2/token");
+        http_issuer.device_authorization = Some("http://mas.example/oauth2/device".to_owned());
+        http_issuer.registration = Some("http://mas.example/oauth2/registration".to_owned());
+        assert_refused_metadata(validate_metadata(&public, &http_issuer));
+
+        // Issuer http sur un homeserver http de bouclage : accepté.
+        let mut loopback = meta_with("http://127.0.0.1:8080", "http://127.0.0.1:8080/oauth2/token");
+        loopback.device_authorization = Some("http://127.0.0.1:8080/oauth2/device".to_owned());
+        loopback.registration = Some("http://127.0.0.1:8080/oauth2/registration".to_owned());
+        assert!(
+            validate_metadata(&local, &loopback).is_ok(),
+            "un issuer http sur un homeserver http doit être accepté"
+        );
+    }
+
+    // Scenario: un homeserver public ne peut pas annoncer un issuer interne (audit-4)
+    #[test]
+    fn public_homeserver_cannot_announce_internal_issuer() {
+        let public = reqwest::Url::parse("https://matrix.example").expect("URL de test");
+        let local = reqwest::Url::parse("http://127.0.0.1:8008").expect("URL de test");
+
+        for issuer in [
+            "https://10.0.0.5",
+            "https://localhost",
+            "https://[::1]",
+            "https://169.254.169.254",
+        ] {
+            let mut meta = meta_with(issuer, &format!("{issuer}/oauth2/token"));
+            meta.device_authorization = Some(format!("{issuer}/oauth2/device"));
+            meta.registration = Some(format!("{issuer}/oauth2/registration"));
+            assert_refused_metadata(validate_metadata(&public, &meta));
+        }
+
+        // Issuer interne sur un homeserver interne : accepté.
+        let mut loopback = meta_with("http://127.0.0.1:8080", "http://127.0.0.1:8080/oauth2/token");
+        loopback.device_authorization = Some("http://127.0.0.1:8080/oauth2/device".to_owned());
+        loopback.registration = Some("http://127.0.0.1:8080/oauth2/registration".to_owned());
+        assert!(
+            validate_metadata(&local, &loopback).is_ok(),
+            "un issuer interne sur un homeserver interne doit être accepté"
+        );
+    }
+
+    /// Serveur d'arrivée du Scenario « aucune requête ne part vers un endpoint refusé »
+    /// (audit-4) : compte toute requête qui lui parvient.
+    struct Trap {
+        base: String,
+        hits: Arc<AtomicUsize>,
+    }
+
+    impl Trap {
+        async fn start() -> Self {
+            let hits = Arc::new(AtomicUsize::new(0));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("liaison du serveur piège");
+            let addr = listener.local_addr().expect("adresse du serveur piège");
+            let app = Router::new().fallback(trap_hit).with_state(Arc::clone(&hits));
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            Self {
+                base: format!("http://{addr}"),
+                hits,
+            }
+        }
+    }
+
+    async fn trap_hit(State(hits): State<Arc<AtomicUsize>>) -> StatusCode {
+        hits.fetch_add(1, Ordering::SeqCst);
+        StatusCode::INTERNAL_SERVER_ERROR
+    }
+
+    // Scenario: aucune requête ne part vers un endpoint refusé (audit-4)
+    #[tokio::test(start_paused = true)]
+    async fn no_request_goes_to_a_refused_endpoint() {
+        let trap = Trap::start().await;
+        let mut setup = Setup::ok(vec![success()]);
+        setup.device_endpoint_override = Some(format!("{}/oauth2/device", trap.base));
+        let fake = Fake::start(setup).await;
+        let result = run(&fake, None, &new_prompts()).await;
+        match result {
+            Err(MatrixError::Login(message)) => {
+                assert_eq!(message, "métadonnées de découverte refusées", "refus fixe");
+            }
+            other => panic!("attendu Err(Login), obtenu : {other:?}"),
+        }
+        assert_eq!(
+            trap.hits.load(Ordering::SeqCst),
+            0,
+            "aucune requête ne doit être partie vers l'endpoint d'une autre origine"
+        );
+    }
+
+    // Scenario: une réponse Matrix de 1 Mio est refusée avec un message fixe (audit-5c)
+    #[tokio::test(start_paused = true)]
+    async fn one_mib_matrix_response_is_refused_with_a_fixed_message() {
+        // Découverte : corps de 1 Mio → refus fixe `Login("réponse trop volumineuse")`.
+        let mut setup = Setup::ok(vec![(200, json!({"error": "x".repeat(1024 * 1024)}))]);
+        setup.discovery_pad_bytes = 1024 * 1024;
+        let fake = Fake::start(setup).await;
+        let result = run(&fake, None, &new_prompts()).await;
+        match result {
+            Err(MatrixError::Login(message)) => {
+                assert_eq!(message, "réponse trop volumineuse", "message fixe");
+            }
+            other => panic!("attendu Err(Login), obtenu : {other:?}"),
+        }
+
+        // Interrogation du jeton : la même taille rend une erreur `Network` retryable
+        // (le serveur peut se corriger). Affirmée sur `poll_token_response`, fonction
+        // interne au transport — précédents de la spec : les Scenario de temps portent
+        // sur la boucle seule. Dans le flux complet, l'erreur transitoire serait
+        // réessayée jusqu'à `expires_in`.
+        let endpoint = format!("{}/oauth2/token", fake.base);
+        let outcome = poll_token_response(&reqwest::Client::new(), &endpoint, "client", DEVICE_CODE).await;
+        assert!(
+            matches!(outcome, Err(MatrixError::Network { retryable: true, .. })),
+            "une interrogation au corps trop volumineux doit rendre une erreur Network retryable"
+        );
+    }
+
+    // Scenario: une adresse IPv6 mappée IPv4 interne est refusée (audit-4b)
+    #[test]
+    fn ipv4_mapped_ipv6_internal_is_refused() {
+        let public = reqwest::Url::parse("https://matrix.example").expect("URL de test");
+
+        // Bouclage, privé (RFC 1918) et lien-local, chacun mappé IPv4 : refusés.
+        for issuer in [
+            "https://[::ffff:127.0.0.1]",
+            "https://[::ffff:10.0.0.5]",
+            "https://[::ffff:169.254.169.254]",
+        ] {
+            let mut meta = meta_with(issuer, &format!("{issuer}/oauth2/token"));
+            meta.device_authorization = Some(format!("{issuer}/oauth2/device"));
+            meta.registration = Some(format!("{issuer}/oauth2/registration"));
+            assert_refused_metadata(validate_metadata(&public, &meta));
+        }
+
+        // Une adresse mappée IPv4 publique est acceptée.
+        let mapped_public = "https://[::ffff:93.184.216.34]";
+        let mut meta = meta_with(mapped_public, &format!("{mapped_public}/oauth2/token"));
+        meta.device_authorization = Some(format!("{mapped_public}/oauth2/device"));
+        meta.registration = Some(format!("{mapped_public}/oauth2/registration"));
+        assert!(
+            validate_metadata(&public, &meta).is_ok(),
+            "un issuer à une adresse mappée IPv4 publique doit être accepté"
+        );
     }
 }

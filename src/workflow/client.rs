@@ -4,6 +4,9 @@
 //! autre partie de la crate ne parle HTTP sortant à Restate : les fichiers service parlent
 //! exclusivement le protocole `restate-sdk`. Compile seulement sous la feature `workflow`.
 
+use crate::http_body::BodyError;
+use crate::http_body::buffer_capped;
+use crate::http_body::read_text_truncated;
 use crate::workflow::definition::DagSteps;
 use crate::workflow::error::WorkflowError;
 use crate::workflow::error::classify_transport_error;
@@ -12,6 +15,46 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
 use uuid::Uuid;
+
+/// Plafond de lecture des corps d'**erreur** Restate (`RestateRejected.body`) — amendement
+/// audit 2026-12-18 constat 5 (arbitré 2026-12-21, ./client.sdd) : 4 096 octets. Le corps est
+/// tronqué **avant stockage** dans la variante par `read_text_truncated`, pas seulement au rendu
+/// `Display` (./error.sdd garde sa troncature d'affichage à 1 KiB, indépendante). Aucun contenu
+/// au-delà du plafond n'entre en mémoire ni dans l'erreur.
+pub(crate) const RESTATE_ERROR_BODY_BYTES: usize = 4_096;
+
+/// Plafond de lecture des corps de **succès** Restate (amendement audit 2026-12-18 constat 5,
+/// arbitré 2026-12-21, ./client.sdd) : 8 Mio. Au-delà, `buffer_capped` refuse le corps et
+/// [`WorkflowError::ResponseTooLarge`] (`MRD-WORKFLOW-010`, message fixe) est rendu **avant**
+/// tout décodage — le décodage existant (`.json()` etc.) et ses erreurs `reqwest::Error`
+/// inchangées ne voient que des corps bornés.
+pub(crate) const RESTATE_MAX_BODY_BYTES: usize = 8_388_608;
+
+/// Plafonne un corps de **succès** avant décodage (amendement audit 2026-12-18 constat 5,
+/// ./client.sdd) : [`buffer_capped`] avec [`RESTATE_MAX_BODY_BYTES`], puis la réponse
+/// reconstruite est décodée par l'appelant comme avant (`.json()` etc. — erreurs
+/// `reqwest::Error` inchangées, `Serialization` pour un décodage raté).
+///
+/// # Errors
+///
+/// - `MRD-WORKFLOW-010` (`WorkflowError::ResponseTooLarge`) : corps au-delà du plafond
+///   (`BodyError::TooLarge`), ou corps impossible à reconstruire (`BodyError::Invalid`,
+///   inatteignable avec [`buffer_capped`] — bras sans panique, voir le commentaire du match).
+/// - Erreurs de lecture (`BodyError::Transport`) classifiées par
+///   [`classify_transport_error`], comme les `.send()`/`.json()` existants.
+async fn borner_corps_succes(response: reqwest::Response) -> Result<reqwest::Response, WorkflowError> {
+    buffer_capped(response, RESTATE_MAX_BODY_BYTES)
+        .await
+        .map_err(|erreur| match erreur {
+            BodyError::Transport(reqwest_error) => classify_transport_error(reqwest_error),
+            // `TooLarge` : corps au-delà du plafond (`MRD-WORKFLOW-010`, message fixe).
+            // `Invalid` : `buffer_capped` reconstruit une réponse à partir des octets
+            // qu'il vient de lire — inatteignable ici (./http_body.sdd). Bras combinés
+            // (pas de `match_same_arms`, pas d'`#[allow]`) : même verdict déterministe
+            // `ResponseTooLarge` pour les deux, sans panique ni `unreachable` (harnais).
+            BodyError::TooLarge | BodyError::Invalid => WorkflowError::ResponseTooLarge,
+        })
+}
 
 /// Corps exact de `POST /deployments` : `uri` puis `force`, compact — l'ordre des champs porte
 /// sur le fil (spike ./client.sdd, `Must`), d'où un struct dédié plutôt qu'une valeur `json!`
@@ -129,7 +172,7 @@ pub async fn register_deployment(
         .map_err(classify_transport_error)?;
     let status = response.status();
     if !status.is_success() {
-        let body = response.text().await.map_err(classify_transport_error)?;
+        let body = read_text_truncated(response, RESTATE_ERROR_BODY_BYTES).await;
         return Err(WorkflowError::RestateRejected {
             status: status.as_u16(),
             body,
@@ -233,12 +276,15 @@ pub async fn trigger_run_with_context(
         .map_err(classify_transport_error)?;
     let status = response.status();
     if !status.is_success() {
-        let body = response.text().await.map_err(classify_transport_error)?;
+        let body = read_text_truncated(response, RESTATE_ERROR_BODY_BYTES).await;
         return Err(WorkflowError::RestateRejected {
             status: status.as_u16(),
             body,
         });
     }
+    // Amendement audit-5d : le corps de succès est plafonné avant décodage ; le `.json()`
+    // existant et ses erreurs `reqwest::Error` inchangées (./client.sdd, `Must`).
+    let response = borner_corps_succes(response).await?;
     let decoded: IngressSendResponse = response.json().await.map_err(classify_transport_error)?;
     Ok(RunHandle {
         run_key,
@@ -326,12 +372,15 @@ pub async fn trigger_run_named_with_context(
         .map_err(classify_transport_error)?;
     let status = response.status();
     if !status.is_success() {
-        let body = response.text().await.map_err(classify_transport_error)?;
+        let body = read_text_truncated(response, RESTATE_ERROR_BODY_BYTES).await;
         return Err(WorkflowError::RestateRejected {
             status: status.as_u16(),
             body,
         });
     }
+    // Amendement audit-5d : le corps de succès est plafonné avant décodage ; le `.json()`
+    // existant et ses erreurs `reqwest::Error` inchangées (./client.sdd, `Must`).
+    let response = borner_corps_succes(response).await?;
     let decoded: IngressSendResponse = response.json().await.map_err(classify_transport_error)?;
     Ok(RunHandle {
         run_key,
@@ -354,20 +403,21 @@ pub(crate) fn workflow_name_or_none(nom: &str) -> Option<&str> {
 /// Résultat de [`trigger_run_keyed`] : la poignée du run (nouveau ou retrouvé) et le signal de
 /// rejouage — `already_accepted` est vrai quand l'ingress a répondu `status:
 /// "PreviouslyAccepted"` (mesuré Restate 1.8.1 le 2026-11-24 : même `invocationId`, un seul run
-/// exécuté, y compris après sa fin). Réservé à la crate (`triggers`, ./client.sdd `Exposes`,
-/// amendement 2026-11-24, DSD `triggers#DEC-4`) : la surface publique [`trigger_run`] refuse
-/// toute clé fournie (`workflow#AC-4`).
-// Consommé par src/triggers/ (./client.sdd, amendement 2026-11-24, DSD triggers#DEC-4) : vif
-// sous `triggers`, allow sous les graphes `workflow`/`events` sans `triggers`.
-#[cfg_attr(not(feature = "triggers"), allow(dead_code))]
-pub(crate) struct KeyedRun {
-    pub(crate) handle: RunHandle,
-    pub(crate) already_accepted: bool,
+/// exécuté, y compris après sa fin). `pub` avec ré-export plat (./client.sdd `Exposes`,
+/// amendement #145) : l'hôte qui lance lui-même les runs d'une liaison de données reçoit la clé
+/// déterministe et son signal de rejouage.
+pub struct KeyedRun {
+    /// La poignée du run déclenché (clé fournie rendue, `invocationId` de l'ingress).
+    pub handle: RunHandle,
+    /// Vrai quand l'ingress a répondu `PreviouslyAccepted` : rejouage d'une clé déjà émise, un
+    /// seul run exécuté (contrat Restate, ./client.sdd `Exposes`, amendement 2026-11-24).
+    pub already_accepted: bool,
 }
 
 impl std::fmt::Debug for KeyedRun {
-    /// `RunHandle` (surface publique) ne derive pas `Debug` ; ce `Debug` manuel de l'item
-    /// `pub(crate)` sert aux messages d'assertion des tests (amendement 2026-11-24).
+    /// `RunHandle` (surface publique) ne derive pas `Debug` ; ce `Debug` manuel est conservé
+    /// (./client.sdd `Exposes`, amendement #145) — il sert aux messages d'assertion des tests
+    /// (amendement 2026-11-24).
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("KeyedRun")
             .field("run_key", &self.handle.run_key)
@@ -379,9 +429,8 @@ impl std::fmt::Debug for KeyedRun {
 
 /// Grammaire d'une `run_key` : `[A-Za-z0-9_-]`, 1 à 128 octets (./client.sdd `Exposes`,
 /// amendement 2026-11-24) — vérifiée avant toute requête.
-// Consommé par trigger_run_keyed, réservé à src/triggers/ (./client.sdd, amendement 2026-11-24,
-// DSD triggers#DEC-4) : vif sous `triggers`, allow sous les graphes `workflow`/`events` sans `triggers`.
-#[cfg_attr(not(feature = "triggers"), allow(dead_code))]
+// Appelée par trigger_run_keyed_with_context (pub, amendement #145) : vivante sous `workflow`
+// seul comme sous `triggers`, plus d'allow nécessaire.
 fn valider_cle_run(cle: &str) -> Result<(), WorkflowError> {
     let correcte = !cle.is_empty()
         && cle.len() <= 128
@@ -435,14 +484,15 @@ pub(crate) async fn trigger_run_keyed(
 /// (./client.sdd `Exposes`, amendement #148) — même contrat que [`trigger_run_keyed`] (clé
 /// fournie validée avant requête, `KeyedRun` avec `already_accepted`), le `context` en dernier
 /// paramètre : `None` omet la clé, `Some(serde_json::Value::Null)` l'écrit `null`
-/// (`skip_serializing_if` de `RunInput` ne saute que `None`). Réservée aux modules de la crate,
-/// comme [`trigger_run_keyed`].
+/// (`skip_serializing_if` de `RunInput` ne saute que `None`). `pub` avec ré-export plat
+/// (amendement #145) : l'hôte qui lance lui-même les runs d'une liaison de données par
+/// `RunLauncher` transmet la clé de run déterministe telle quelle à l'ingress.
 ///
 /// # Errors
 ///
 /// Les mêmes que [`trigger_run_keyed`] (`001`/`002`/`003`/`007`).
 #[allow(clippy::too_many_arguments)] // Signature fixée par ./client.sdd (amendement #148, `context` en dernier paramètre).
-pub(crate) async fn trigger_run_keyed_with_context(
+pub async fn trigger_run_keyed_with_context(
     config: &WorkflowConfig,
     http: &reqwest::Client,
     dag: &DagSteps,
@@ -476,12 +526,15 @@ pub(crate) async fn trigger_run_keyed_with_context(
         .map_err(classify_transport_error)?;
     let status = response.status();
     if !status.is_success() {
-        let body = response.text().await.map_err(classify_transport_error)?;
+        let body = read_text_truncated(response, RESTATE_ERROR_BODY_BYTES).await;
         return Err(WorkflowError::RestateRejected {
             status: status.as_u16(),
             body,
         });
     }
+    // Amendement audit-5d : le corps de succès est plafonné avant décodage ; le `.json()`
+    // existant et ses erreurs `reqwest::Error` inchangées (./client.sdd, `Must`).
+    let response = borner_corps_succes(response).await?;
     let decoded: IngressSendResponse = response.json().await.map_err(classify_transport_error)?;
     Ok(KeyedRun {
         handle: RunHandle {
@@ -641,12 +694,15 @@ async fn requete_admin(
         .map_err(classify_transport_error)?;
     let status = response.status();
     if !status.is_success() {
-        let body = response.text().await.map_err(classify_transport_error)?;
+        let body = read_text_truncated(response, RESTATE_ERROR_BODY_BYTES).await;
         return Err(WorkflowError::RestateRejected {
             status: status.as_u16(),
             body,
         });
     }
+    // Amendement audit-5d : le corps de succès est plafonné avant décodage ; le `.json()`
+    // existant et ses erreurs `reqwest::Error` inchangées (./client.sdd, `Must`).
+    let response = borner_corps_succes(response).await?;
     let corps: Value = response.json().await.map_err(classify_transport_error)?;
     match corps.get("rows").and_then(Value::as_array) {
         Some(lignes) => Ok(lignes.clone()),
@@ -825,7 +881,7 @@ pub async fn cancel_invocation(
     if matches!(status.as_u16(), 404 | 409) {
         return Ok(());
     }
-    let body = response.text().await.map_err(classify_transport_error)?;
+    let body = read_text_truncated(response, RESTATE_ERROR_BODY_BYTES).await;
     Err(WorkflowError::RestateRejected {
         status: status.as_u16(),
         body,
@@ -963,7 +1019,7 @@ async fn awakeable_par_ingress(
         .map_err(classify_transport_error)?;
     let status = response.status();
     if !status.is_success() {
-        let body = response.text().await.map_err(classify_transport_error)?;
+        let body = read_text_truncated(response, RESTATE_ERROR_BODY_BYTES).await;
         return Err(WorkflowError::RestateRejected {
             status: status.as_u16(),
             body,

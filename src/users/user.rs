@@ -63,12 +63,19 @@ pub const SYSTEM_SUBJECT: &str = "miryad:system";
 /// `MRD-*` (arbitré 2026-09-29 : plus aucun `DbErr::RecordNotFound` synthétisé « vanished »).
 ///
 /// Un `subject` égal à [`SYSTEM_SUBJECT`] est refusé d'emblée par un `DbErr::Custom` nu, avant
-/// toute requête, sans création de ligne (amendement 2026-11-24, DSD `triggers#DEC-3`).
+/// toute requête, sans création de ligne (amendement 2026-11-24, DSD `triggers#DEC-3`). Un
+/// `subject` **blanc** (`subject.trim().is_empty()`) est refusé de la même manière (amendement
+/// audit 2026-12-18, constat 1, arbitréd 2026-12-21).
 pub async fn resolve_user<C: ConnectionTrait>(
     db: &C,
     subject: &str,
     email: Option<&str>,
 ) -> Result<Model, DbErr> {
+    if subject.trim().is_empty() {
+        return Err(DbErr::Custom(
+            "subject vide ou blanc : ne désigne aucun utilisateur".to_string(),
+        ));
+    }
     if subject == SYSTEM_SUBJECT {
         return Err(DbErr::Custom(
             "subject réservé miryad:system : ne désigne aucun utilisateur, aucune ligne ne peut le porter"
@@ -240,6 +247,39 @@ mod tests {
         assert!(
             ligne.is_none(),
             "aucune ligne de miryad_users ne doit porter le subject réservé"
+        );
+    }
+
+    /// Amendement audit 2026-12-18, constat 1 (arbitré 2026-12-21, `Must` de ./user.sdd) :
+    /// `resolve_user` refuse un `subject` **blanc** (`""` ou uniquement des espaces) par un
+    /// `DbErr::Custom` nu, **avant toute requête**, sans créer de ligne — `miryad_users` ne
+    /// contient aucune ligne après les deux appels. Remplace l'ancien Scenario « subject vide
+    /// est posé sans garde » (comportement constaté non prescriptif), surclassé par cet
+    /// arbitrage ; `DbErr` nu, sans code `MRD-*` (`.specdd/bootstrap.project.md`).
+    #[tokio::test]
+    async fn resolve_user_refuse_subject_blanc_sans_creer_d_aucune_ligne() {
+        let db = test_db().await;
+
+        for sujet in ["", "  "] {
+            let resultat = resolve_user(&db, sujet, None).await;
+            assert!(
+                matches!(&resultat, Err(DbErr::Custom(_))),
+                "un subject blanc ({sujet:?}) doit être refusé par DbErr::Custom, DbErr nu sans \
+                 code MRD : {resultat:?}"
+            );
+            assert!(
+                matches!(
+                    &resultat,
+                    Err(DbErr::Custom(msg)) if msg == "subject vide ou blanc : ne désigne aucun utilisateur"
+                ),
+                "le littéral du `Must` (arbitré 2026-12-21) doit être porté tel quel : {resultat:?}"
+            );
+        }
+
+        let rows = Entity::find().all(&db).await.expect("query succeeds");
+        assert!(
+            rows.is_empty(),
+            "miryad_users ne doit contenir aucune ligne après deux subjects blancs refusés"
         );
     }
 
@@ -424,24 +464,6 @@ mod tests {
 
         let rows = Entity::find().all(&db).await.expect("query succeeds");
         assert_eq!(rows.len(), 2, "deux lignes distinctes coexistent");
-    }
-
-    /// `Scenario` : « subject vide est posé sans garde » — comportement constaté verrouillé, la
-    /// non-vacuité du `sub` relève de `crate::auth` (arbitré 2026-09-29).
-    #[tokio::test]
-    async fn empty_subject_is_posed_as_row_without_guard() {
-        let db = test_db().await;
-        let model = resolve_user(&db, "", None)
-            .await
-            .expect("aucune garde locale dans resolve_user");
-
-        assert_eq!(model.subject, "", "une ligne avec `subject = ''` est posée");
-        let rows = Entity::find()
-            .filter(Column::Subject.eq(""))
-            .all(&db)
-            .await
-            .expect("query succeeds");
-        assert_eq!(rows.len(), 1);
     }
 
     /// `Scenario` : « l'entité n'expose que les cinq colonnes de la migration » — énumération de

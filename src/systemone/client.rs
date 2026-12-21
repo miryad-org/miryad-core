@@ -12,12 +12,18 @@ use serde_json::Map;
 use serde_json::Value;
 
 use super::error::SystemOneError;
+use crate::http_body::{BodyError, read_capped, read_text_truncated};
 
 /// Nombre maximal de caractères conservés du corps d'une réponse en erreur (`client.sdd`).
 const ERROR_BODY_MAX_CHARS: usize = 512;
 /// Octets lus au plus pour un corps d'erreur : 4 octets au plus par caractère, donc 512
 /// caractères sont toujours atteints avant cette borne quand le corps est assez long.
 const ERROR_BODY_PROBE_BYTES: usize = ERROR_BODY_MAX_CHARS * 4;
+/// Plafond d'octets d'un corps de succès (`client.sdd`, amendement audit 2026-12-18,
+/// constat 5, arbitré 2026-12-21) : 4 Mio. Un corps plus gros rend
+/// `InvalidResponse("réponse trop volumineuse")` — message fixe, jamais aucun octet
+/// du corps.
+pub(crate) const SYSTEMONE_MAX_BODY_BYTES: usize = 4_194_304;
 
 /// Configuration du client. `api_key` n'apparaît jamais dans `Debug`.
 pub struct SystemOneConfig {
@@ -129,7 +135,9 @@ impl SystemOneClient {
     /// # Errors
     ///
     /// `Transport` pour un échec réseau ou un délai dépassé, `Status` pour un statut hors
-    /// `2xx` (corps tronqué à 512 caractères), `InvalidResponse` pour un `2xx` non décodable.
+    /// `2xx` (corps tronqué à 512 caractères), `InvalidResponse` pour un `2xx` non décodable
+    /// ou un corps au-delà de `SYSTEMONE_MAX_BODY_BYTES` (message fixe, jamais aucun octet
+    /// du corps).
     pub async fn ask(&self, request: &SystemOneRequest) -> Result<SystemOneResponse, SystemOneError> {
         let started = Instant::now();
         tracing::debug!(url = %self.url, "requête System One");
@@ -148,38 +156,44 @@ impl SystemOneClient {
             "réponse System One"
         );
         if !status.is_success() {
-            let body = read_error_body(response).await.unwrap_or_default();
+            // Corps d'erreur borné (audit-5b) : la sonde `http_body` remplace
+            // `read_error_body` — au plus `ERROR_BODY_PROBE_BYTES` octets, puis coupe à
+            // `ERROR_BODY_MAX_CHARS` caractères ; une lecture en échec rend ce qui a été
+            // lu, jamais une erreur.
+            let body = read_text_truncated(response, ERROR_BODY_PROBE_BYTES)
+                .await
+                .chars()
+                .take(ERROR_BODY_MAX_CHARS)
+                .collect();
             return Err(SystemOneError::Status {
                 status: status.as_u16(),
                 body,
             });
         }
-        let bytes = response.bytes().await.map_err(SystemOneError::Transport)?;
+        // Lecture bornée (audit-5b) : remplace `response.bytes()` — un corps au-delà du
+        // plafond rend un message fixe sans aucun contenu du corps ; l'échec de transport
+        // garde son chemin existant (`Transport`).
+        let bytes = read_capped(response, SYSTEMONE_MAX_BODY_BYTES)
+            .await
+            .map_err(|error| match error {
+                BodyError::Transport(error) => SystemOneError::Transport(error),
+                BodyError::TooLarge => {
+                    SystemOneError::InvalidResponse("réponse trop volumineuse".to_string())
+                }
+                // `read_capped` ne rend jamais `Invalid` ; la branche le couvre avec son
+                // message fixe (`http_body.sdd`), jamais un message inventé.
+                BodyError::Invalid => SystemOneError::InvalidResponse(BodyError::Invalid.to_string()),
+            })?;
         serde_json::from_slice::<SystemOneResponse>(&bytes)
             .map_err(|err| SystemOneError::InvalidResponse(err.to_string()))
     }
-}
-
-/// Lit le début d'un corps d'erreur, en perte UTF-8, tronqué à `ERROR_BODY_MAX_CHARS`
-/// caractères. Une lecture échouée remonte en `Err` : l'appelant la transforme en corps vide.
-async fn read_error_body(mut response: reqwest::Response) -> Result<String, reqwest::Error> {
-    let mut collected: Vec<u8> = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        collected.extend_from_slice(&chunk);
-        if collected.len() >= ERROR_BODY_PROBE_BYTES {
-            break;
-        }
-    }
-    Ok(String::from_utf8_lossy(&collected)
-        .chars()
-        .take(ERROR_BODY_MAX_CHARS)
-        .collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::SystemOneClient;
     use super::SystemOneConfig;
+    use super::SystemOneRequest;
 
     /// Scenario « la configuration invalide est refusée à la construction ».
     #[test]
@@ -226,5 +240,123 @@ mod tests {
         let rendered = format!("{config:?}");
         assert!(!rendered.contains("secret"), "fuite de clé : {rendered}");
         assert!(rendered.contains("<redacted>"), "marqueur absent : {rendered}");
+    }
+
+    /// Consomme une requête HTTP complète (en-tête puis corps annoncé) d'un flux de test.
+    /// Rend `false` si la lecture échoue. Le corps annoncé est lu jusqu'au bout pour que
+    /// la fermeture du flux n'ait pas de données non lues : fermer sur des données non
+    /// lues ferait rendre un RST au client et perdre la réponse déjà écrite.
+    async fn read_whole_request(stream: &mut tokio::net::TcpStream) -> bool {
+        use tokio::io::AsyncReadExt;
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 512];
+        let head_end = loop {
+            if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+                break position;
+            }
+            let Ok(readed) = stream.read(&mut chunk).await else {
+                return false;
+            };
+            if readed == 0 {
+                return false;
+            }
+            buffer.extend_from_slice(chunk.get(..readed).unwrap_or(&[]));
+        };
+        let Ok(head) = std::str::from_utf8(buffer.get(..head_end).unwrap_or(&[])) else {
+            return false;
+        };
+        let mut announced = 0usize;
+        for line in head.lines() {
+            if let Some((name, value)) = line.split_once(':')
+                && name.trim().eq_ignore_ascii_case("content-length")
+                && let Ok(length) = value.trim().parse::<usize>()
+            {
+                announced = length;
+            }
+        }
+        while buffer.len() < head_end + 4 + announced {
+            let Ok(readed) = stream.read(&mut chunk).await else {
+                return false;
+            };
+            if readed == 0 {
+                return false;
+            }
+            buffer.extend_from_slice(chunk.get(..readed).unwrap_or(&[]));
+        }
+        true
+    }
+
+    /// Scenario « un corps de succès System One trop gros est refusé (audit-5b) » :
+    /// serveur factice (`TcpListener` manuel — `axum` est interdit dans `./client.rs`)
+    /// répondant `200` avec un corps de 5 Mio ; `ask` doit rendre
+    /// `Err(SystemOneError::InvalidResponse("réponse trop volumineuse"))` — message
+    /// fixe, sans aucun octet du corps.
+    #[tokio::test]
+    async fn un_corps_de_succes_system_one_trop_gros_est_refuse() {
+        use tokio::io::AsyncWriteExt;
+        // Corps de 5 Mio (> `SYSTEMONE_MAX_BODY_BYTES` = 4_194_304), marqué en tête :
+        // toute fuite de contenu dans le message trahit le marqueur.
+        let marker = b"ZZLEAK-CHECK-9F3A";
+        let mut body: Vec<u8> = marker.to_vec();
+        while body.len() < 5_000_000 {
+            body.extend_from_slice(b"....");
+        }
+        body.truncate(5_000_000);
+        assert_eq!(body.len(), 5_000_000, "le corps de test doit faire 5 Mio");
+        let mut raw = format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        raw.extend_from_slice(&body);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("écouteur TCP libre");
+        let port = listener
+            .local_addr()
+            .expect("adresse locale de l'écouteur")
+            .port();
+        tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            if !read_whole_request(&mut stream).await {
+                return;
+            }
+            if stream.write_all(&raw).await.is_err() {
+                return;
+            }
+            let _ = stream.flush().await;
+            let _ = stream.shutdown().await;
+        });
+
+        let client = SystemOneClient::new(SystemOneConfig::new(format!("http://127.0.0.1:{port}")))
+            .expect("configuration de test valide");
+        let mut questions = serde_json::Map::new();
+        questions.insert("q".to_string(), serde_json::json!({"type": "noul"}));
+        let request = SystemOneRequest {
+            model: "m".to_string(),
+            state: serde_json::json!("hello"),
+            questions,
+        };
+
+        let err = client
+            .ask(&request)
+            .await
+            .expect_err("5 Mio dépasse le plafond : ask doit échouer");
+
+        match &err {
+            super::super::error::SystemOneError::InvalidResponse(message) => assert_eq!(
+                message, "réponse trop volumineuse",
+                "message fixe attendu, reçu {message:?}"
+            ),
+            other => panic!("InvalidResponse attendu, reçu {other:?}"),
+        }
+        assert!(
+            !err.to_string()
+                .contains(std::str::from_utf8(marker).expect("marqueur ASCII")),
+            "aucun octet du corps ne doit fuiter dans le message : {err}"
+        );
     }
 }

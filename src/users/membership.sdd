@@ -13,6 +13,9 @@ Purpose:
 Owns:
   ./membership.rs
 
+Can modify:
+  ../auth/mod.rs — le bloc `#[cfg(test)]` seul : les journaux de `MockDatabase` des trois tests de callback (`callback_success_sets_session_then_purges_pending`, `callback_success_sans_secure_cookies_purge_pending_sans_secure`, `callback_with_db_syncs_groups`) gagnent la lecture de verrou `SELECT … FOR UPDATE` de l'amendement audit-2 (un résultat de ligne utilisateur en tête de la réconciliation), aucune assertion métier ne change.
+
 References:
   /dsd/miryad-core/access-control.md — RBAC : Authentik seule source de vérité des appartenances, aucune API d'assignation
   /src/auth/mod.rs — callback de login OIDC : appelé réel de @sync_group_memberships après @resolve_user, depuis
@@ -85,6 +88,7 @@ Must:
     trace `info` quand des appartenances sont retirées (arbitré par Sébastien le 2026-09-29).
   Les @sea_orm::DbErr sortantes restent nues, le code `MRD-*` est posé par la surface qui les
     traduit (arbitré par Sébastien le 2026-09-29) ; règle transverse de `.specdd/bootstrap.project.md`.
+  **Amendement audit 2026-12-18, constat 2 (arbitré 2026-12-21)** : `reconcile_group_memberships` commence, **dans la transaction de `sync_group_memberships`**, par verrouiller la ligne de l'utilisateur : `user::Entity::find_by_id(user_id).lock_exclusive().one(db)` (`SELECT … FOR UPDATE`, ignoré par SQLite dont l'écrivain est unique). Toute lecture de l'instantané `current` a lieu **après** ce verrou : deux réconciliations du même utilisateur s'exécutent l'une après l'autre, la seconde lit l'état validé de la première et son `current` est exact. Un `user_id` sans ligne rend `None` du verrou : la réconciliation continue et la violation de clé étrangère à la première insertion reste le rejet (comportement inchangé). Le verrou est libéré par la fin de la transaction ; aucune autre table n'est verrouillée. L'état final est donc **exactement** l'ensemble demandé par le dernier appel à avoir pris le verrou, jamais une union.
 
 Must not:
   Exposer une API d'assignation d'appartenance manuelle (route REST, tool MCP ou
@@ -156,8 +160,7 @@ Handles:
   Nom de groupe inconnu : création à la volée du groupe par @ensure_group avant insertion de l'appartenance
   Nom dupliqué dans le claim : deux tentatives d'insertion sur la même paire, la seconde absorbée par le
     ON CONFLICT — une seule ligne finale, sans déduplication applicative
-  Appels concurrents pour un même `user_id` (double callback OIDC, issue #3) : perdant silencieux, état
-    final égal au set voulu
+  Appels concurrents pour un même `user_id` (double callback OIDC, issue #3) : perdant silencieux ; avec des claims **différents**, les deux réconciliations s'exécutent l'une après l'autre sous le verrou de ligne de l'amendement audit-2 : l'état final est exactement l'ensemble du dernier appel à avoir pris le verrou
   `user_id` inconnu : rejet en violation de FK à la première insertion
   Ligne déjà supprimée par un concurrent : @DeleteResult à `0`, pas d'erreur
   Table `miryad_groups` injoignable : @ensure_group échoue avant la phase de suppression — aucune
@@ -202,6 +205,8 @@ Tasks:
     appel est écarté (bruit). La tâche « Traces » ci-dessus reste `[ ]` jusqu'à validator vert ;
     la sur-assertion `lines.len() == 1` de ../auth/mod.rs (l.790/828) n'est pas contractuelle et
     peut être assouplie par une tâche autorisée.
+
+  [x] audit-2 Sérialiser par utilisateur : tests d'abord (Scenario ci-dessous, banc PostgreSQL `crate::test_pg` pour la course ; SQLite pour la non-régression), puis ./membership.rs (le verrou `lock_exclusive` en tête de `reconcile_group_memberships`). Remplacer la phrase « état final égal au set voulu » des `Handles` par le contrat ci-dessus quand le test passe. — Validé 2026-12-21 (validator Sonnet PASS, batterie de lot : cinq profils, hack, tree, lint, bancs PostgreSQL)
 
 Done when:
   Chacun des 11 `Scenario` dispose d'au moins un test distinct qui vérifie son `Then`, les 4 tests inline
@@ -305,3 +310,13 @@ Scenario: noms vides ou blancs du claim ignorés
   When @sync_group_memberships s'exécute
   Then seul `editors` est réconcilié, aucun groupe de nom vide ou blanc n'est créé
   And une trace `debug` signale les entrées ignorées (arbitré 2026-09-29)
+
+Scenario: deux réconciliations concurrentes avec des claims différents laissent l'un des deux ensembles exactement (audit-2)
+  Given un utilisateur dont l'état initial est `{a}`, sur un schéma PostgreSQL neuf (`crate::test_pg`), pool d'au moins quatre connexions
+  When deux tâches appellent ensemble `sync_group_memberships` avec `{b}` et `{c}` (vingt essais, état initial rétabli à chaque essai)
+  Then l'état final vaut exactement `{b}` ou exactement `{c}` à chaque essai, jamais `{b,c}` ni `{a,…}`
+
+Scenario: une réconciliation pour un utilisateur inconnu garde son rejet (audit-2)
+  Given un `user_id` absent de `miryad_users`
+  When `sync_group_memberships` est appelée avec `{a}`
+  Then le rejet par violation de clé étrangère est inchangé (même erreur qu'avant l'amendement)

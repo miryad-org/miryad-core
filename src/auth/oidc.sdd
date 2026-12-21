@@ -188,6 +188,8 @@ Must:
   @MockOidcClient (sous `cfg(test)`) gagne un mode configurable pour cette méthode : `with_bearer_result(Result<OidcIdentity,
     AuthError>)` rend ce résultat verbatim ; par défaut @verify_bearer est `unimplemented!` (panique nommée = assertion
     d'absence, même discipline qu'@exchange_code : les tests d'un chemin Bearer API-token ne doivent jamais l'appeler).
+  **Amendement audit 2026-12-18, constat 3 (arbitré 2026-12-21, `CON-1` du DSD `auth` prévaut)** : `OidcIdentity` n'est plus `#[derive(Debug)]` ; son `Debug` est écrit à la main et rend `id_token` sous la forme `<redacted>` (jamais le JWT, ni un préfixe, ni sa longueur) ; `subject`, `email` et `preferred_username` restent rendus. `OidcLoginResult` garde son `derive(Debug)` (il hérite de la rédaction par son champ `identity`). `Clone` inchangé.
+  **Amendement audit 2026-12-18, constat 5 (arbitré 2026-12-21)** : le corps de chaque réponse HTTP lue par l'adaptateur de transport (découverte, jeton, JWKS) est lu par `crate::http_body::read_capped(response, OIDC_MAX_BODY_BYTES)` avec `OIDC_MAX_BODY_BYTES = 1_048_576` (1 Mio, `pub(crate) const`) au lieu de `response.bytes()` ; un corps trop gros ou une lecture en échec rend l'erreur de transport existante de l'adaptateur (le même chemin que `reqwest::Error` aujourd'hui, aucun nouveau code `MRD-*`, aucun contenu du corps dans le message).
 
 Must not:
   Persister, même brièvement, un state, un nonce, un cookie ou une session : ni
@@ -436,6 +438,10 @@ Tasks:
     validation utilisent le banc HS256 déjà employé pour @exchange_code (clé symétrique signée au runtime). Dépend de
     ./error.sdd (variantes 019/020) et de ./principal.sdd. Les `Scenario` ci-dessous sont convertis en tests nommés
     `verify_bearer_*`.
+
+  [x] audit-3a `Debug` manuel de `OidcIdentity` : test d'abord (Scenario ci-dessous), puis ./oidc.rs. — Validé 2026-12-21 (validator Sonnet PASS, batterie de lot : cinq profils, hack, tree, lint, bancs PostgreSQL)
+
+  [x] audit-5a Plafonner la lecture du corps OIDC : test d'abord (serveur factice qui répond 2 Mio : l'échange échoue sans lire plus d'1 Mio), puis ./oidc.rs. Après ./../http_body.sdd. — Validé 2026-12-21 (validator Sonnet PASS, batterie de lot : cinq profils, hack, tree, lint, bancs PostgreSQL)
 
 Done when:
   Chaque `Scenario` a au moins un test nommé distinct et vert dans le `mod tests` de ./oidc.rs,
@@ -708,3 +714,13 @@ Scenario: l'erreur ne contient pas le JWT (2026-10-19)
   Given un JWT rejeté pour chacun des motifs ci-dessus
   When l'erreur est formatée par @Display et @Debug
   Then ni le JWT ni aucun de ses segments n'apparaît dans le texte
+
+Scenario: le Debug d'une identité OIDC ne rend jamais le JWT (audit-3a)
+  Given une `OidcIdentity` dont `id_token` vaut `header.payload.signature` et un `OidcLoginResult` qui la porte
+  When l'identité puis le résultat sont formatés par `{:?}`
+  Then les deux sorties contiennent `<redacted>` et le `subject`, et aucune ne contient `header`, `payload` ni `signature`
+
+Scenario: une réponse OIDC plus grosse que 1 Mio est refusée (audit-5a)
+  Given un serveur factice qui répond à la découverte (ou au jeton) avec un corps de 2 Mio
+  When l'adaptateur de transport lit la réponse
+  Then une erreur de transport est rendue (même chemin que `reqwest::Error`) et le corps n'est pas conservé au-delà du plafond

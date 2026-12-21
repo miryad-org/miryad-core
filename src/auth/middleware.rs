@@ -8,11 +8,11 @@ use crate::auth::state::MiryadAuthState;
 /// Identité de la requête courante, extraite du cookie de session — pas d'évaluation RBAC ici,
 /// juste "qui fait la requête" (cf. feature 3 pour le "a le droit de quoi").
 ///
-/// `Debug` est dérivé (arbitré 2026-09-27) : les trois champs sont des données publiques une
-/// fois authentifiées, aucun secret à rédiger — `id_token` est déjà lisible par son porteur.
-/// `Clone` et `PartialEq` volontairement absents ; type adjacent du flow navigateur, la
-/// confusion avec `AuthPrincipal` (dual-auth) est la frontière actée avec `dual.rs`.
-#[derive(Debug)]
+/// `Debug` est manuel (amendement audit 2026-12-18, constat 3, arbitré 2026-12-21) : `subject`
+/// et `email` restent rendus, `id_token` est rendu `<redacted>` — le JWT ne doit jamais fuir
+/// dans un log ni un diagnostic. `Clone` et `PartialEq` volontairement absents ; type adjacent
+/// du flow navigateur, la confusion avec `AuthPrincipal` (dual-auth) est la frontière actée
+/// avec `dual.rs`.
 pub struct AuthUser {
     /// Claim `sub` de l'`id_token` validé, recopié verbatim de l'`OidcIdentity` rendu par
     /// `extract_session` — aucune validation de format ici.
@@ -23,6 +23,16 @@ pub struct AuthUser {
     /// `id_token` OIDC brut du payload déchiffré, jamais re-sérialisé ni revérifié (la seule
     /// borne de fraîcheur est le contrôle d'`exp` de `cookie.rs`).
     pub id_token: String,
+}
+
+impl std::fmt::Debug for AuthUser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthUser")
+            .field("subject", &self.subject)
+            .field("email", &self.email)
+            .field("id_token", &"<redacted>")
+            .finish()
+    }
 }
 
 impl<S> FromRequestParts<S> for AuthUser
@@ -382,11 +392,11 @@ mod tests {
         assert!(bare_body.starts_with("user-123|"), "{bare_body}");
     }
 
-    /// `Scenario` : « Debug affiche les trois champs sans panic » (arbitré 2026-09-27) —
-    /// aucun secret à rédiger : les trois champs sont déjà lisibles par le porteur
-    /// authentifié lui-même.
+    /// `Scenario` : « Debug affiche subject et email, jamais le JWT (audit-3b) » — amendement
+    /// 2026-12-18 (constat 3, arbitré 2026-12-21) : `Debug` manuel, `id_token` rendu
+    /// `<redacted>` ; remplace l'arbitrage 2026-09-27 « aucun secret à rédiger ».
     #[test]
-    fn debug_displays_three_fields_without_panic() {
+    fn debug_displays_subject_and_email_never_the_jwt() {
         let user = AuthUser {
             subject: "user-123".to_string(),
             email: Some("test@example.com".to_string()),
@@ -394,10 +404,16 @@ mod tests {
         };
 
         let rendered = format!("{user:?}");
-        for attendu in ["AuthUser", "user-123", "test@example.com", "header.payload.sig"] {
+        for attendu in ["AuthUser", "user-123", "test@example.com", "<redacted>"] {
             assert!(
                 rendered.contains(attendu),
                 "le `Debug` doit contenir {attendu:?} : {rendered}"
+            );
+        }
+        for interdit in ["header", "payload", "sig"] {
+            assert!(
+                !rendered.contains(interdit),
+                "le `Debug` ne doit jamais contenir le JWT ({interdit:?}) : {rendered}"
             );
         }
     }

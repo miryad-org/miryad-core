@@ -114,6 +114,7 @@ Must:
     Les features `mcp`, `workflow`, `matrix` apparaissent dans le tableau comme « implique `db` ».
   **Amendement 2026-11-29 (`embedding`)** : la racine déclare un module gated de plus, `#[cfg(feature = "embedding")] pub mod embedding;` (./embedding/mod.sdd) ; le tableau de la doc de crate nomme la feature `embedding` (hors `default`, implique `triggers`, exige PostgreSQL et `pgvector`).
     Sans elle, aucune colonne ni migration d'embedding. Déclaration livrée par la case E1 de ./embedding/error.sdd, documentation par la case E17 de ./embedding/mod.sdd.
+  **Amendement audit-5 (2026-12-21)** : `pub(crate) mod http_body;` (sans gating de compilation, avec `#[allow(dead_code)]` : helpers à appelants sous features différentes), ./http_body.sdd.
 
 Must not:
   Héberger du code de runtime, une implémentation de trait ou un `pub use` de racine : la
@@ -348,6 +349,8 @@ Tasks:
     Batterie ciblée : défaut, `events`, `triggers` (tests et clippy `-D warnings` au vert), `fmt`,
     plus `--all-features`. Case laissée `[ ]` : le passage à `[x]` relève de `spec-dd` après
     synthèse `validator`.
+  [x] audit-5 Déclarer `pub(crate) mod http_body;` (tâche portée par ./http_body.sdd). — Validé 2026-12-21 (validator Sonnet PASS, batterie de lot : cinq profils, hack, tree, lint, bancs PostgreSQL)
+
 Done when:
   Chaque `Scenario` de la spec est validé par au moins un test nommé distinct, dont
     la correspondance est listée dans `Tasks` ; les scenario traduisibles en tests Rust passent sur

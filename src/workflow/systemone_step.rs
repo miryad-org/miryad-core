@@ -21,6 +21,7 @@ use serde_json::Value;
 use serde_json::json;
 
 use crate::systemone::SystemOneClient;
+use crate::systemone::SystemOneError;
 use crate::systemone::SystemOneRequest;
 
 use super::step::MiryadWorkflowStep;
@@ -89,6 +90,48 @@ fn unexpected(question: &str) -> StepError {
     StepError {
         message: format!("réponse systemone inattendue pour {question}"),
         retryable: false,
+    }
+}
+
+/// Conversion d'une erreur du client en `StepError` (amendement audit 2026-12-18, constat 7,
+/// arbitré 2026-12-21) : le `message` est **générique par classe** et ne porte jamais le détail
+/// distant — corps tronqué compris — ni le code interne `MRD-*` (`err.to_string()`). Le détail est
+/// tracé au niveau `debug` seulement, jamais au-dessus. `retryable` reste celui de
+/// `SystemOneError::retryable()` : le step ne fait aucune nouvelle tentative de lui-même.
+fn client_step_error(err: &SystemOneError) -> StepError {
+    match err {
+        SystemOneError::Transport(_) => {
+            tracing::debug!(error = %err, "System One : erreur de transport");
+            StepError {
+                message: "System One: erreur de transport".to_string(),
+                retryable: err.retryable(),
+            }
+        }
+        SystemOneError::Status { status, body } => {
+            tracing::debug!(status = *status, body = %body, "System One : réponse hors 2xx");
+            StepError {
+                message: format!("System One: réponse hors 2xx ({status})"),
+                retryable: err.retryable(),
+            }
+        }
+        SystemOneError::InvalidResponse(_) => {
+            tracing::debug!(error = %err, "System One : réponse invalide");
+            StepError {
+                message: "System One: réponse invalide".to_string(),
+                retryable: err.retryable(),
+            }
+        }
+        // `ask` ne rend jamais `Config` : seule `SystemOneClient::new` la produit, avant
+        // l'existence du step. Branche couverte avec un message générique fixe, jamais
+        // `err.to_string()` (amendement audit-7b). La spec ne définit pas de message pour cette
+        // classe inatteignable — `[?]` remonté au développeur principal (wording provisoire).
+        SystemOneError::Config(_) => {
+            tracing::debug!(error = %err, "System One : configuration refusée");
+            StepError {
+                message: "System One: erreur de configuration".to_string(),
+                retryable: err.retryable(),
+            }
+        }
     }
 }
 
@@ -209,10 +252,11 @@ impl MiryadWorkflowStep for SystemOneStep {
             state,
             questions: questions.clone(),
         };
-        let response = self.client.ask(&request).await.map_err(|err| StepError {
-            retryable: err.retryable(),
-            message: err.to_string(),
-        })?;
+        let response = self
+            .client
+            .ask(&request)
+            .await
+            .map_err(|err| client_step_error(&err))?;
 
         let mut evaluated = Vec::with_capacity(gates.len());
         let mut failures = Vec::new();
@@ -514,6 +558,70 @@ mod tests {
         assert!(
             !permanent.retryable,
             "422 ne doit pas être retryable : {permanent}"
+        );
+    }
+
+    /// Scenario « l'erreur d'un step System One ne porte pas le corps distant (audit-7b) » : un
+    /// `502` dont le corps est sensible ne laisse dans `StepError.message` que le statut — jamais
+    /// le corps, jamais le code interne — et reste retryable (amendement 2026-12-18, constat 7).
+    #[tokio::test]
+    async fn l_erreur_du_step_system_one_ne_porte_pas_le_corps_distant() {
+        let (base, _) = serve(StatusCode::BAD_GATEWAY, "etat-sensible").await;
+        let config = json!({"model": "m", "state": "hello", "questions": {"q": {"type": "noul"}}});
+        let err = run_with(&base, config).await.unwrap_err();
+        assert!(err.retryable, "un 502 est retryable : {err}");
+        assert!(
+            err.message.contains("502"),
+            "le statut doit paraître : {}",
+            err.message
+        );
+        assert!(
+            !err.message.contains("etat-sensible"),
+            "le corps distant ne doit pas fuiter : {}",
+            err.message
+        );
+        assert!(
+            !err.message.contains("MRD-SYSTEMONE"),
+            "le code interne (err.to_string()) ne doit pas fuiter : {}",
+            err.message
+        );
+        assert_eq!(
+            err.message, "System One: réponse hors 2xx (502)",
+            "message générique de la classe Status attendu"
+        );
+    }
+
+    /// Amendement audit-7b (classe transport) : un échec de connexion rend le message générique
+    /// « System One: erreur de transport », jamais le détail `reqwest` ni le code interne, et
+    /// reste retryable (connexion refusée = `is_connect()`).
+    #[tokio::test]
+    async fn une_erreur_de_transport_rend_le_message_generique() {
+        let config = json!({"model": "m", "state": "hello", "questions": {"q": {"type": "noul"}}});
+        // Port fermé : connexion refusée immédiatement, aucun serveur (motif de ./rhai_step.rs).
+        let err = run_with("http://127.0.0.1:1", config).await.unwrap_err();
+        assert!(err.retryable, "une connexion refusée est retryable : {err}");
+        assert_eq!(err.message, "System One: erreur de transport");
+        assert!(
+            !err.message.contains("MRD-SYSTEMONE"),
+            "le code interne (err.to_string()) ne doit pas fuiter : {}",
+            err.message
+        );
+    }
+
+    /// Amendement audit-7b (classe réponse invalide) : un `2xx` indécodable rend le message
+    /// générique « System One: réponse invalide », jamais le détail de décodage ni le code
+    /// interne, et n'est pas retryable.
+    #[tokio::test]
+    async fn une_reponse_invalide_rend_le_message_generique() {
+        let (base, _) = serve(StatusCode::OK, "ceci-n-est-pas-du-json").await;
+        let config = json!({"model": "m", "state": "hello", "questions": {"q": {"type": "noul"}}});
+        let err = run_with(&base, config).await.unwrap_err();
+        assert!(!err.retryable, "une réponse invalide n'est pas retryable : {err}");
+        assert_eq!(err.message, "System One: réponse invalide");
+        assert!(
+            !err.message.contains("MRD-SYSTEMONE"),
+            "le code interne (err.to_string()) ne doit pas fuiter : {}",
+            err.message
         );
     }
 

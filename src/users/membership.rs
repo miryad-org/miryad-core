@@ -3,9 +3,10 @@
 //! `Authentik` reste la source de vérité des appartenances.
 
 use sea_orm::entity::prelude::*;
-use sea_orm::{ConnectionTrait, Set, TransactionSession, TransactionTrait};
+use sea_orm::{ConnectionTrait, QuerySelect as _, Set, TransactionSession, TransactionTrait};
 
 use crate::users::group::ensure_group;
+use crate::users::user;
 
 /// Ligne `DeriveEntityModel` de la table d'association `miryad_group_memberships` (posée par la
 /// migration `m20260822_000002`) — trois colonnes, une ligne par appartenance.
@@ -117,6 +118,17 @@ async fn reconcile_group_memberships<C: ConnectionTrait>(
     user_id: i32,
     wanted_names: &[&str],
 ) -> Result<(usize, usize), DbErr> {
+    // Verrou par utilisateur (amendement audit 2026-12-18, constat 2, arbitréd 2026-12-21) :
+    // `SELECT … FOR UPDATE` sur la ligne de l'utilisateur, dans la transaction de
+    // `sync_group_memberships`. Deux réconciliations du même utilisateur s'exécutent l'une
+    // après l'autre : la seconde lit l'état validé de la première et son instantané `current`
+    // est exact — l'état final est exactement l'ensemble demandé par le dernier appel à avoir
+    // pris le verrou, jamais une union. SQLite ignore la clause (son écrivain est unique) ;
+    // un `user_id` sans ligne rend `None` : la réconciliation continue et la violation de clé
+    // étrangère à la première insertion reste le rejet. Le verrou est libéré par la fin de la
+    // transaction ; aucune autre table n'est verrouillée.
+    user::Entity::find_by_id(user_id).lock_exclusive().one(db).await?;
+
     let mut wanted_group_ids = Vec::with_capacity(wanted_names.len());
     for name in wanted_names {
         wanted_group_ids.push(ensure_group(db, name).await?);
@@ -724,6 +736,15 @@ mod tests {
     #[tokio::test]
     async fn reconciliation_runs_inside_a_single_committed_transaction() {
         let db = MockDatabase::new(DbBackend::Sqlite)
+            // Le verrou par utilisateur (amendement audit 2026-12-21) ouvre la réconciliation
+            // sur la lecture `FOR UPDATE` de la ligne `miryad_users`.
+            .append_query_results([[user::Model {
+                id: 1,
+                subject: "user-1".to_string(),
+                email: None,
+                display_name: None,
+                created_at: chrono::Utc::now(),
+            }]])
             .append_query_results([[group::Model {
                 id: 2,
                 name: "editors".to_string(),
@@ -782,6 +803,15 @@ mod tests {
     #[tokio::test]
     async fn mid_loop_insert_failure_rolls_back_the_transaction() {
         let db = MockDatabase::new(DbBackend::Sqlite)
+            // Le verrou par utilisateur (amendement audit 2026-12-21) ouvre la réconciliation
+            // sur la lecture `FOR UPDATE` de la ligne `miryad_users`.
+            .append_query_results([[user::Model {
+                id: 1,
+                subject: "user-1".to_string(),
+                email: None,
+                display_name: None,
+                created_at: chrono::Utc::now(),
+            }]])
             .append_query_results([[group::Model {
                 id: 2,
                 name: "editors".to_string(),
@@ -832,5 +862,105 @@ mod tests {
             sqls.iter().any(|sql| sql.starts_with("DELETE FROM")),
             "la suppression exécutée avant la panne est bien enfermée dans le rollback : {sqls:?}"
         );
+    }
+
+    /// Variable d'environnement portant l'URL PostgreSQL du banc (jamais affichée : elle porte un
+    /// mot de passe) — même convention que `crate::test_pg` et `src/migration/lock.rs`.
+    fn pg_url() -> Option<String> {
+        std::env::var("MIRYAD_TEST_PG_URL")
+            .ok()
+            .filter(|valeur| !valeur.is_empty())
+    }
+
+    /// `Scenario` « deux réconciliations concurrentes avec des claims différents laissent l'un
+    /// des deux ensembles exactement (audit-2) » — le `ON CONFLICT DO NOTHING` protège seulement
+    /// l'unicité de la paire `(user_id, group_id)` ; sans sérialisation par utilisateur, deux
+    /// claims différents lisent le même instantané `current` et laissent l'**union** des deux
+    /// ensembles. Le verrou par utilisateur (amendement audit 2026-12-21) sérialise les deux
+    /// réconciliations : la seconde lit l'état validé de la première, l'état final vaut donc
+    /// exactement l'ensemble du dernier appel à avoir pris le verrou.
+    ///
+    /// `#[ignore]` faute de PostgreSQL (`MIRYAD_TEST_PG_URL`) ; rejouer avec
+    /// `MIRYAD_TEST_PG_URL=postgres://… cargo test --lib users::membership -- --ignored`.
+    #[tokio::test]
+    #[ignore = "exige PostgreSQL (MIRYAD_TEST_PG_URL)"]
+    async fn concurrent_reconciliations_with_different_claims_leave_exactly_one_wanted_set() {
+        let Some(_url) = pg_url() else { return };
+        // Schéma PostgreSQL neuf et migré (`crate::test_pg`), pool par défaut (dix connexions,
+        // soit au moins les quatre exigées par le Scenario).
+        let db = crate::test_pg::test_db().await;
+        let user = resolve_user(&db, "sub-course-audit-2", None)
+            .await
+            .expect("resolve succeeds");
+
+        for essai in 0..20 {
+            // État initial rétabli à chaque essai : `{a}`.
+            Entity::delete_many()
+                .filter(Column::UserId.eq(user.id))
+                .exec(&db)
+                .await
+                .expect("initial state reset");
+            sync_group_memberships(&db, user.id, &["a".to_string()])
+                .await
+                .expect("initial sync to {a} succeeds");
+
+            // Deux claims DIFFÉRENTS en concurrence : sans sérialisation, les deux lisent
+            // `current = {a}` et laissent l'union `{b, c}`.
+            let claim_b = ["b".to_string()];
+            let claim_c = ["c".to_string()];
+            let (first, second) = tokio::join!(
+                sync_group_memberships(&db, user.id, &claim_b),
+                sync_group_memberships(&db, user.id, &claim_c),
+            );
+            first.expect("première réconciliation concurrente : Ok(())");
+            second.expect("seconde réconciliation concurrente : Ok(())");
+
+            let memberships = Entity::find()
+                .filter(Column::UserId.eq(user.id))
+                .all(&db)
+                .await
+                .expect("query succeeds");
+            let mut names: Vec<String> = Vec::new();
+            for membership in &memberships {
+                let groupe = group::Entity::find_by_id(membership.group_id)
+                    .one(&db)
+                    .await
+                    .expect("query succeeds")
+                    .expect("la ligne de groupe référencée existe");
+                names.push(groupe.name);
+            }
+            names.sort();
+            assert!(
+                names == ["b".to_string()] || names == ["c".to_string()],
+                "essai {essai} : l'état final doit valoir exactement {{b}} ou exactement {{c}} \
+                 (l'ensemble du dernier appel à avoir pris le verrou), jamais l'union ni un reliquat \
+                 de {{a}} : {names:?}"
+            );
+        }
+    }
+
+    /// `Scenario` « une réconciliation pour un utilisateur inconnu garde son rejet (audit-2) » :
+    /// le verrou par utilisateur rend `None` (aucune ligne à verrouiller), la réconciliation
+    /// continue et la violation de clé étrangère à la première insertion reste le seul rejet —
+    /// comportement inchangé par l'amendement (verrou de non-régression).
+    #[tokio::test]
+    async fn reconciliation_for_unknown_user_keeps_its_foreign_key_rejection() {
+        let db = test_db().await;
+        let unknown_user_id = 4242;
+
+        let result = sync_group_memberships(&db, unknown_user_id, &["editors".to_string()]).await;
+        let err = result.expect_err("la réconciliation d'un utilisateur inconnu doit être rejetée");
+        assert!(
+            err.to_string().to_uppercase().contains("FOREIGN KEY"),
+            "le rejet reste la violation de FK de m20260822_000002, inchangée par le verrou \
+             par utilisateur : {err}"
+        );
+
+        let memberships = Entity::find()
+            .filter(Column::UserId.eq(unknown_user_id))
+            .all(&db)
+            .await
+            .expect("query succeeds");
+        assert!(memberships.is_empty(), "aucune appartenance pour cet identifiant");
     }
 }

@@ -60,7 +60,7 @@ Must:
   Le secret clair ne quitte jamais @IssuedToken.token : il n'est écrit dans aucune colonne, et
     aucune lecture de la table ne peut le reconstituer (la seule colonne issue du secret est
     @token_hash).
-  @issue_token écrit `subject` et `name` verbatim (aucun trim, aucune validation, valeurs vides
+  @issue_token écrit `subject` et `name` verbatim (aucun trim, aucune validation, valeurs vides [PÉRIMÉ : remplacé par l'amendement audit-1 de ce fichier — token et subject blancs refusés]
     admises), `token_hash` = empreinte du secret fraîchement tiré, `created_at` = @Utc::now de la
     machine émettrice (pas l'horloge serveur), `expires_at` = la valeur fournie telle quelle —
     même passée, jamais redressée, @None = sans expiration —, `last_used_at` = NULL ; le PK @id
@@ -96,7 +96,7 @@ Must:
     (`Handles`, issue #134).
   Aucune validation de format nulle part : le préfixe `mrd_` n'est qu'un marqueur lisible, ni
     @validate_token ni @ensure_token n'exigent l'alphabet base64url ni la longueur ; la chaîne
-    vide est hachée et cherchée comme une autre → @AuthError::InvalidToken, sans panic ni erreur
+    vide est hachée et cherchée comme une autre → @AuthError::InvalidToken, sans panic ni erreur [PÉRIMÉ : remplacé par l'amendement audit-1 de ce fichier — token et subject blancs refusés]
     de base.
   Le fichier n'émet aucune trace : ni macros @tracing (jamais importé), ni macros de sortie
     standard (harnais /tooling.sdd) ; tracer les échecs de token incombe aux appelants (Tasks
@@ -111,6 +111,7 @@ Must:
     est seul à consommer parmi les fichiers hors `db`, n'existe que sous `#[cfg(feature = "db")]` : le `cfg` est posé par la
     déclaration `pub mod token;` de ./mod.rs, ce fichier ne porte aucun `cfg` propre. Sans `db` aucun token API n'est émis,
     validé ni révoqué, et l'extracteur @AuthPrincipal répond `MRD-AUTH-019` à tout `Bearer` non JWT (./dual.sdd).
+  **Amendement audit 2026-12-18, constat 1 (arbitré 2026-12-21, remplace les lignes « chaîne vide = entrée contractuelle » de `Accepts`)** : un token **blanc** (`token.trim().is_empty()`) n'est jamais une entrée valide. `hash_token` le refuse (`AuthError::InvalidToken`, `MRD-AUTH-014`) avant tout calcul : `validate_token`, `ensure_token` et tout futur appelant en héritent, la base n'est pas interrogée. Un `subject` **blanc** est refusé de la même façon par `issue_token` et `ensure_token` (`AuthError::InvalidToken`) avant toute requête : aucune ligne ne porte jamais un titulaire blanc. Aucun code `MRD-*` nouveau.
 
 Must not:
   Dépendre de @crate::users, @crate::auth::oidc ou @crate::auth::cookie : le moteur de tokens est
@@ -174,7 +175,7 @@ Exposes:
 Accepts:
   @db : @DatabaseConnection de n'importe quel backend — la lib n'en déclare aucun en
     dépendances ; les tests inline jouent sur `sqlite::memory:`
-  @subject et @name : tout @str, y compris vide ou non-ASCII — stockés verbatim, sans unicité,
+  @subject et @name : tout @str, y compris vide ou non-ASCII — stockés verbatim, sans unicité, [PÉRIMÉ : remplacé par l'amendement audit-1 de ce fichier — token et subject blancs refusés]
     sans existence vérifiée dans `miryad_users`
   @expires_at : @None = sans expiration ; @Some d'un temps déjà passé = admis à l'émission et à
     @ensure_token, rendu @AuthError::TokenExpired dès @Some(@v) avec `@v <= @Utc::now()` —
@@ -208,7 +209,7 @@ Raises:
     le 2026-09-27 (deux lignes ci-dessous)
   @AuthError::InvalidToken (`MRD-AUTH-014`) : @validate_token quand l'empreinte de la valeur
     fournie ne trouve aucune ligne — token jamais émis, token révoqué (la révocation étant
-    physique, inexistant et révoqué sont indiscernables et rendent le même code), chaîne vide ou
+    physique, inexistant et révoqué sont indiscernables et rendent le même code), chaîne vide ou [PÉRIMÉ : remplacé par l'amendement audit-1 de ce fichier — token et subject blancs refusés]
     hors format ; ou, depuis le 2026-09-27, quand l'`UPDATE` de `last_used_at` échoue par
     @sea_orm::DbErr::RecordNotUpdated ou sa relecture par @sea_orm::DbErr::RecordNotFound — la
     ligne a été révoquée par @revoke_token entre la lecture et l'écriture : un rejet légitime,
@@ -248,7 +249,7 @@ Handles:
     l'unicité de la table n'est jamais transgressée
   Deux lignes portant la même empreinte est impossible par le schéma (UNIQUE de la migration 001)
     ; @Select::one avec `LIMIT 1` ne rend de toute façon que la première
-  Chaîne vide ou hors format en entrée : chemin haché → index UNIQUE non touché → `MRD-AUTH-014`
+  Chaîne vide ou hors format en entrée : chemin haché → index UNIQUE non touché → `MRD-AUTH-014` [PÉRIMÉ : remplacé par l'amendement audit-1 de ce fichier — token et subject blancs refusés]
   @validate_token sur un token dont le `subject` ne correspond à aucune ligne de `miryad_users` :
     @Ok — les tables de comptes ne sont jamais jointes (zéro FK, contrat 001)
   @ensure_token sur une empreinte déjà détenue par un autre `subject` : rejet explicite depuis le
@@ -341,6 +342,8 @@ Tasks:
     `rand` résolu en 0.10.5, `rngs/thread.rs` identique à la 0.10.4 citée).
   [x] Issue #134 : tests d'abord (l'insertion perdue est exercée directement sur une ligne préexistante), puis ./token.rs, doc `# Errors` comprise.
     Validé 2026-12-13 (validator Sonnet PASS : batterie complète et banc PostgreSQL de la bibliothèque).
+
+  [x] audit-1 Rejeter token et subject blancs : tests d'abord (les trois Scenario « audit-1 » ci-dessous, rouges), puis ./token.rs (`hash_token` et les gardes de `issue_token`/`ensure_token`). Les deux tests existants qui attendent « la chaîne vide rend MRD-AUTH-014 sur base vide » restent verts ; ceux qui provisionnent un token vide sont réécrits sur le nouveau contrat. — Validé 2026-12-21 (validator Sonnet PASS, batterie de lot : cinq profils, hack, tree, lint, bancs PostgreSQL)
 
 Done when:
   Les `20` `Scenario` sont chacun vérifiés par un test nommé distinct de la liste `Tasks`, joués
@@ -508,3 +511,18 @@ Scenario: @ensure_token dont l'insertion est perdue face à un autre titulaire e
   Given la même situation avec une ligne de `svc-a`
   When l'insertion est tentée pour `svc-b`
   Then @Err(AuthError::TokenHashConflict)
+
+Scenario: un token blanc ne se provisionne pas (audit-1)
+  Given une base vide
+  When `ensure_token(db, "alice", "n", "", None, pepper)` puis avec `"   "`
+  Then les deux rendent `Err(AuthError::InvalidToken)` et `miryad_api_tokens` ne contient aucune ligne
+
+Scenario: un token blanc ne s'authentifie jamais, ligne vide préexistante comprise (audit-1)
+  Given une ligne insérée directement en base avec l'empreinte HMAC de la chaîne vide (héritage d'un provisionnement antérieur) et le même poivre
+  When `validate_token(db, "", pepper)` est appelée
+  Then `Err(AuthError::InvalidToken)` est rendue sans lecture de la base (aucune requête) et `last_used_at` de la ligne reste inchangé
+
+Scenario: un subject blanc est refusé à l'émission et au provisionnement (audit-1)
+  Given une base vide
+  When `issue_token(db, "", "n", None, pepper)`, puis `ensure_token(db, "  ", "n", "secret", None, pepper)`
+  Then les deux rendent `Err(AuthError::InvalidToken)` et aucune ligne n'est écrite

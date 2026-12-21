@@ -50,6 +50,7 @@ Must:
   `ask` ne valide pas `questions` (la validation `422` est faite par l'API) et ne modifie jamais la requête.
   Traces `tracing::debug!` autorisées : URL, statut, durée ; jamais la clé, jamais `state`.
   Compiler sous `#[cfg(feature = "systemone")]`.
+  **Amendement audit 2026-12-18, constat 5 (arbitré 2026-12-21)** : le corps de succès est lu par `crate::http_body::read_capped(response, SYSTEMONE_MAX_BODY_BYTES)` avec `SYSTEMONE_MAX_BODY_BYTES = 4_194_304` (4 Mio, `pub(crate) const`) ; un corps trop gros rend `SystemOneError::InvalidResponse("réponse trop volumineuse")` (message fixe, aucun contenu du corps). Le corps d'erreur reste lu par `read_error_body` (déjà sonde de 4 Kio puis 512 caractères) : il est remplacé par `crate::http_body::read_text_truncated(response, ERROR_BODY_PROBE_BYTES)` suivi de la coupe à `ERROR_BODY_MAX_CHARS`, sans changer le résultat observable.
 
 Must not:
   Réessayer, mettre en cache, ou suivre une redirection vers un autre hôte que `base_url`
@@ -88,6 +89,8 @@ Tasks:
     Validé 2026-10-13 (validator) : neuf `Scenario` verts (2 unitaires, 7 intégration sur 127.0.0.1:0), plus `401`/`500`
     et l'URL avec/sans `/` final ; clippy `systemone` sans écart. La clé Bearer vit dans les en-têtes par défaut du
     `reqwest::Client` (marqués sensibles), pas dans un champ du struct : observable identique, aucune clé dans `Debug`.
+
+  [x] audit-5b Plafonner la lecture du corps System One : test d'abord (corps de succès de 5 Mio refusé en `InvalidResponse` à message fixe ; corps d'erreur inchangé), puis ./client.rs. Après ./../http_body.sdd. — Validé 2026-12-21 (validator Sonnet PASS, batterie de lot : cinq profils, hack, tree, lint, bancs PostgreSQL)
 
 Done when:
   Les `Scenario` ont chacun un test nommé vert, sous `systemone` seul et sous `--all-features` ;
@@ -139,3 +142,8 @@ Scenario: la clé n'apparaît jamais dans Debug
   Given `SystemOneConfig { api_key: Some("secret"), .. }`
   When `format!("{config:?}")` est évalué
   Then la chaîne ne contient pas `secret` mais contient `<redacted>`
+
+Scenario: un corps de succès System One trop gros est refusé (audit-5b)
+  Given un serveur factice qui répond `200` avec un corps de 5 Mio
+  When le client lit la réponse
+  Then `Err(SystemOneError::InvalidResponse("réponse trop volumineuse"))` est rendu et le message ne contient aucun octet du corps

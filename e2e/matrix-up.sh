@@ -8,6 +8,13 @@ PG_PORT=${PG_PORT:-55432} PALPO_PORT=${PALPO_PORT:-58008} MAS_PORT=${MAS_PORT:-5
 PG_IMAGE=docker.io/pgvector/pgvector:pg17
 PALPO_IMAGE=ghcr.io/palpo-im/palpo:v0.4.0
 MAS_IMAGE=ghcr.io/element-hq/matrix-authentication-service:1.26.0
+# Audit 2026-12-18, constat 6 : aucun secret lisible par les autres utilisateurs. Les fichiers lus par
+# les conteneurs restent lisibles de leur uid (inconnu : rootless ou non) ; la protection est le
+# répertoire parent en 700, qu'aucun autre utilisateur ne traverse.
+umask 077
+mkdir -p "$WORK"
+chmod 700 "$WORK"
+[ "$(stat -c %a "$WORK")" = 700 ] || { echo "$WORK doit être en mode 700" >&2; exit 1; }
 mkdir -p "$WORK/mas" "$WORK/palpo"
 rand() { openssl rand -hex 32; }
 PG_PASSWORD=$(rand); MATRIX_SECRET=$(rand)
@@ -59,7 +66,11 @@ introspection_endpoint = "http://127.0.0.1:$MAS_PORT/oauth2/introspect"
 TOML
 chmod -R a+rX "$WORK/palpo"
 
-$ENGINE run -d --name miryad-e2e-pg --network host -e POSTGRES_USER=miryad -e POSTGRES_PASSWORD="$PG_PASSWORD" -e POSTGRES_DB=miryad \
+# Secrets des conteneurs par --env-file en mode 600 (jamais par -e : visible dans /proc/<pid>/cmdline).
+printf 'POSTGRES_USER=miryad\nPOSTGRES_PASSWORD=%s\nPOSTGRES_DB=miryad\n' "$PG_PASSWORD" > "$WORK/pg.env"
+printf 'PALPO_DB__URL=postgres://miryad:%s@127.0.0.1:%s/palpo\nPALPO_ADMIN__MAS_SECRET=%s\n' "$PG_PASSWORD" "$PG_PORT" "$MATRIX_SECRET" > "$WORK/palpo.env"
+chmod 600 "$WORK/pg.env" "$WORK/palpo.env"
+$ENGINE run -d --name miryad-e2e-pg --network host --env-file "$WORK/pg.env" \
   $PG_IMAGE -c "port=$PG_PORT" -c listen_addresses=127.0.0.1 >/dev/null
 for i in $(seq 90); do $ENGINE exec miryad-e2e-pg pg_isready -h 127.0.0.1 -p $PG_PORT -U miryad -d miryad >/dev/null 2>&1 && break; sleep 1; done
 $ENGINE exec miryad-e2e-pg pg_isready -h 127.0.0.1 -p $PG_PORT -U miryad -d miryad >/dev/null
@@ -71,7 +82,7 @@ $ENGINE run -d --name miryad-e2e-mas --network host -v "$WORK/mas:/etc/mas/encry
 for i in $(seq 60); do curl -fs "http://127.0.0.1:$MAS_HEALTH_PORT/health" >/dev/null && break; sleep 1; done
 curl -fs "http://127.0.0.1:$MAS_HEALTH_PORT/health" >/dev/null
 $ENGINE run -d --name miryad-e2e-palpo --network host -v "$WORK/palpo/palpo.toml:/var/palpo/palpo.toml:ro" \
-  -e PALPO_DB__URL="postgres://miryad:$PG_PASSWORD@127.0.0.1:$PG_PORT/palpo" -e PALPO_ADMIN__MAS_SECRET="$MATRIX_SECRET" $PALPO_IMAGE >/dev/null
+  --env-file "$WORK/palpo.env" $PALPO_IMAGE >/dev/null
 for i in $(seq 60); do curl -fs "http://127.0.0.1:$PALPO_PORT/_matrix/client/versions" >/dev/null && break; sleep 1; done
 curl -fs "http://127.0.0.1:$PALPO_PORT/_matrix/client/versions" >/dev/null
 

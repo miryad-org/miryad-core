@@ -74,6 +74,12 @@ pub enum WorkflowError {
         /// Limite de durée du script, en secondes.
         seconds: u64,
     },
+    /// `MRD-WORKFLOW-010` — `ResponseTooLarge` : réponse de Restate dépassant
+    /// `RESTATE_MAX_BODY_BYTES` (./client.sdd) ; message fixe, aucun contenu de la réponse
+    /// (amendement audit-5d, 2026-12-21). Rejet déterministe non retentable, classé comme
+    /// `Serialization` par les appelants.
+    #[error("MRD-WORKFLOW-010: restate response too large")]
+    ResponseTooLarge,
 }
 
 /// Budget de la `Display` de `RestateRejected` : 1 KiB de corps, coupe sur une frontière de
@@ -438,6 +444,22 @@ mod tests {
         assert_eq!(
             WorkflowError::ScriptTimeout { seconds: 30 }.to_string(),
             "MRD-WORKFLOW-009: script exceeded its time limit of 30s"
+        );
+    }
+
+    /// Scenario « `ResponseTooLarge` a son code et un message fixe » (audit-5d) : variante
+    /// unitaire, `Display` exacte `MRD-WORKFLOW-010: restate response too large` — aucun contenu
+    /// de la réponse dans le message, formattée aussi par `Debug` sans surprise. Construite
+    /// exclusivement par ./client.rs quand une réponse dépasse `RESTATE_MAX_BODY_BYTES` ; ce
+    /// test ne verrouille que le rendu.
+    #[test]
+    fn response_too_large_rend_le_code_mrd_workflow_010() {
+        let err = WorkflowError::ResponseTooLarge;
+        assert_eq!(err.to_string(), "MRD-WORKFLOW-010: restate response too large");
+        let rendered_debug = format!("{err:?}");
+        assert!(
+            rendered_debug.contains("ResponseTooLarge"),
+            "le rendu Debug doit nommer la variante : {rendered_debug}"
         );
     }
 }

@@ -109,6 +109,7 @@ Must:
 
   **Amendement #148** : le `context` des nouvelles fonctions est une valeur JSON opaque transportée dans @RunInput, jamais lue par les steps ; `None` omet la clé, `Some(@serde_json::Value::Null)` l'écrit `null`. Les fonctions existantes et leurs appels existants ne changent pas la requête.
   **Amendement #145** : `trigger_run_keyed_with_context` devient `pub` (l'hôte qui lance lui-même les runs d'une liaison de données par `RunLauncher`, ./../triggers/launcher.sdd, doit transmettre la clé de run déterministe telle quelle à l'ingress) et `KeyedRun` devient `pub struct KeyedRun { pub handle: RunHandle, pub already_accepted: bool }` (`Debug` manuel conservé) ; l'un et l'autre sont ré-exportés à plat par ./mod.rs. `trigger_run_keyed` (sans context) reste `pub(crate)`.
+  **Amendement audit 2026-12-18, constat 5 (arbitré 2026-12-21)** : toutes les lectures de corps de ce fichier passent par `crate::http_body` : les corps de succès (`IngressSendResponse`, états, journaux, listes) par `buffer_capped(response, RESTATE_MAX_BODY_BYTES)` (./../http_body.sdd) avec `RESTATE_MAX_BODY_BYTES = 8_388_608` (8 Mio, `pub(crate) const`), **puis le décodage existant** (`.json()` etc., erreurs `reqwest::Error` inchangées, `Serialization` pour un décodage raté) — un corps trop gros (`BodyError::TooLarge`) rend `WorkflowError::ResponseTooLarge` (`MRD-WORKFLOW-010`, ./error.sdd, message fixe) et une erreur de lecture (`BodyError::Transport`) passe par `classify_transport_error` ; les corps d'erreur (`RestateRejected { body }`) par `read_text_truncated(response, RESTATE_ERROR_BODY_BYTES)` avec `RESTATE_ERROR_BODY_BYTES = 4_096` : le corps est **tronqué avant d'être stocké** dans la variante, pas seulement au rendu `Display` (`./error.sdd` garde sa troncature d'affichage).
 
 Must not:
   Attendre la complétion d'un run dans @client::trigger_run. (Amendement du 2026-11-16 : la lecture de statut,
@@ -359,7 +360,9 @@ Tasks:
   [x] #148 Ajouter les fonctions additives avec context au client de lancement : convertir les Scenarios en tests nommés d'abord, puis implémenter le minimum dans ./client.rs sans changer les signatures existantes.
     Validé 2026-12-21 (validator Sonnet PASS : trois fonctions avec context, un test par Scenario ; banc Restate non joué))
 
-  [ ] #145 Rendre `trigger_run_keyed_with_context` et `KeyedRun` publics : test d'abord (chemin plat `miryad_core::workflow::{trigger_run_keyed_with_context, KeyedRun}` en tests/workflow_flat_paths.rs), puis ./client.rs (visibilité, champs publics, retrait des `allow` devenus inutiles) et ./mod.rs. Après la case #148 de ce fichier.
+  [x] #145 Rendre `trigger_run_keyed_with_context` et `KeyedRun` publics : test d'abord (chemin plat `miryad_core::workflow::{trigger_run_keyed_with_context, KeyedRun}` en tests/workflow_flat_paths.rs), puis ./client.rs (visibilité, champs publics, retrait des `allow` devenus inutiles) et ./mod.rs. Après la case #148 de ce fichier. — Validé 2026-12-21 (validator Sonnet PASS, batterie de lot : cinq profils, hack, tree, lint, bancs PostgreSQL)
+
+  [x] audit-5d Plafonner les corps Restate : tests d'abord (corps d'erreur de 100 Kio : la variante `RestateRejected` en porte au plus 4 096 octets ; corps de succès de 9 Mio : `ResponseTooLarge`), puis ./client.rs (toutes les occurrences de `.text()`, `.json()` et `.bytes()` des réponses). Après ./../http_body.sdd et les cases #148/#145 de ce fichier. — Validé 2026-12-21 (validator Sonnet PASS, batterie de lot : cinq profils, hack, tree, lint, bancs PostgreSQL)
 
 Done when:
   Les `Scenario` ont chacun un test nommé distinct et vert, sur la feature `workflow`.
@@ -510,3 +513,13 @@ Scenario: trigger_run_keyed_with_context conserve la clé et le context (issue #
   Given un ingress factice, `run_key = "liaison-42"`, `workflow = Some("deploy")` et `context = Some(@serde_json::Value::Null)`
   When `trigger_run_keyed_with_context` est appelée
   Then l'URL porte `liaison-42` et le corps porte `"workflow":"deploy"` et `"context":null`
+
+Scenario: le corps d'erreur Restate est tronqué avant stockage (audit-5d)
+  Given un ingress factice qui répond `500` avec un corps de 100 Kio
+  When `trigger_run` est appelée
+  Then `Err(WorkflowError::RestateRejected { body, .. })` porte un `body` d'au plus 4 096 octets
+
+Scenario: un corps de succès Restate trop gros est refusé (audit-5d)
+  Given un ingress factice qui répond `200` avec un corps de 9 Mio
+  When `trigger_run` est appelée
+  Then `Err(WorkflowError::ResponseTooLarge)` est rendu

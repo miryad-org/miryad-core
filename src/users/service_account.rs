@@ -38,6 +38,11 @@ use crate::users::user::resolve_user;
 ///
 /// # Errors
 ///
+/// Garde de tête (amendement audit-1, complément 2026-12-21) : un `subject` ou un `token` blanc
+/// (`trim().is_empty()`) est refusé avant toute écriture — `AuthError::InvalidToken`
+/// (`MRD-AUTH-014`) pour un `token` blanc, l'erreur de `resolve_user` (`DbErr::Custom`,
+/// encapsulée en `AuthError::Database`) pour un `subject` blanc ; seul `token_name` reste libre.
+///
 /// `AuthError` (arbitré 2026-09-29) — aucun code `MRD-*` inventé ici, la fonction ne fait que
 /// propager :
 /// - tout `sea_orm::DbErr` des trois étapes (lecture d'audit, `resolve_user`,
@@ -56,6 +61,22 @@ pub async fn ensure_service_account(
     expires_at: Option<DateTimeUtc>,
     pepper: &str,
 ) -> Result<(), AuthError> {
+    // Garde de tête (amendement audit-1, complément 2026-12-21) : un `subject` ou un `token`
+    // blanc (`trim().is_empty()`) est refusé avant toute écriture — ni `resolve_user`, ni
+    // `sync_group_memberships`, ni `ensure_token` n'est atteint. Le `token` blanc rend
+    // `AuthError::InvalidToken` (`MRD-AUTH-014`) ; le `subject` blanc rend l'erreur de
+    // `resolve_user` (même `DbErr::Custom`, charge utile de ./user.rs, traversé par le `From`
+    // en `AuthError::Database`). Seul `token_name` reste libre (vide admis).
+    if subject.trim().is_empty() {
+        return Err(sea_orm::DbErr::Custom(
+            "subject vide ou blanc : ne désigne aucun utilisateur".to_string(),
+        )
+        .into());
+    }
+    if token.trim().is_empty() {
+        return Err(AuthError::InvalidToken);
+    }
+
     // Sonde d'audit (trace à la création, arbitré 2026-09-29) : lecture préalable pure qui sert
     // uniquement à savoir si cet appel crée le compte — le get-or-create reste la prérogative
     // de `resolve_user`, rien n'est ici réimplémenté. Sous course de deux premières répliques,
@@ -508,23 +529,111 @@ mod tests {
         );
     }
 
-    /// `Scenario` : « `subject` et `token_name` vides acceptés verbatim, sans garde de format »
-    /// — verrouille aussi la tâche « Espace des `subject` à la charge de l'appelant » : la crate
-    /// ne normalise rien.
+    /// `Scenario` (audit-1, amendement 2026-12-18, arbitréd 2026-12-21) : « un subject blanc ou
+    /// un token blanc est refusé, un `token_name` vide est admis ». Réécrit
+    /// `empty_subject_and_name_are_provisioned_verbatim` — l'ancien contrat (« `subject` et
+    /// `token_name` vides acceptés verbatim ») est remplacé par l'amendement : seul `token_name`
+    /// reste libre (vide admis).
     #[tokio::test]
-    async fn empty_subject_and_name_are_provisioned_verbatim() {
+    async fn blank_subject_or_blank_token_is_refused_empty_token_name_is_admitted() {
         let db = test_db().await;
-        ensure_service_account(&db, "", "court", "", &[], None, PEPPER)
-            .await
-            .expect("vide et hors format sont des entrées contractuelles, telles quelles");
 
-        let principal = validate_token(&db, "court", PEPPER)
+        // 1. Subject blanc : refusé par la garde de tête d'`ensure_service_account` avec la même
+        // erreur que `resolve_user` (`DbErr::Custom`, encapsulé dans `AuthError::Database` par le
+        // `From`) — ni ligne utilisateur, ni appartenance, ni ligne de token.
+        let blank_subject = ensure_service_account(&db, "", "secret", "n", &[], None, PEPPER).await;
+        let err = blank_subject.expect_err("un subject blanc doit être refusé");
+        assert!(
+            err.to_string().contains("subject vide ou blanc"),
+            "le `DbErr` nu de `resolve_user` est encapsulé dans `Database` (`MRD-AUTH-016`), \
+             la charge utile est préservée : {err}"
+        );
+        assert!(
+            matches!(err, AuthError::Database(sea_orm::DbErr::Custom(_))),
+            "l'erreur de `resolve_user` traverse le `From` telle quelle, non aplatie dans une \
+             autre variante : {err:?}"
+        );
+        assert!(
+            UserEntity::find()
+                .all(&db)
+                .await
+                .expect("query succeeds")
+                .is_empty(),
+            "aucune ligne utilisateur n'a été écrite"
+        );
+        assert!(
+            MembershipEntity::find()
+                .all(&db)
+                .await
+                .expect("query succeeds")
+                .is_empty(),
+            "aucune appartenance n'a été écrite"
+        );
+        assert!(
+            TokenEntity::find()
+                .all(&db)
+                .await
+                .expect("query succeeds")
+                .is_empty(),
+            "aucune ligne de token n'a été écrite"
+        );
+
+        // 2. Token blanc : refusé par la garde de tête d'`ensure_service_account`
+        // (`AuthError::InvalidToken`, `MRD-AUTH-014`) — complément audit-1 (2026-12-21) : la
+        // garde précède `resolve_user` et `sync_group_memberships`, donc l'appel refusé ne
+        // laisse ni ligne `miryad_users`, ni appartenance (même `admin`), ni ligne de token.
+        let blank_token = ensure_service_account(&db, "svc", "", "n", &[], None, PEPPER).await;
+        assert!(
+            matches!(blank_token, Err(AuthError::InvalidToken)),
+            "un token blanc doit être refusé en `InvalidToken` (`MRD-AUTH-014`) : \
+             {blank_token:?}"
+        );
+        assert!(
+            UserEntity::find()
+                .all(&db)
+                .await
+                .expect("query succeeds")
+                .is_empty(),
+            "la garde de tête précède `resolve_user` : aucune ligne utilisateur n'a été écrite \
+             après un token blanc"
+        );
+        assert!(
+            MembershipEntity::find()
+                .all(&db)
+                .await
+                .expect("query succeeds")
+                .is_empty(),
+            "la garde de tête précède `sync_group_memberships` : aucune appartenance n'a été \
+             écrite après un token blanc"
+        );
+        assert!(
+            TokenEntity::find()
+                .all(&db)
+                .await
+                .expect("query succeeds")
+                .is_empty(),
+            "le secret blanc n'a été écrit nulle part dans `miryad_api_tokens`"
+        );
+
+        // 3. `token_name` vide : admis tel quel — le provisionnement réussit, `validate_token`
+        // rend le principal `svc`, et le nom vide est écrit verbatim dans `name`.
+        ensure_service_account(&db, "svc", "secret", "", &[], None, PEPPER)
+            .await
+            .expect("un `token_name` vide est une entrée contractuelle, telle quelle");
+        let principal = validate_token(&db, "secret", PEPPER)
             .await
             .expect("token authenticates");
-        assert_eq!(principal.subject, "");
+        assert_eq!(
+            principal.subject, "svc",
+            "`validate_token` rend le principal `svc`"
+        );
 
         let rows = TokenEntity::find().all(&db).await.expect("query succeeds");
-        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows.len(),
+            1,
+            "exactement une ligne de token pour le troisième appel"
+        );
         assert_eq!(rows[0].name, "", "`token_name` vide écrit verbatim dans `name`");
     }
 
