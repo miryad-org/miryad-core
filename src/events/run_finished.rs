@@ -5,9 +5,10 @@
 //! déclenché : la clé de déduplication `run-finished:{run_key}` neutralise tout rejeu, et
 //! l'audience [`RunAudience`] ne retient que l'utilisateur dont le `subject` est le `trigger`
 //! de la charge utile — personne sinon, et jamais un compte créé (`Must not`). La couture
-//! [`emit_run_finished_avec`] prend la configuration en paramètre, comme les modules à
-//! cellule du crate : son comportement est une fonction de ses paramètres seuls, la cellule
-//! `OnceLock` de `./config.rs` n'intervient que dans [`emit_run_finished`].
+//! [`emit_run_finished_avec`] et [`emit_run_finished_with_context_avec`] prennent la configuration
+//! en paramètre, comme les modules à cellule du crate : leur comportement est une fonction de leurs
+//! paramètres seuls, la cellule `OnceLock` de `./config.rs` n'intervient que dans
+//! [`emit_run_finished`] et [`emit_run_finished_with_context`].
 
 use async_trait::async_trait;
 use sea_orm::ColumnTrait;
@@ -67,10 +68,46 @@ pub(crate) async fn emit_run_finished(
     succeeded: bool,
     trigger: Option<&str>,
 ) -> Result<(), EventsFailure> {
-    emit_run_finished_avec(current().ok(), run_key, workflow, succeeded, trigger).await
+    emit_run_finished_with_context(run_key, workflow, succeeded, trigger, None).await
 }
 
-/// Le corps d'[`emit_run_finished`], configuration en paramètre (couture interne, même
+/// Émet l'événement sous une configuration en paramètre, sans context (`Exposes` de
+/// `./run_finished.sdd`). La charge utile de base et les rejets de validation restent inchangés.
+///
+/// # Errors
+///
+/// [`EventsFailure::Db`] seulement : les rejets de validation du journal sont absorbés ici.
+// ./run_finished.sdd Exposes : couture de test à configuration en paramètre, sans appelant de production après #148.
+#[allow(dead_code)]
+pub(crate) async fn emit_run_finished_avec(
+    config: Option<&EventsConfig>,
+    run_key: &str,
+    workflow: Option<&str>,
+    succeeded: bool,
+    trigger: Option<&str>,
+) -> Result<(), EventsFailure> {
+    emit_run_finished_with_context_avec(config, run_key, workflow, succeeded, trigger, None).await
+}
+
+/// Émet l'événement sous la configuration posée avec un context JSON facultatif
+/// (`./run_finished.sdd`, `Exposes` et `Must`) : `Some`, y compris `Value::Null`, ajoute la clé
+/// `context`; `None` omet la clé. Le context ne change ni la portée ni l'audience et n'est jamais
+/// tracé.
+///
+/// # Errors
+///
+/// [`EventsFailure::Db`] seulement : les rejets de validation du journal sont absorbés ici.
+pub(crate) async fn emit_run_finished_with_context(
+    run_key: &str,
+    workflow: Option<&str>,
+    succeeded: bool,
+    trigger: Option<&str>,
+    context: Option<&serde_json::Value>,
+) -> Result<(), EventsFailure> {
+    emit_run_finished_with_context_avec(current().ok(), run_key, workflow, succeeded, trigger, context).await
+}
+
+/// Le corps d'[`emit_run_finished_with_context`], configuration en paramètre (couture interne, même
 /// patron que `lancer_pour_evenement` de `/src/triggers/consumer.rs`) : `None` (configuration
 /// absente ou non posée) ou configuration sans `with_run_events` → `Ok(())` sans écriture,
 /// trace `debug` (`Must`). Sinon, une écriture à la clé `run-finished:{run_key}` (une seule
@@ -87,12 +124,13 @@ pub(crate) async fn emit_run_finished(
 /// # Errors
 ///
 /// [`EventsFailure::Db`] seulement : les rejets de validation du journal sont absorbés ici.
-pub(crate) async fn emit_run_finished_avec(
+pub(crate) async fn emit_run_finished_with_context_avec(
     config: Option<&EventsConfig>,
     run_key: &str,
     workflow: Option<&str>,
     succeeded: bool,
     trigger: Option<&str>,
+    context: Option<&serde_json::Value>,
 ) -> Result<(), EventsFailure> {
     // La porte du `Must` : pas de configuration, ou configuration sans `with_run_events` →
     // `Ok(())` sans écriture, trace `debug`. Les deux cas se ressemblent, la trace aussi.
@@ -106,14 +144,18 @@ pub(crate) async fn emit_run_finished_avec(
     };
     let outcome = if succeeded { "succeeded" } else { "failed" };
     let scope = format!("workflow/{}/{outcome}", workflow.unwrap_or("-"));
-    // La charge utile du `Must` : rien de plus — aucune sortie, aucune variable, aucun
-    // message d'erreur du run (`Must not` : rien à journaliser non plus).
-    let payload = serde_json::json!({
+    // La charge utile de base du `Must` : aucune sortie, aucune variable, aucun message
+    // d'erreur du run. Le context est ajouté seulement pour `Some`, y compris `Value::Null`;
+    // `None` laisse exactement les quatre champs de base (`Must not` : rien à journaliser).
+    let mut payload = serde_json::json!({
         "run_key": run_key,
         "workflow": workflow,
         "outcome": outcome,
         "trigger": trigger,
     });
+    if let (Some(context), serde_json::Value::Object(object)) = (context, &mut payload) {
+        object.insert("context".to_owned(), (*context).clone());
+    }
     let event = NewEvent {
         kind: RUN_FINISHED_KIND.to_owned(),
         scope,
@@ -142,6 +184,7 @@ mod tests {
     use super::RUN_FINISHED_KIND;
     use super::RunAudience;
     use super::emit_run_finished_avec;
+    use super::emit_run_finished_with_context_avec;
     use crate::events::audience::Audience;
     use crate::events::config::EventKinds;
     use crate::events::config::EventLimits;
@@ -193,6 +236,24 @@ mod tests {
             .flat_map(Transaction::statements)
             .map(ToString::to_string)
             .collect()
+    }
+
+    /// L'unique énoncé d'écriture d'un scénario, pour assert la charge utile exacte.
+    fn une_ecriture(db: DatabaseConnection) -> String {
+        let statements = enonces(db);
+        assert_eq!(statements.len(), 1, "une seule écriture : {statements:?}");
+        statements.into_iter().next().expect("une écriture attendue")
+    }
+
+    /// La charge utile sérialisée doit apparaître comme un objet JSON complet, sans champ
+    /// supplémentaire (`Scenario` #148).
+    fn assert_charge_utile_exacte(sql: &str, attendue: &serde_json::Value) {
+        let sérialisée =
+            serde_json::to_string(attendue).expect("la charge utile de fixture est sérialisable");
+        assert!(
+            sql.contains(&sérialisée),
+            "la charge utile doit être exactement {sérialisée} : {sql}"
+        );
     }
 
     // ── Capture des traces (patron de `src/triggers/consumer.rs`) ──
@@ -551,5 +612,109 @@ mod tests {
                 panic!("une panne d'écriture doit être rendue par `EventsFailure::Db`, rendu : {other:?}")
             }
         }
+    }
+
+    /// Scenario « le context JSON est ajouté à la charge utile (issue #148) » : la couture à
+    /// configuration en paramètre reçoit `Some({"project": "p1"})`; les quatre champs de base
+    /// et le context forment l'objet JSON exact, sans autre champ.
+    #[tokio::test]
+    async fn scenario_le_context_json_est_ajoute_a_la_charge_utile() {
+        let db = MockDatabase::new(DbBackend::Postgres)
+            .append_query_results([[ligne_mock("run-finished:k1", "workflow/deploy/succeeded")]])
+            .into_connection();
+        let config = config_runs(db.clone());
+        let context = json!({"project": "p1"});
+        let rendu = emit_run_finished_with_context_avec(
+            Some(&config),
+            "k1",
+            Some("deploy"),
+            true,
+            Some("s-ana"),
+            Some(&context),
+        )
+        .await;
+        rendu.expect("le context JSON doit être accepté par l'émission");
+        let sql = une_ecriture(db);
+        assert_charge_utile_exacte(
+            &sql,
+            &json!({
+                "run_key": "k1",
+                "workflow": "deploy",
+                "outcome": "succeeded",
+                "trigger": "s-ana",
+                "context": {"project": "p1"},
+            }),
+        );
+        assert!(
+            sql.contains("'workflow/deploy/succeeded'"),
+            "le context ne change pas la portée : {sql}"
+        );
+    }
+
+    /// Scenario « l'absence de context omet la clé (issue #148) » : `None` conserve exactement
+    /// les quatre champs de base et n'introduit aucune clé `context`.
+    #[tokio::test]
+    async fn scenario_l_absence_de_context_omet_la_cle() {
+        let db = MockDatabase::new(DbBackend::Postgres)
+            .append_query_results([[ligne_mock("run-finished:k2", "workflow/deploy/succeeded")]])
+            .into_connection();
+        let config = config_runs(db.clone());
+        let rendu = emit_run_finished_with_context_avec(
+            Some(&config),
+            "k2",
+            Some("deploy"),
+            true,
+            Some("s-ana"),
+            None,
+        )
+        .await;
+        rendu.expect("l'absence de context doit être acceptée par l'émission");
+        let sql = une_ecriture(db);
+        assert_charge_utile_exacte(
+            &sql,
+            &json!({
+                "run_key": "k2",
+                "workflow": "deploy",
+                "outcome": "succeeded",
+                "trigger": "s-ana",
+            }),
+        );
+        assert!(!sql.contains("\"context\""), "None omet la clé context : {sql}");
+    }
+
+    /// Scenario « un context JSON null est distingué de l'absence (issue #148) » : `Some(null)`
+    /// ajoute la clé `context` avec la valeur JSON `null`, contrairement à `None`.
+    #[tokio::test]
+    async fn scenario_un_context_json_null_est_distingue_de_l_absence() {
+        let db = MockDatabase::new(DbBackend::Postgres)
+            .append_query_results([[ligne_mock("run-finished:k3", "workflow/deploy/succeeded")]])
+            .into_connection();
+        let config = config_runs(db.clone());
+        let context = serde_json::Value::Null;
+        let rendu = emit_run_finished_with_context_avec(
+            Some(&config),
+            "k3",
+            Some("deploy"),
+            true,
+            Some("s-ana"),
+            Some(&context),
+        )
+        .await;
+        rendu.expect("un context JSON null doit être accepté par l'émission");
+        let sql = une_ecriture(db);
+        assert_charge_utile_exacte(
+            &sql,
+            &json!({
+                "run_key": "k3",
+                "workflow": "deploy",
+                "outcome": "succeeded",
+                "trigger": "s-ana",
+                "context": serde_json::Value::Null,
+            }),
+        );
+        assert!(
+            sql.contains("\"context\":null"),
+            "Some(Value::Null) doit être écrit comme `\"context\":null` : {sql}"
+        );
     }
 }

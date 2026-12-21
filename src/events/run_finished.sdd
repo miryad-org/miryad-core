@@ -16,18 +16,20 @@ Exposes:
   `RUN_FINISHED_KIND` — `pub const &str = "workflow.run.finished"`.
   `pub(crate) struct RunAudience` — implémente `Audience`.
   `pub(crate) async fn emit_run_finished(run_key: &str, workflow: Option<&str>, succeeded: bool, trigger: Option<&str>) -> Result<(), EventsFailure>`.
+  `pub(crate) async fn emit_run_finished_with_context(run_key: &str, workflow: Option<&str>, succeeded: bool, trigger: Option<&str>, context: Option<&@serde_json::Value>) -> Result<(), EventsFailure>`.
+  `pub(crate) async fn emit_run_finished_with_context_avec(config: Option<&EventsConfig>, run_key: &str, workflow: Option<&str>, succeeded: bool, trigger: Option<&str>, context: Option<&@serde_json::Value>) -> Result<(), EventsFailure>`.
   Couture `pub(crate)` prenant la configuration en paramètre (`Option<&EventsConfig>`), même protocole de test que les autres modules à cellule.
 
 Must:
   Sans configuration posée, ou sans `with_run_events` : `Ok(())` sans écriture, trace `debug`.
-  Émettre par `emit_once_avec` (configuration reçue, connexion `run_db`) avec la clé `run-finished:{run_key}`, le type `RUN_FINISHED_KIND`, la portée `workflow/{nom}/{succeeded|failed}` (`{nom}` = `workflow`, ou `-` quand il est absent) et la charge utile
-    `{"run_key": …, "workflow": <nom|null>, "outcome": "succeeded"|"failed", "trigger": <subject|null>}` : aucune sortie, aucune variable, aucun message d'erreur du run.
+  Émettre par `emit_once_avec` (configuration reçue, connexion `run_db`) avec la clé `run-finished:{run_key}`, le type `RUN_FINISHED_KIND`, la portée `workflow/{nom}/{succeeded|failed}` (`{nom}` = `workflow`, ou `-` quand il est absent) et la charge utile de base
+    `{"run_key": …, "workflow": <nom|null>, "outcome": "succeeded"|"failed", "trigger": <subject|null>}` : aucune sortie, aucune variable, aucun message d'erreur du run. Les fonctions `emit_run_finished_with_context` et `emit_run_finished_with_context_avec` ajoutent `"context": <valeur JSON>` uniquement quand `context` est `Some`, y compris `Some(Value::Null)` ; `None` omet la clé et les fonctions existantes conservent exactement la charge utile de base.
   Un rejet de validation (`EventsFailure::Invalid`) est **déterministe** : `tracing::warn!` (clé du run et code seulement) puis `Ok(())`, rien d'écrit. L'appelant retente indéfiniment toute erreur rendue (./../workflow/interpreter.sdd, étape 4) :
     le propager priverait le run de son résultat. Un `EventsFailure::Db` est rendu tel quel, pour être retenté.
-  `RunAudience` : l'utilisateur dont le `subject` vaut le `trigger` de la charge utile ; personne si `trigger` est absent, nul, vaut `SYSTEM_SUBJECT` ou ne désigne aucun compte.
+  `RunAudience` : l'utilisateur dont le `subject` vaut le `trigger` de la charge utile ; personne si `trigger` est absent, nul, vaut `SYSTEM_SUBJECT` ou ne désigne aucun compte. `context` ne change ni la portée ni l'audience.
 
 Must not:
-  Créer un utilisateur. Journaliser la charge utile. Écrire dans `miryad_events` autrement que par `emit_once_avec`.
+  Créer un utilisateur. Journaliser la charge utile ou le `context`. Écrire dans `miryad_events` autrement que par `emit_once_avec`.
 
 Returns:
   `Ok(())` quand l'événement est écrit, déjà écrit, rejeté par la validation, ou l'émission désactivée.
@@ -51,6 +53,9 @@ Tasks:
     Validé 2026-11-27 (synthèse validator PASS : reproduction SQL retirée de la couture qui appelle @emit_once_avec ; validations 003/004/004 absorbées avec warn clé+code sans charge utile, @Db rendu ; @emit_once = @current() + appel, corps identique, tests intacts ; une seule écriture dédupliquée du journal ; batterie ciblée events/défaut/--all-features + clippy `-D warnings` + fmt + specdd lint verts).
       [?] Le validator : le test du `Scenario` « une panne de base est rendue » était **vert d'emblée**, avant toute implémentation — la couture actuelle rendait déjà `EventsFailure::Db` sur `DbErr` nu ; seule la voie d'écriture change (l'énoncé reproduit cède la place à `emit_once_avec`). Le test est donc un verrou de non-régression du refactor, pas un rouge. Le `Scenario` « un rejet de validation ne bloque pas le run » était bien rouge (écriture sans validation : le `MockDatabase` rend `query_results buffer is empty` sur l'`INSERT` indu). Confirmé : le rouge du premier test échouait au cas (a), les cas (b) et (c) derrière lui n'avaient pas été atteints avant implémentation.
       Ratifié 2026-11-27 (développeur principal) : verrou de non-régression conservé tel quel.
+
+  [x] #148 Ajouter les fonctions additives avec context à l’émetteur de fin de run : convertir les Scenarios en tests nommés d’abord, puis implémenter le minimum dans ./run_finished.rs sans changer les signatures existantes.
+    Validé 2026-12-21 (synthèse Claude PASS : trois Scenarios #148 verts, tests complet/défaut/events, clippy correspondants, fmt et specdd lint ; batterie complète du lot restante).
 
 Done when:
   Les `Scenario` sont verts sur `events` et `--all-features` ; la spec est relue et approuvée avant ./run_finished.rs.
@@ -84,4 +89,19 @@ Scenario: une panne de base est rendue
   Given la configuration à événements de run et une base dont l'écriture échoue
   When l'émission est demandée
   Then `EventsFailure::Db`
+
+Scenario: le context JSON est ajouté à la charge utile (issue #148)
+  Given la configuration à événements de run, le run `k1` du workflow `deploy`, le trigger `s-ana`, et `context = Some({"project": "p1"})`
+  When `emit_run_finished_with_context` est appelée
+  Then la charge utile porte les quatre champs de base et `"context": {"project": "p1"}`, sans autre champ
+
+Scenario: l'absence de context omet la clé (issue #148)
+  Given la configuration à événements de run et `context = None`
+  When `emit_run_finished_with_context` est appelée
+  Then la charge utile est exactement celle des quatre champs de base, sans clé `context`
+
+Scenario: un context JSON null est distingué de l’absence (issue #148)
+  Given la configuration à événements de run et `context = Some(@serde_json::Value::Null)`
+  When `emit_run_finished_with_context` est appelée
+  Then la charge utile contient `"context": null`"
 
