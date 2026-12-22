@@ -3,6 +3,30 @@
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/). L'API reste
 instable avant `1.0` : un changement de version mineure peut être cassant.
 
+## [0.7.0] — 2026-12-22
+
+Verrou de migration, lanceur de runs, mémoire lymaille par utilisateur, événements de raisonnement (`lymaille` 0.7.3) et durcissement issu de l'audit.
+
+### Ruptures
+
+- **`lymaille`, `SessionEventKind`** : quatre variantes neuves (`ReasoningDelta`, `TurnStats`, `ContextUsage`, `ContextCompacted`). Un `match` sans bras `_` doit les traiter.
+- **`WorkflowError::ResponseTooLarge`** (`MRD-WORKFLOW-010`) et **`MRD-AUTH-014`** (jeton ou sujet vide) : variantes neuves d'enums exhaustifs.
+- **`LymailleHost::shared_memory_reference`** : méthode neuve, avec une implémentation par défaut (`Ok(None)`), sans effet pour un hôte existant.
+- Le raisonnement est activé par défaut (plafond `262 144` caractères, configurable par l'hôte).
+
+### Ajouts
+
+- **#142** : `up_locked`, la montée de migration prend un verrou consultatif PostgreSQL (délai 300 s) ; deux réplicas sur une base vierge ne se disputent plus la table de suivi.
+- **#145** : trait `RunLauncher` (`triggers`), couture par laquelle l'hôte lance les runs déclenchés (événement ou créneau planifié), avec `LaunchOutcome` et `LaunchError::{Retryable, Permanent}`.
+- **#144** : source et résultat expurgés des scripts dans l'historique (`?scripts=true`).
+- **#146** : mémoire lymaille par utilisateur ; le niveau partagé est monté par la référence que fournit l'hôte, lecture et suppression REST (`/api/v1/lymaille/memories`) et fonctions Rust. Aucune mémoire n'est partagée entre utilisateurs.
+- **#148** : `context` JSON opaque porté de `RunInput` à `workflow.run.finished`.
+
+### Sécurité
+
+- Jetons et sujets vides refusés ; verrou par utilisateur lors de la réconciliation des groupes ; `Debug` expurgés des types portant des secrets.
+- Corps HTTP bornés (OIDC, SystemOne, Matrix, Restate) ; découverte Matrix durcie ; secrets des bancs e2e en permissions restreintes.
+
 ## [0.6.0] — 2026-12-16
 
 Correctifs et ouvertures demandés par les hôtes, durcissement des steps `rhai`, erreurs Matrix exploitables, montée des dépendances, et les
