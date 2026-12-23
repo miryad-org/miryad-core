@@ -24,6 +24,8 @@ Exposes:
   `pub fn configure_reasoning(cap_chars: Option<u64>) -> Result<(), LymailleError>` — pose **une fois** le plafond par défaut du processus : `Some(n)` (y compris `Some(0)`, qui n'émet rien) ou `None` (aucun défaut : seuls les profils qui portent leur propre réglage émettent). Second appel : `Err(LymailleError::Config("reasoning default already configured"))` sans changement (même doctrine que `triggers::configure`).
   `pub(crate) fn apply_default(stored: &serde_json::Value, profile: ModelProfile) -> ModelProfile` — `stored` est le JSON **stocké** du profil, tel que lu en base **avant** désérialisation (lymaille 0.7.3 n'expose pas `reasoning_events()` sur `ModelProfile`, seulement sur `ResolvedProfile` : la présence du réglage se lit donc dans le JSON stocké). Si `stored` porte une clé `reasoning_events` non nulle, le profil est rendu tel quel ; sinon, si le défaut effectif est `Some(cap)`, le profil `.with_reasoning_events(cap)` ; si le défaut effectif est `None`, le profil tel quel. Le défaut effectif, **sans** `configure_reasoning`, est `Some(DEFAULT_REASONING_CAP_CHARS)`. Une variante interne `apply_default_avec(stored, profile, defaut: Option<u64>)` permet de tester sans l'état du processus.
 
+  `pub(crate) fn effective_default() -> Option<u64>` — le défaut effectif du processus ; consommé aussi par ./http/routes.sdd (rendu de l'historique, 2026-12-23).
+
 Must:
   `apply_default` est pur (aucune E/S) ; ne modifie ni le nom, ni le fournisseur, ni aucun autre champ du profil. Ne persiste rien : le JSON stocké du profil reste inchangé, la valeur par défaut n'existe que dans le profil rendu au moteur.
   Un profil lu par la route REST des ressources (`../definitions/profile.rs`) n'est pas concerné : il rend le JSON stocké, sans le défaut.

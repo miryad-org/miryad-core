@@ -1,16 +1,16 @@
 Spec: memories — handlers JSON de la mémoire de l'utilisateur et de son niveau partagé
 
 Purpose:
-  Offrir au client d'une application hôte (widget de projet) la lecture et la suppression des `Memory` **de l'utilisateur authentifié** : son niveau utilisateur et son niveau partagé pour une
+  Offrir au client d'une application hôte (widget de projet) la lecture, la création, la modification et la suppression des `Memory` **de l'utilisateur authentifié** : son niveau utilisateur et son niveau partagé pour une
     référence donnée (chez l'hôte : un identifiant de projet). Issue #146 ; lève le « pas de route » d'`OI-8` du DSD `miryad-core/memoire-semantique` (arbitré le 2026-12-21). Le niveau partagé reste
     **par utilisateur** : la portée du store est (`subject`, `shared`, référence), un utilisateur ne lit ni ne supprime jamais la mémoire d'un autre (`lymaille` n'a aucune notion de projet partagé).
-    Les handlers ne sont qu'une façade de `../store/memory_user.rs` (`list_memories`, `read_memory`, `delete_memory`). Fichier neuf.
+    Les handlers ne sont qu'une façade de `../store/memory_user.rs` (`list_memories`, `read_memory`, `delete_memory`) pour la lecture et la suppression ; l'écriture passe par `SeaMemoryStore` (même portée `subject`). Fichier neuf.
 
 Owns:
   ./memories.rs
 
 Can modify:
-  ./mod.rs : les trois routes ci-dessous et le bloc `//!`/doc de `conversations_router` (liste des routes servies)
+  ./mod.rs : les cinq routes ci-dessous (et la borne de corps propre aux deux routes d'écriture, ./mod.sdd) et le bloc `//!`/doc de `conversations_router` (liste des routes servies)
 
 References:
   ../store/memory_user.sdd — `list_memories`, `read_memory`, `delete_memory` ; ./routes.sdd — modèle des handlers et de la traduction d'erreur ; ./mod.sdd — montage ;
@@ -21,12 +21,15 @@ Accepts:
     référence non blanche → `422`. Champ inconnu dans la query → `422`.
 
 Exposes:
-  `pub(super)` : `list_memories`, `read_memory`, `delete_memory` (handlers axum), consommés par ./mod.rs.
+  `pub(super)` : `list_memories`, `read_memory`, `create_memory`, `update_memory`, `delete_memory` (handlers axum), consommés par ./mod.rs.
 
 Returns:
   `GET /memories?level=&reference=` → `200` `{ "items": [ { "id", "title" } ] }` (ordre du store).
   `GET /memories/{id}?level=&reference=` → `200` `{ "id", "title", "body" }` ; absent → `404`.
   `DELETE /memories/{id}?level=&reference=` → `204` ; absent → `404`.
+  `POST /memories?level=&reference=` corps `{ id, title, body }` → `201` `{ id, title, body }` ; identifiant déjà pris dans la portée → `409` (`RestError::UniqueViolation`, `MRD-REST-007`).
+  `PUT /memories/{id}?level=&reference=` corps `{ title, body }` → `200` `{ id, title, body }` ; absent → `404` (jamais de création).
+  Bornes d'écriture (sinon `422`) : `id` 1 à 128 caractères, sans `/` ni blanc en tête ou en queue ; `title` non blanc, au plus 200 caractères ; `body` au plus 65536 caractères ; champ inconnu refusé. Les corps `MemoryCreate` et `MemoryUpdate` sont exportés en TypeScript comme les réponses.
 
 Raises:
   Traduction d'erreur de ./routes.sdd (`InvalidDefinition` → `422`, `Store` → `500` code `MRD-LYMAILLE-009`, message fixe sans contenu de Memory).
@@ -40,7 +43,7 @@ Must not:
   Accepter un `subject` de l'appelant ; rendre un `404` différent pour « absent » et « d'un autre » (impossible : seule la portée du principal est lue) ; monter ou lire le niveau session.
 
 Depends on:
-  ../store/memory_user.rs, ../error.rs, ../../rest/error.rs, ../../auth/principal.rs, @axum, @serde
+  ../store/memory_user.rs, `SeaMemoryStore` (écriture), ../error.rs, ../../rest/error.rs, ../../auth/principal.rs, @axum, @serde
 
 Tasks:
   [x] #146-e Tests d'abord (les Scenario ci-dessous, SQLite mémoire, `tower::ServiceExt::oneshot`), puis ./memories.rs et le montage de ./mod.rs. Après #146-d. — Validé 2026-12-22 (validator Sonnet PASS, batterie de lot sur cinq profils, hack, tree, lint)
@@ -53,12 +56,29 @@ Scenario: un utilisateur liste, lit et supprime sa mémoire utilisateur et son n
   When elle appelle `GET /memories?level=user`, `GET /memories?level=shared&reference=projet-1`, `GET /memories/s1?level=shared&reference=projet-1` puis `DELETE` du même chemin deux fois
   Then les listes portent respectivement `u1` et `s1`, la lecture rend `{id,title,body}`, `DELETE` rend `204` puis `404`
 
+Scenario: création puis modification
+  Given un utilisateur authentifié
+  When il `POST` `k` au niveau partagé, `POST` `k` à nouveau, `PUT` `k`, puis `PUT` `absent`
+  Then `201`, `409`, `200` avec le nouveau contenu relu, `404`
+
+Scenario: écriture hors bornes
+  Given un utilisateur authentifié
+  When il `POST` un titre blanc, un identifiant contenant `/`, un corps de 65537 caractères ou au niveau `session`
+  Then chaque appel rend `422` et rien n'est écrit
+
 Scenario: la mémoire d'un autre utilisateur est invisible
   Given `bob` avec une Memory partagée `s1` de référence `projet-1`
   When `alice` liste ce niveau et lit `s1`
   Then la liste est vide et la lecture rend `404`
 
+Scenario: un corps à la borne passe par le routeur monté
+  Given le routeur de `conversations_router`, pas un routeur de test sans ses couches
+  When il `POST` puis `PUT` un `body` de 65536 caractères accentués, puis un corps de requête de plus de 512 Ko
+  Then `201`, `200`, puis `422` ; les routes hors mémoire restent bornées à 64 Ko
+
 Scenario: paramètres invalides
   Given un utilisateur authentifié
   When il appelle `?level=session`, `?level=shared` sans référence, `?level=x`, sans `level`, ou avec un champ inconnu
   Then chaque appel rend `422` ; sans authentification, `401`
+  [x] Création et modification (2026-12-23, demande de l'hôte : CRUD complet) : tests d'abord (deux Scenarios), puis ./memories.rs et les routes de ./mod.rs (et son décompte de routes). La portée reste celle du `subject`. Version 0.8.0. — Validé 2026-12-23 (validator Sonnet PASS : cinq profils, hack, tree, lint).
+  [x] Borne de corps (2026-12-23, validation) : test d'abord (Scenario « un corps à la borne passe par le routeur monté »), puis la borne de ./mod.rs. — Validé 2026-12-23 (validator Sonnet PASS : cinq profils, hack, tree, lint).

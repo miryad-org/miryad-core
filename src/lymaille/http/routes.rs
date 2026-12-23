@@ -15,6 +15,7 @@ use zeroize::Zeroizing;
 use ::lymaille::DraftKind;
 use ::lymaille::Message;
 use ::lymaille::RHAI_PAD_TOOL;
+use ::lymaille::Reasoning;
 use ::lymaille::Redactor;
 use ::lymaille::ReviewState;
 use ::lymaille::ScriptInput;
@@ -42,6 +43,7 @@ use crate::lymaille::interactive::event::borne_script;
 use crate::lymaille::interactive::manager::ListedConversation;
 use crate::lymaille::interactive::manager::SessionHandle;
 use crate::lymaille::interactive::manager::SessionManager;
+use crate::lymaille::reasoning::effective_default;
 use crate::lymaille::store::LymailleStores;
 use crate::rest::error::RestError;
 
@@ -399,7 +401,7 @@ pub(super) async fn history(
     let session = parse_session(&id)?;
     let state = load_state(&auth.db, &principal.subject, &session).await?;
     let events = if include_scripts {
-        render_history_scripts(&state, &Redactor::new())
+        render_history_scripts(&state, &Redactor::new(), effective_default())
     } else {
         history_events(&state)
     };
@@ -478,38 +480,63 @@ async fn load_state(
 }
 
 /// Rendu de l'état persisté en événements du flux (DSD `DEC-30`, arbitrage historique complet du
-/// 2026-11-05 ; amendement du 2026-12-13, issue #122) : dans l'ordre de l'état, chaque
-/// `Message::User` rend `UserMessage { turn, text }` (il ouvre un tour), chaque `ToolCall` d'un
-/// message d'assistant rend `ToolCallSummary` (`has_result` = un `Message::ToolResult` de même
-/// `call_id` suit) — le texte d'un message d'assistant est rendu **avant** les `ToolCallSummary`
-/// de ce même message (ordre du streaming en direct). Dans un tour, le **dernier** texte
-/// d'assistant non vide rend `TurnEnded { outcome : valid }` et les textes précédents du même
-/// tour rendent `TextDelta`, chacun à l'instant de son message. Les teneurs (`text`, `response`)
-/// passent par le `Redactor` du chemin d'affichage ; ni arguments d'outil ni contenu de
-/// `ToolResult` ne sortent. `System` (prompt), `Boundary` et `Discarded` (réponse écartée,
-/// conservée pour audit seulement) ne sont jamais rendus et ne comptent pas comme tour. Chaque
-/// événement porte l'instant de son message (`Message::at()`) ; un message sans instant (état
-/// antérieur au format 1.2) garde l'instant de création de la session.
+/// 2026-11-05 ; amendement du 2026-12-13, issue #122 ; tâches « Raisonnement dans l'historique »
+/// et « Fin de tour » du 2026-12-23) : dans l'ordre de l'état, chaque `Message::User` rend
+/// `UserMessage { turn, text }` (il ouvre un tour) ; un raisonnement non vide d'un
+/// `Message::Assistant` rend `ReasoningDelta { turn, text }` **avant** le texte de son message et
+/// ses `ToolCallSummary`, expurgé, borné par tour au plafond **effectif** du processus
+/// (`reasoning::effective_default`, tâche « Plafond effectif » du 2026-12-23 ; `None` ou
+/// `Some(0)` ne rend aucun `reasoning_delta`) ; chaque `ToolCall` d'un message d'assistant rend
+/// `ToolCallSummary`
+/// (`has_result` = un `Message::ToolResult` de même `call_id` suit) — le texte d'un message
+/// d'assistant est rendu **avant** les `ToolCallSummary` de ce même message (ordre du streaming
+/// en direct). Dans un tour, le **dernier** texte d'assistant non vide ferme le tour : s'il est
+/// porté par un message sans appels, il rend `TurnEnded { outcome : valid, response }` ; s'il a
+/// des appels, il sort en `TextDelta` à sa place et le `TurnEnded { response : "" }` retenu est
+/// **toujours le dernier** événement du tour rendu (le client ne perd plus les appels au
+/// rechargement) ; les textes précédents du même tour rendent `TextDelta`, chacun à l'instant de
+/// son message. Les teneurs (`text`, `response`) passent par le `Redactor` du chemin d'affichage ;
+/// ni arguments d'outil ni contenu de `ToolResult` ne sortent. `System` (prompt), `Boundary` et
+/// `Discarded` (réponse écartée, conservée pour audit seulement — son raisonnement compris) ne
+/// sont jamais rendus et ne comptent pas comme tour. Chaque événement porte l'instant de son
+/// message (`Message::at()`) ; un message sans instant (état antérieur au format 1.2) garde
+/// l'instant de création de la session.
 fn history_events(state: &SessionState) -> Vec<SessionEvent> {
-    render_history(state, &Redactor::new())
+    render_history(state, &Redactor::new(), effective_default())
 }
 
 /// Rendu effectif de l'état (même contrat que `history_events`) avec le `Redactor` du chemin
 /// d'affichage : la couture porte l'expurgation des teneurs (`Must` : « textes passés au
-/// `Redactor` »). La route la ferme sur un redacteur sans secret déclaré — la route de lecture
-/// n'a pas la liste des secrets de la session ; c'est la convention déjà prise côté
-/// `SessionManager::list` (`SessionSummary::from_state`).
-fn render_history(state: &SessionState, redactor: &Redactor) -> Vec<SessionEvent> {
+/// `Redactor` ») et le plafond de raisonnement, reçu en paramètre (tâche « Plafond effectif »,
+/// 2026-12-23 : `None` ou `Some(0)` → aucun `reasoning_delta` ; `Some(n)` → `n` caractères au
+/// plus par tour) — le rendu est testable sans la cellule de processus, le chemin HTTP passant
+/// `reasoning::effective_default`. La route la ferme sur un redacteur sans secret déclaré — la
+/// route de lecture n'a pas la liste des secrets de la session ; c'est la convention déjà prise
+/// côté `SessionManager::list` (`SessionSummary::from_state`).
+fn render_history(state: &SessionState, redactor: &Redactor, plafond: Option<u64>) -> Vec<SessionEvent> {
     let created = timestamp_rfc3339(state.created_at());
     let session = state.id().as_str().to_owned();
     let messages = state.history().messages();
     let mut events = Vec::new();
     let mut turn = 0_u64;
+    // Tâche « Raisonnement dans l'historique » (2026-12-23) : budget de raisonnement du tour
+    // courant, en caractères après expurgation, borné au plafond effectif reçu en paramètre
+    // (tâche « Plafond effectif », 2026-12-23) ; remis à zéro à chaque tour (`Message::User`).
+    let mut raisonne = 0_usize;
+    // Tâche « Fin de tour » (2026-12-23) : le `TurnEnded` du tour courant est retenu jusqu'à la
+    // fermeture du tour (prochain `Message::User` ou fin de l'historique) — il est **toujours**
+    // le dernier événement du tour rendu, les `ToolCallSummary` des appels du tour ne le
+    // précèdent plus.
+    let mut fin: Option<SessionEvent> = None;
     for (index, message) in messages.iter().enumerate() {
         let at = message.at().map_or_else(|| created.clone(), timestamp_rfc3339);
         match message {
             Message::User { content, .. } => {
+                if let Some(fin) = fin.take() {
+                    events.push(fin);
+                }
                 turn = turn.saturating_add(1);
+                raisonne = 0;
                 events.push(SessionEvent {
                     session: session.clone(),
                     at: at.clone(),
@@ -520,43 +547,60 @@ fn render_history(state: &SessionState, redactor: &Redactor) -> Vec<SessionEvent
                 });
             }
             Message::Assistant {
-                content, tool_calls, ..
+                content,
+                reasoning,
+                tool_calls,
+                ..
             } => {
-                // Issue #122 (amendement du 2026-12-13) : dans un tour, seul le
-                // **dernier** texte d'assistant non vide rend `TurnEnded { outcome : valid }` ;
-                // les textes précédents du même tour rendent `TextDelta`, chacun à l'instant de
-                // son message. La recherche du texte suivant s'arrête au prochain
-                // `Message::User` (ouverture du tour suivant) ; `Discarded`/`System`/
-                // `ToolResult`/`Boundary` sont sautés. Un historique rendu ne porte jamais
-                // d'échec d'assemblage (issue #124) : le `code` reste absent. Le texte d'un
-                // message est rendu **avant** les `ToolCallSummary` de ce même message — c'est
-                // l'ordre du streaming en direct.
+                // Tâche « Raisonnement dans l'historique » (2026-12-23) : un raisonnement non
+                // vide rend `ReasoningDelta` **avant** le texte de son message et ses
+                // `ToolCallSummary` (`reasoning_event`, expurgé, borné par tour au plafond par
+                // défaut du processus).
+                if let Some(pensee) = reasoning
+                    && let Some(event) = reasoning_event(
+                        &session,
+                        &at,
+                        pensee,
+                        redactor,
+                        turn.max(1),
+                        &mut raisonne,
+                        plafond,
+                    )
+                {
+                    events.push(event);
+                }
+                // Issue #122 (amendement du 2026-12-13) + tâche « Fin de tour » (2026-12-23) :
+                // dans un tour, seul le **dernier** texte d'assistant non vide ferme le tour
+                // (`dernier_texte_du_tour`). Si le message qui le porte n'a pas d'appels, il
+                // rend `TurnEnded { response }` retenu jusqu'à la fin du tour ; s'il a des
+                // appels, le texte sort en `TextDelta` à sa place et le
+                // `TurnEnded { response : "" }` retenu ferme le tour après ses
+                // `ToolCallSummary`. Un historique rendu ne porte jamais d'échec d'assemblage
+                // (issue #124) : le `code` reste absent. Le texte d'un message est rendu
+                // **avant** les `ToolCallSummary` de ce même message — c'est l'ordre du
+                // streaming en direct.
                 if !content.is_empty() {
-                    let fin_de_tour = !messages
-                        .iter()
-                        .skip(index.saturating_add(1))
-                        .take_while(|later| !matches!(later, Message::User { .. }))
-                        .any(|later| {
-                            matches!(later, Message::Assistant { content, .. } if !content.is_empty())
-                        });
-                    let kind = if fin_de_tour {
-                        SessionEventKind::TurnEnded {
-                            turn: turn.max(1),
-                            outcome: SessionOutcome::Valid,
-                            response: redactor.redact(content),
-                            code: None,
-                        }
+                    let fin_de_tour = dernier_texte_du_tour(messages, index);
+                    if fin_de_tour && tool_calls.is_empty() {
+                        fin = Some(fin_de_tour_event(
+                            &session,
+                            &at,
+                            turn.max(1),
+                            redactor.redact(content),
+                        ));
                     } else {
-                        SessionEventKind::TextDelta {
-                            turn: turn.max(1),
-                            text: redactor.redact(content),
+                        events.push(SessionEvent {
+                            session: session.clone(),
+                            at: at.clone(),
+                            kind: SessionEventKind::TextDelta {
+                                turn: turn.max(1),
+                                text: redactor.redact(content),
+                            },
+                        });
+                        if fin_de_tour {
+                            fin = Some(fin_de_tour_event(&session, &at, turn.max(1), String::new()));
                         }
-                    };
-                    events.push(SessionEvent {
-                        session: session.clone(),
-                        at: at.clone(),
-                        kind,
-                    });
+                    }
                 }
                 for call in tool_calls {
                     events.push(SessionEvent {
@@ -582,7 +626,82 @@ fn render_history(state: &SessionState, redactor: &Redactor) -> Vec<SessionEvent
             _unknown_amont => {}
         }
     }
+    if let Some(fin) = fin {
+        events.push(fin);
+    }
     events
+}
+
+/// L'événement `ReasoningDelta` d'un raisonnement non vide (tâche « Raisonnement dans
+/// l'historique », 2026-12-23) : expurgé par le `Redactor` du chemin d'affichage, borné **par
+/// tour** au plafond **effectif** reçu en paramètre (tâche « Plafond effectif », 2026-12-23 —
+/// le chemin HTTP passe `reasoning::effective_default`, `../reasoning.sdd`) : `None` ou
+/// `Some(0)` → aucun événement ; `Some(n)` → au plus `n` caractères par tour, troncature à une
+/// frontière de caractère, le reste omis une fois le plafond épuisé (même sémantique que
+/// l'émission amont). `raisonne` porte le budget déjà consommé du tour (caractères après
+/// expurgation), mis à jour ici ; `None` quand le raisonnement est vide ou le plafond épuisé.
+fn reasoning_event(
+    session: &str,
+    at: &str,
+    pensee: &Reasoning,
+    redactor: &Redactor,
+    turn: u64,
+    raisonne: &mut usize,
+    plafond: Option<u64>,
+) -> Option<SessionEvent> {
+    // Tâche « Plafond effectif » (2026-12-23) : `None` (défaut effectif du processus retiré) ne
+    // rend **aucun** `reasoning_delta` ; `Some(n)` borne au n-ième caractère. Le plafond est reçu
+    // en paramètre (`render_history`), testé sans la cellule de processus ; le chemin HTTP passe
+    // `reasoning::effective_default` (`../reasoning.sdd`).
+    let cap = plafond?;
+    if pensee.text().is_empty() {
+        return None;
+    }
+    let masked = redactor.redact(pensee.text());
+    // Le plafond reçu (caractères) tient dans un `usize` sur toute plateforme supportée ; le
+    // repli est défensif, jamais atteint (aucun `unwrap` en production).
+    let plafond = usize::try_from(cap).unwrap_or(usize::MAX);
+    let reste = plafond.saturating_sub(*raisonne);
+    let texte: String = masked.chars().take(reste).collect();
+    if texte.is_empty() {
+        return None;
+    }
+    *raisonne = raisonne.saturating_add(texte.chars().count());
+    Some(SessionEvent {
+        session: session.to_owned(),
+        at: at.to_owned(),
+        kind: SessionEventKind::ReasoningDelta { turn, text: texte },
+    })
+}
+
+/// Le message d'assistant à l'indice `index` porte-t-il le **dernier** texte non vide de son
+/// tour ? La recherche s'arrête au prochain `Message::User` (ouverture du tour suivant) ;
+/// `Discarded`/`System`/`ToolResult`/`Boundary` sont sautés (issue #122, amendement du
+/// 2026-12-13).
+fn dernier_texte_du_tour(messages: &[Message], index: usize) -> bool {
+    !messages
+        .iter()
+        .skip(index.saturating_add(1))
+        .take_while(|later| !matches!(later, Message::User { .. }))
+        .any(|later| matches!(later, Message::Assistant { content, .. } if !content.is_empty()))
+}
+
+/// L'événement `TurnEnded` qui ferme un tour (tâche « Fin de tour », 2026-12-23) : outcome
+/// `valid`, sans code d'échec d'assemblage — un historique rendu ne porte jamais d'échec
+/// d'assemblage (issue #124), `code` reste donc absent. `response` porte le texte du dernier
+/// message d'assistant non vide du tour s'il n'a pas d'appels ; il est vide sinon (le texte
+/// sort alors en `TextDelta` à sa place).
+fn fin_de_tour_event(session: &str, at: &str, turn: u64, response: String) -> SessionEvent {
+    SessionEvent {
+        session: session.to_owned(),
+        at: at.to_owned(),
+        kind: SessionEventKind::TurnEnded {
+            turn,
+            outcome: SessionOutcome::Valid,
+            response,
+            code: None,
+        },
+    }
 }
 
 /// Rendu de l'état persisté avec l'option `scripts=true` (issue #144, amendement de
@@ -590,9 +709,13 @@ fn render_history(state: &SessionState, redactor: &Redactor) -> Vec<SessionEvent
 /// option — complété d'un `SessionEventKind::Script` **après** le `ToolCallSummary` de chaque
 /// appel `rhai_pad`. Les arguments des autres outils et le contenu de leurs `ToolResult` ne
 /// sortent jamais.
-fn render_history_scripts(state: &SessionState, redactor: &Redactor) -> Vec<SessionEvent> {
+fn render_history_scripts(
+    state: &SessionState,
+    redactor: &Redactor,
+    plafond: Option<u64>,
+) -> Vec<SessionEvent> {
     let mut rendered = Vec::new();
-    for event in render_history(state, redactor) {
+    for event in render_history(state, redactor, plafond) {
         let call_id = rhai_pad_call_id(&event);
         let script = call_id.map(|call_id| script_event(state, &event, call_id, redactor));
         rendered.push(event);

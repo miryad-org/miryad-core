@@ -75,7 +75,7 @@ Depends on:
 
 Exposes:
   `MatrixConfig`, `MatrixClient`, `MessageKind`, `MessageRelation`, `SessionImport`, `DeviceCodePrompt`, `MatrixError`,
-    `MatrixEventHandler`, `MatrixMessage`, module `store` ; sous `matrix` et `events` : `MatrixEventsBridge`, `MatrixAudienceRule`, `register_matrix_kind`, `MATRIX_MESSAGE_KIND`, `MATRIX_BODY_MAX_BYTES`.
+    `MatrixEventHandler`, `MatrixMessage`, module `store` ; sous `matrix-test`, module `testing` (./testing.sdd) ; sous `matrix` et `events` : `MatrixEventsBridge`, `MatrixAudienceRule`, `register_matrix_kind`, `MATRIX_MESSAGE_KIND`, `MATRIX_BODY_MAX_BYTES`.
 
 Tasks:
   [x] Amendement 2026-12-06 (pont d'événements) : déclarer `events` et ré-exporter à plat sous `all(matrix, events)` ; étendre le test de chemins plats sous les deux features ; rustdoc du module. Après ./events.sdd (même lot) ; périmètre : ./mod.rs seul.

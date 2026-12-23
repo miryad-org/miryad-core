@@ -49,6 +49,7 @@ use ::lymaille::AgentStore as _;
 use ::lymaille::CancelHandle;
 use ::lymaille::ContextLevel;
 use ::lymaille::ContextType;
+use ::lymaille::InferenceFragment;
 use ::lymaille::InferenceRequest;
 use ::lymaille::InferenceResponse;
 use ::lymaille::Message;
@@ -492,6 +493,16 @@ impl DynInference for HangInference {
         &'a self,
         request: InferenceRequest,
         _fragments: &'a mut (dyn FnMut(&str) + Send + 'a),
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = Result<InferenceResponse, ::lymaille::InferenceError>> + Send + 'a>,
+    > {
+        self.complete_dyn(request)
+    }
+
+    fn stream_events_dyn<'a>(
+        &'a self,
+        request: InferenceRequest,
+        _fragments: &'a mut (dyn FnMut(InferenceFragment) + Send + 'a),
     ) -> std::pin::Pin<
         Box<dyn Future<Output = Result<InferenceResponse, ::lymaille::InferenceError>> + Send + 'a>,
     > {
@@ -3036,6 +3047,16 @@ impl crate::workflow::subagent_step::DynInference for JamaisInference {
         &'a self,
         request: InferenceRequest,
         _fragments: &'a mut (dyn FnMut(&str) + Send + 'a),
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = Result<InferenceResponse, ::lymaille::InferenceError>> + Send + 'a>,
+    > {
+        self.complete_dyn(request)
+    }
+
+    fn stream_events_dyn<'a>(
+        &'a self,
+        request: InferenceRequest,
+        _fragments: &'a mut (dyn FnMut(InferenceFragment) + Send + 'a),
     ) -> std::pin::Pin<
         Box<dyn Future<Output = Result<InferenceResponse, ::lymaille::InferenceError>> + Send + 'a>,
     > {

@@ -36,6 +36,10 @@ pub mod events;
 mod session;
 pub mod store;
 pub mod sync;
+// Faux homeserver Matrix public (src/matrix/testing.sdd) : tests de la crate et des hôtes
+// (issue #150). Feature `matrix-test` pour les hôtes ; `cfg(test)` pour les tests unitaires.
+#[cfg(any(test, feature = "matrix-test"))]
+pub mod testing;
 // Fournisseur TLS `ring` du client (src/matrix/tls.sdd) : appelé par `build_client`, privé.
 mod tls;
 

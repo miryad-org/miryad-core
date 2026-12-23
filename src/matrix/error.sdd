@@ -55,6 +55,11 @@ Must:
     `StoreKeysConflict` → `MRD-MATRIX-014: server already holds one-time keys this crypto store does not know: reset_store and log
       in with a new device`
     `StorePassphrase` → `MRD-MATRIX-015: store passphrase does not open this crypto store: restore it or reset_store`
+  **Amendement 2026-12-23 (issue #150)** — trois variantes, non retryables, décidées par ./client.rs (jamais par `from_sdk`) :
+    `UnknownUser(String)` → `MRD-MATRIX-016: unknown user on the homeserver: {0}`
+    `InsufficientRights(String)` → `MRD-MATRIX-017: insufficient rights in room: {0}`
+    `AliasTaken(String)` → `MRD-MATRIX-018: room alias taken by an unusable room (not a member, or not encrypted): {0}`
+  Rupture : l'enum est exhaustif, la version devient 0.8.0 et le CHANGELOG le dit.
   Traduction par `from_sdk`, décidée sur les types et les `errcode`, avant le statut HTTP :
     - `M_UNKNOWN_TOKEN`, `M_USER_DEACTIVATED`, `M_USER_LOCKED`, ou tout statut `401` → `SessionRejected` ;
     - `HttpError::RefreshToken` : `RefreshTokenRequired` → `SessionRejected` ; `MatrixAuth(e)` → `e` traduite comme une erreur
@@ -95,6 +100,8 @@ Tasks:
   [x] Issue #129 : test d'abord, puis ./error.rs.
     Validé 2026-12-13 (validator Sonnet PASS : batterie complète et banc PostgreSQL de la bibliothèque).
   [x] Amendement 2026-12-14 (#130, #131) : tests d'abord (codes `-011` à `-015`, retryabilité, traductions), puis ./error.rs.
+
+  [x] Issue #150 : test d'abord (codes `-016` à `-018`, retryabilité `false`), puis ./error.rs. — Validé 2026-12-23 (validator Sonnet PASS : cinq profils, hack, tree, lint).
 
 Done when:
   Les `Scenario` sont verts ; la spec est relue et approuvée avant ./error.rs.

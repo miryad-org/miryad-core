@@ -26,7 +26,11 @@
 //! point (b), assertion `EventNotFound` depuis la tâche J du 2026-11-22). Et (issue #133,
 //! amendement 2026-12-14 de `src/matrix/client.sdd`) : une session importée avec un `refresh_token`
 //! de `/login` rafraîchie à l'expiration du jeton d'accès, rotation persistée, reconstruction par
-//! `connect` puis seconde expiration (`imported_session_is_refreshed`).
+//! `connect` puis seconde expiration (`imported_session_is_refreshed`). Et (issue #150,
+//! amendement 2026-12-23 de `src/matrix/client.sdd`, `matrix#FR-19`) : le cycle complet d'un salon
+//! privé — `ensure_room` deux fois (même identifiant, chiffré dès la création), puis invitation et
+//! retrait rejouables d'un compte local jamais connecté (`ensure_room_invite_remove_cycle`) ; le
+//! comportement de l'invitation d'un compte jamais connecté est consigné à l'exécution.
 //!
 //! À écrire quand un second compte de test existe (scénarios à deux comptes ou deux processus,
 //! non écrits à ce jour) :
@@ -1468,4 +1472,182 @@ async fn store_mismatch_names_the_device_and_reset_store_repairs() {
         first.user_id,
         "le client réparé porte le compte (même utilisateur que le premier appareil)"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Issue #150 (amendement 2026-12-23 de `src/matrix/client.sdd`, `matrix#FR-19`) : le cycle
+// complet d'un salon privé contre un homeserver réel — `ensure_room` deux fois (même
+// identifiant, une seule création, salon privé et chiffré dès la création), puis invitation
+// et retrait rejouables d'un compte local jamais connecté (`MIRYAD_MATRIX_PASSWORD_USER`, le
+// compte à mot de passe du banc, enregistré auprès de MAS).
+//
+// Le comportement de l'invitation d'un compte jamais connecté est **consigné à l'exécution**
+// (tâche « Issue #150 » de `src/matrix/client.sdd`) : le test asserte que le contrat distingue
+// les deux issues possibles — `Ok` (le homeserver connaît le compte) ou `UnknownUser` (il ne
+// le connaît pas), jamais une autre erreur — consigne l'issue observée, et complète le cycle
+// en conséquence.
+// ---------------------------------------------------------------------------
+
+/// GET brut d'un événement d'état auprès du homeserver, en tant que bot (le client n'expose
+/// aucune lecture d'état : le test vérifie sur le **serveur** les effets de `ensure_room`,
+/// `invite` et `remove`). `None` sur `404` (événement absent) ; sinon panique — le statut HTTP
+/// est nommé, le corps n'est jamais affiché.
+async fn state_event(homeserver: &str, token: &str, path: &str) -> Option<serde_json::Value> {
+    let response = reqwest::Client::new()
+        .get(format!("{homeserver}{path}"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .expect("lecture d'état : requête émise");
+    let status = response.status();
+    if status == StatusCode::NOT_FOUND {
+        return None;
+    }
+    assert!(
+        status.is_success(),
+        "lecture d'état refusée par le homeserver : HTTP {status}"
+    );
+    let text = response.text().await.expect("lecture d'état : corps lu");
+    serde_json::from_str(&text)
+        .unwrap_or_else(|_| panic!("lecture d'état : JSON inattendu du corps (non affiché)"))
+}
+
+/// Appartenance d'un utilisateur dans une salle, lue brute auprès du homeserver en tant que bot
+/// (état `m.room.member`). `None` : événement d'état absent (`404`) — jamais membre.
+async fn membership(homeserver: &str, token: &str, room_id: &str, user_id: &str) -> Option<String> {
+    let event = state_event(
+        homeserver,
+        token,
+        &format!("/_matrix/client/v3/rooms/{room_id}/state/m.room.member/{user_id}"),
+    )
+    .await;
+    event.and_then(|value| {
+        value
+            .get("membership")
+            .and_then(serde_json::Value::as_str)
+            .map(String::from)
+    })
+}
+
+/// Issue #150 (`matrix#FR-19`, amendement 2026-12-23 de `src/matrix/client.sdd`) : le cycle
+/// complet d'un salon privé contre un homeserver réel. `ensure_room` deux fois — le même
+/// identifiant, une seule création, un salon privé et chiffré dès la création (état
+/// `m.room.encryption` présent, `m.room.join_rules` à `invite`, effet du preset
+/// `private_chat`) — puis l'invitation et le retrait rejouables d'un compte local jamais
+/// connecté (`MIRYAD_MATRIX_PASSWORD_USER`).
+///
+/// La salle est créée par le test elle-même (alias `#live150-<suffix>:<serveur du compte>`,
+/// unique par exécution) : `MIRYAD_MATRIX_ROOM` n'est pas employé ici, il est exigé par
+/// `live_env()` comme dans les autres tests live.
+///
+/// Le comportement de l'invitation d'un compte jamais connecté est **consigné à l'exécution**
+/// (tâche « Issue #150 ») : le contrat distingue `Ok` (compte connu du homeserver) de
+/// `UnknownUser` (compte inconnu), jamais une autre erreur ; l'issue observée est consignée,
+/// puis le cycle se complète : si invité, l'appartenance `invite` est relue sur le serveur,
+/// l'invitation est rejouée, puis le retrait et le retrait rejoué laissent le compte à
+/// `leave` ; si inconnu, le retrait d'un compte jamais membre rend `Ok` sans requête (`Must`,
+/// `remove`).
+#[ignore = "nécessite le banc Palpo + MAS d'e2e/matrix-up.sh : MIRYAD_MATRIX_*, MIRYAD_TEST_PG_URL, MIRYAD_MATRIX_PASSWORD_USER"]
+#[tokio::test]
+async fn ensure_room_invite_remove_cycle() {
+    let live = live_env();
+    require_env(
+        &["MIRYAD_MATRIX_PASSWORD_USER"],
+        "ensure_room_invite_remove_cycle",
+    );
+    let target = format!(
+        "@{}:{}",
+        std::env::var("MIRYAD_MATRIX_PASSWORD_USER").unwrap_or_default(),
+        server_name(&live)
+    );
+    let client = connect(&live).await;
+
+    // Création : le même identifiant deux fois, une seule salle (alias unique par exécution).
+    let localpart = format!("live150-{}", live.suffix);
+    let room_id = client
+        .ensure_room(&localpart, "Salon live test #150")
+        .await
+        .expect("ensure_room : création du salon privé chiffré");
+    let again = client
+        .ensure_room(&localpart, "Salon live test #150")
+        .await
+        .expect("ensure_room rejoué sur l'alias créé");
+    assert_eq!(room_id, again, "ensure_room deux fois : le même identifiant");
+
+    // Privé et chiffré dès la création, lus bruts auprès du homeserver en tant que bot :
+    // l'état initial `m.room.encryption` figure dans la requête de création (jamais un salon
+    // en clair, même brièvement) et le preset `private_chat` laisse le salon sur invitation.
+    let encryption = state_event(
+        &live.homeserver,
+        &live.session.access_token,
+        &format!("/_matrix/client/v3/rooms/{room_id}/state/m.room.encryption/"),
+    )
+    .await
+    .expect("le salon créé doit porter l'état initial m.room.encryption");
+    assert_eq!(
+        encryption.get("algorithm").and_then(serde_json::Value::as_str),
+        Some("m.megolm.v1.aes-sha2"),
+        "algorithme de chiffrement recommandé par le client"
+    );
+    let join_rules = state_event(
+        &live.homeserver,
+        &live.session.access_token,
+        &format!("/_matrix/client/v3/rooms/{room_id}/state/m.room.join_rules/"),
+    )
+    .await
+    .expect("le salon créé doit porter m.room.join_rules");
+    assert_eq!(
+        join_rules.get("join_rules").and_then(serde_json::Value::as_str),
+        Some("invite"),
+        "le preset private_chat laisse le salon sur invitation"
+    );
+
+    // Invitation d'un compte local jamais connecté : comportement consigné à l'exécution
+    // (tâche « Issue #150 ») — le contrat distingue `Ok` et `UnknownUser`, jamais une autre
+    // erreur ; l'issue observée est consignée ici pour transcription dans la spec.
+    let invited = client.invite(&room_id, &target).await;
+    println!("RECORDE #150 : invitation de {target} (compte local jamais connecté) → {invited:?}");
+    match invited {
+        Ok(()) => {
+            assert_eq!(
+                membership(&live.homeserver, &live.session.access_token, &room_id, &target)
+                    .await
+                    .as_deref(),
+                Some("invite"),
+                "l'invitation doit laisser le compte à `invite` sur le serveur"
+            );
+            client
+                .invite(&room_id, &target)
+                .await
+                .expect("invitation rejouée : appartenance `invite` lue, rien n'est émis");
+            client
+                .remove(&room_id, &target)
+                .await
+                .expect("retrait du compte invité");
+            assert_eq!(
+                membership(&live.homeserver, &live.session.access_token, &room_id, &target)
+                    .await
+                    .as_deref(),
+                Some("leave"),
+                "le retrait doit laisser le compte à `leave` sur le serveur"
+            );
+            client
+                .remove(&room_id, &target)
+                .await
+                .expect("retrait rejoué : appartenance `leave` lue, rien n'est émis");
+        }
+        Err(MatrixError::UnknownUser(id)) => {
+            assert_eq!(id, target, "UnknownUser doit nommer le compte visé");
+            // Un compte jamais membre : le retrait rend `Ok` sans requête de retrait (`Must`,
+            // `remove` — appartenance absente).
+            client
+                .remove(&room_id, &target)
+                .await
+                .expect("retrait d'un compte jamais membre : Ok sans requête");
+        }
+        Err(other) => panic!(
+            "l'invitation d'un compte local doit rendre Ok (compte connu du homeserver) ou \
+             UnknownUser (compte inconnu) — le contrat distingue les deux, obtenu Err({other:?})"
+        ),
+    }
 }

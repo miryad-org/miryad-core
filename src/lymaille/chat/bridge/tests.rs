@@ -43,6 +43,7 @@ use ::lymaille::Event;
 use ::lymaille::EventKind;
 use ::lymaille::EventSink as _;
 use ::lymaille::InferenceError;
+use ::lymaille::InferenceFragment;
 use ::lymaille::InferenceResponse;
 use ::lymaille::Message;
 use ::lymaille::ModelProfile;
@@ -197,6 +198,14 @@ impl DynInference for HangInference {
         &'a self,
         request: ::lymaille::InferenceRequest,
         _fragments: &'a mut (dyn FnMut(&str) + Send + 'a),
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<InferenceResponse, InferenceError>> + Send + 'a>> {
+        self.complete_dyn(request)
+    }
+
+    fn stream_events_dyn<'a>(
+        &'a self,
+        request: ::lymaille::InferenceRequest,
+        _fragments: &'a mut (dyn FnMut(InferenceFragment) + Send + 'a),
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<InferenceResponse, InferenceError>> + Send + 'a>> {
         self.complete_dyn(request)
     }

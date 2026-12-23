@@ -309,9 +309,9 @@ mod tests {
     use zeroize::Zeroizing;
 
     use ::lymaille::{
-        EventHub, InferenceError, InferenceLimiter, InferenceRequest, InferenceResponse, LocalCounter,
-        NullSink, Redactor, RunRegistry, SessionId, SystemClock, TimerSource, Timestamp, UserInbox,
-        WatcherSet,
+        EventHub, InferenceError, InferenceFragment, InferenceLimiter, InferenceRequest, InferenceResponse,
+        LocalCounter, NullSink, Redactor, RunRegistry, SessionId, SystemClock, TimerSource, Timestamp,
+        UserInbox, WatcherSet,
     };
 
     use crate::lymaille::driver::delegation::{DelegationDriver, DriverDeps};
@@ -383,6 +383,14 @@ mod tests {
             &'a self,
             request: InferenceRequest,
             _fragments: &'a mut (dyn FnMut(&str) + Send + 'a),
+        ) -> Pin<Box<dyn Future<Output = Result<InferenceResponse, InferenceError>> + Send + 'a>> {
+            self.complete_dyn(request)
+        }
+
+        fn stream_events_dyn<'a>(
+            &'a self,
+            request: InferenceRequest,
+            _fragments: &'a mut (dyn FnMut(InferenceFragment) + Send + 'a),
         ) -> Pin<Box<dyn Future<Output = Result<InferenceResponse, InferenceError>> + Send + 'a>> {
             self.complete_dyn(request)
         }

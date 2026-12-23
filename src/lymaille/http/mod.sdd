@@ -34,6 +34,9 @@ Must:
     et que ces routes n'apparaissent pas dans l'OpenAPI générique.
   Compiler sous `#[cfg(feature = "lymaille")]`.
   **Amendement #146 (2026-12-21)** : trois routes de plus sous `/api/v1/lymaille`, servies par ./memories.rs : `GET /memories` · `GET /memories/{id}` · `DELETE /memories/{id}` (mémoire de l'utilisateur authentifié, ./memories.sdd). Le décompte « dix routes » de la doc devient treize.
+  **Amendement 2026-12-23** : deux routes d'écriture de plus, `POST /memories` et `PUT /memories/{id}` (quinze routes au total). Leur corps, et lui seul,
+    est borné à 524 288 octets (512 Ko) au lieu de 64 Ko : un `body` de 65536 caractères (./memories.sdd) doit passer, y compris en UTF-8 et échappé en JSON.
+    Les autres routes gardent 64 Ko.
 
 Must not:
   Contenir de logique de conversation ou de droit ; monter une route hors du préfixe figé ; utiliser un état global ; accepter un identifiant
@@ -61,7 +64,7 @@ Done when:
 Scenario: les routes exactes existent, rien d'autre
   Given le routeur monté
   When on énumère ses chemins et méthodes
-  Then exactement les dix routes ci-dessus
+  Then exactement les quinze routes ci-dessus et des amendements
 
 Scenario: un appel anonyme est refusé
   Given le routeur monté sans identifiant

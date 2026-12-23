@@ -186,6 +186,32 @@ Must:
     de MAS, l'importe en pointant sur un relais local au test (`/login`, `/logout`, `/refresh` vers `MIRYAD_MATRIX_MAS_URL`, le
     reste vers `MIRYAD_MATRIX_HOMESERVER`), envoie, attend l'expiration, envoie, reconstruit par `connect`, attend, envoie.
 
+  **Amendement 2026-12-23 (issue #150) : salon privé, invitations.** Trois méthodes `pub async`, `Result<_, MatrixError>`, aucun type `matrix-sdk`
+    exposé. Elles interrogent le **serveur** (jamais le seul cache : un réplica qui ne synchronise pas doit répondre juste), et toute erreur
+    retryable (429, 5xx, réseau) est conservée telle quelle.
+    - `ensure_room(&self, alias_localpart: &str, name: &str) -> String` (identifiant de salle). `alias_localpart` non vide, sans `#`, `:` ni blanc, et
+      `name` non blanc, sinon `InvalidId` avant toute requête ; l'alias complet est `#<localpart>:<serveur du compte>`. L'alias se résout et le compte
+      est membre (état `join`) **et** le salon est chiffré → son identifiant, rien n'est modifié ; membre non (dont simplement invité), ou salon
+      sans `m.room.encryption` → `AliasTaken(alias)` (jamais d'alerte en clair dans un salon qu'un tiers aurait créé, arbitré le 2026-12-23).
+      Le chiffrement se vérifie par la lecture de l'état COMPLET du salon (`GET /rooms/{id}/state`) auprès du serveur, pas par le cache du SDK ;
+      une panne de cette lecture reste retryable, jamais prise pour « non chiffré ».
+      Seul compte l'événement de type `m.room.encryption` de `state_key` VIDE dont `content.algorithm` vaut `m.megolm.v1.aes-sha2` (le même qu'à la
+      création) : un événement de même type sous une autre `state_key`, sans algorithme ou avec un autre, ne chiffre rien.
+      **Limite connue** (2026-12-23) : `send` se fie au cache d'état de `matrix-sdk` ; un salon envoyé en clair par ce processus puis chiffré après coup,
+      sans synchronisation entre-temps, reste envoyé en clair jusqu'au redémarrage. L'alias n'existe pas →
+      création : `preset` `private_chat`, visibilité `private`, `room_alias_name`, `name`, et l'état initial `m.room.encryption`
+      (`m.megolm.v1.aes-sha2`) DANS la requête de création (jamais un salon en clair, même brièvement). `M_ROOM_IN_USE` (création concurrente) →
+      l'alias est résolu à nouveau et la même règle s'applique.
+    - `invite(&self, room_id: &str, user_id: &str)` : identifiants validés avant tout réseau (`InvalidId`). Appartenance actuelle `invite` ou `join` →
+      `Ok` sans invitation ; sinon invitation. Utilisateur inconnu du homeserver (`404 M_NOT_FOUND` à l'invitation) → `UnknownUser(user_id)` ;
+      `403 M_FORBIDDEN` → `InsufficientRights(room_id)`, sauf si l'appartenance relue est `invite` ou `join` (course) → `Ok`.
+    - `remove(&self, room_id: &str, user_id: &str)` : même validation. Appartenance absente, `leave` ou `ban` → `Ok` sans requête de retrait (un
+      bannissement n'est jamais levé) ; sinon `kick` (retire un membre comme une invitation). `403` → `InsufficientRights(room_id)`, sauf si
+      l'appartenance relue est absente ou `leave` → `Ok`.
+    Le compte hors du salon (`403` à la lecture de l'appartenance) → `RoomUnavailable(room_id)`.
+    La lecture de l'appartenance ne rejoue rien elle-même (rejeu de `matrix-sdk` désactivé, 2026-12-23) : une panne passagère remonte aussitôt en erreur
+    retryable, au lieu d'être absorbée par un rejeu sans borne de tentatives ; c'est à l'appelant de rejouer.
+
 Must not:
   Exposer `matrix_sdk::Client` ; émettre une requête réseau à la construction du `Client` hors restauration ;
     journaliser un jeton, une passphrase ou le **contenu** d'un message ; démarrer le sync (c'est
@@ -197,7 +223,7 @@ Depends on:
     @matrix_sdk, @sea_orm, @tokio
 
 Exposes:
-  `MatrixClient::{connect, login_with_device_code, import_session, user_id, send, edit, join_room, recent_messages, reset_store}`,
+  `MatrixClient::{connect, login_with_device_code, import_session, user_id, send, edit, join_room, recent_messages, reset_store, ensure_room, invite, remove}`,
     `MessageKind`, `MessageRelation`, `SessionImport`, `build_content`, `apply_thread` (`pub(crate)`).
 
 Handles:
@@ -344,6 +370,9 @@ Tasks:
     `StoreKeysConflict` ajoutés à ../../tests/matrix_live.rs (`#[ignore]`, banc E2E). Après ./store/crypto.sdd et ./sync.sdd.
   [x] Amendement 2026-12-14 (#133) : test `imported_session_is_refreshed` puis rustdoc. Avec la tâche E5 de
     ../../.github/workflows/workflows.sdd.
+  [x] Issue #150 (2026-12-23) : tests d'abord (les quatre Scenarios `issue #150`, faux homeserver HTTP local), puis ./client.rs. Après ./error.sdd. Test live `#[ignore]` dans ../../tests/matrix_live.rs : créer, inviter, retirer, dont l'invitation d'un compte local jamais connecté (comportement consigné ici à l'exécution). — Validé 2026-12-23 (validator Sonnet PASS : cinq profils, hack, tree, lint). Test live Matrix écrit et compilé, **non exécuté** : exécution au banc et consignation du compte jamais connecté encore dues.
+  [x] Reprise #150 (validation 2026-12-23) : tests d'abord (les trois Scenarios « postulant », « relecture en panne », « demandes exactes », dans les tests de ./client.rs, sur le faux de ./testing.rs complété), puis ./client.rs. Après la tâche « Observation » de ./testing.sdd. — Validé 2026-12-23 (validator Sonnet PASS : cinq profils, hack, tree, lint). Test live Matrix écrit et compilé, **non exécuté** : exécution au banc et consignation du compte jamais connecté encore dues.
+  [x] Test live (validation 2026-12-23) : le test `#[ignore]` de ../../tests/matrix_live.rs demandé par la tâche « Issue #150 » : écrit et compilé ; son exécution attend le banc. — Validé 2026-12-23 (validator Sonnet PASS : cinq profils, hack, tree, lint). Test live Matrix écrit et compilé, **non exécuté** : exécution au banc et consignation du compte jamais connecté encore dues.
 
 Done when:
   Les `Scenario` unitaires sont verts ; `../../tests/matrix_live.rs` est écrit et a été exécuté au moins
@@ -419,3 +448,51 @@ Scenario: une session importée avec refresh_token survit à l'expiration (test 
   Given une session de mot de passe à durée courte, avec son `refresh_token`
   When on envoie, on attend l'expiration, on envoie, on reconstruit par `connect`, on attend et on envoie encore
   Then les trois envois réussissent
+
+Scenario: créer deux fois rend le même salon (issue #150)
+  Given un faux homeserver sans l'alias
+  When `ensure_room("alertes", "Alertes")` est appelée deux fois
+  Then le même identifiant, une seule création, dont la requête porte `private_chat` et l'état initial `m.room.encryption`
+
+Scenario: un salon rejoint mais en clair est refusé (issue #150)
+  Given un alias résolu vers un salon dont le compte est membre et qui n'a pas de `m.room.encryption`
+  When `ensure_room` est appelée
+  Then `AliasTaken`, et rien n'est créé ni envoyé ; si la lecture d'état échoue passagèrement, l'erreur est retryable
+
+Scenario: un faux événement de chiffrement ne trompe pas (issue #150)
+  Given un salon en clair, dont le compte est membre, portant `m.room.encryption` sous `state_key` `x`, puis sous `state_key` vide sans `algorithm`, puis avec un autre algorithme, puis un événement d'un AUTRE type à `state_key` vide portant l'algorithme megolm
+  When `ensure_room` est appelée
+  Then `AliasTaken` dans les quatre cas
+
+Scenario: alias pris par un salon étranger (issue #150)
+  Given un alias résolu vers un salon dont le compte n'est pas membre, puis une création répondant `M_ROOM_IN_USE` sur un salon dont il est membre
+  When `ensure_room` est appelée
+  Then `AliasTaken` dans le premier cas, l'identifiant du salon dans le second
+
+Scenario: inviter et retirer sont rejouables (issue #150)
+  Given un salon du compte et un utilisateur
+  When `invite` deux fois puis `remove` deux fois
+  Then quatre `Ok`, une seule invitation et un seul `kick` émis
+
+Scenario: un postulant est retiré, un banni reste banni (issue #150)
+  Given un utilisateur en `knock`, un autre en `ban`
+  When `remove` est appelée pour chacun
+  Then un `kick` pour le premier ; aucune requête de retrait pour le second, qui reste `ban`
+
+Scenario: une relecture en panne ne devient pas un refus de droits (issue #150)
+  Given une invitation (puis un retrait) répondant `403`, et une relecture de l'appartenance qui échoue passagèrement
+  When `invite` (puis `remove`) est appelée
+  Then l'erreur est retryable (`Network`), jamais `InsufficientRights`
+
+Scenario: les demandes de création et de retrait sont exactes (issue #150)
+  Given le faux homeserver
+  When `ensure_room`, `invite` deux fois, `remove` deux fois
+  Then la création porte `preset` `private_chat`, et `visibility` `private` ou absente (défaut du protocole, que `ruma` n'écrit pas sur le fil), jamais `public` ; une seule invitation et un seul `kick` sont reçus
+
+Scenario: les refus sont distingués (issue #150)
+  Given une invitation répondant `404 M_NOT_FOUND`, puis `403 M_FORBIDDEN`, puis `429`
+  When `invite` est appelée
+  Then `UnknownUser`, `InsufficientRights`, `Network { retryable: true }`
+  [x] Salon en clair refusé (2026-12-23) : test d'abord (Scenario « un salon rejoint mais en clair est refusé »), puis ./client.rs, et dans ./testing.rs les seuls ajouts de ./testing.sdd (`add_plain_room`, `fail_state_read`, route d'état complet). La route `/state/m.room.encryption` du faux reste `404` (limite assumée). — Validé 2026-12-23 (validator Sonnet PASS ; banc live Matrix non joué en local).
+  [x] Faux chiffrement (2026-12-23, validation) : test d'abord (Scenario « un faux événement de chiffrement ne trompe pas »), puis ./client.rs ; dans ./testing.rs, le seul ajout de ./testing.sdd (`add_state_event`). Ensuite le message d'`AliasTaken` de ./error.sdd. — Validé 2026-12-23 (validator Sonnet PASS ; banc live Matrix non joué en local).
+  [x] Cas du type (2026-12-23, validation) : le quatrième cas du Scenario « un faux événement de chiffrement ne trompe pas », ajouté à son test (la condition sur le `type` n'est protégée par aucun test). Test seul. — Validé 2026-12-23 (validator Sonnet PASS ; banc live Matrix non joué en local).

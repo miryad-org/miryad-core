@@ -204,9 +204,9 @@ mod tests {
     use ::lymaille::ProfileStore as _;
     use ::lymaille::{
         AgentDefinition, AgentKind, AgentStore as _, CancelHandle, ContextLevel, EventHub, InferenceError,
-        InferenceRequest, InferenceResponse, Message, ModelProfile, NullSink, Provider, ProviderLevel,
-        ProviderStore as _, RHAI_PAD_TOOL, RunRegistry, ScriptedProvider, SubagentStatus, SystemClock,
-        ToolCall, Toolset,
+        InferenceFragment, InferenceRequest, InferenceResponse, Message, ModelProfile, NullSink, Provider,
+        ProviderLevel, ProviderStore as _, RHAI_PAD_TOOL, RunRegistry, ScriptedProvider, SubagentStatus,
+        SystemClock, ToolCall, Toolset,
     };
 
     use super::*;
@@ -266,6 +266,14 @@ mod tests {
         ) -> Pin<Box<dyn Future<Output = Result<InferenceResponse, InferenceError>> + Send + 'a>> {
             self.complete_dyn(request)
         }
+
+        fn stream_events_dyn<'a>(
+            &'a self,
+            request: InferenceRequest,
+            _fragments: &'a mut (dyn FnMut(InferenceFragment) + Send + 'a),
+        ) -> Pin<Box<dyn Future<Output = Result<InferenceResponse, InferenceError>> + Send + 'a>> {
+            self.complete_dyn(request)
+        }
     }
 
     /// Fabrique du Scenario de l'annulation : une inférence qui ne revient jamais.
@@ -309,6 +317,19 @@ mod tests {
                 self.release.notified().await;
                 let inner: Arc<dyn DynInference> = self.provider.clone();
                 inner.stream_dyn(request, fragments).await
+            })
+        }
+
+        fn stream_events_dyn<'a>(
+            &'a self,
+            request: InferenceRequest,
+            fragments: &'a mut (dyn FnMut(InferenceFragment) + Send + 'a),
+        ) -> Pin<Box<dyn Future<Output = Result<InferenceResponse, InferenceError>> + Send + 'a>> {
+            Box::pin(async move {
+                self.started.notify_one();
+                self.release.notified().await;
+                let inner: Arc<dyn DynInference> = self.provider.clone();
+                inner.stream_events_dyn(request, fragments).await
             })
         }
     }

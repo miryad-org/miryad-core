@@ -245,6 +245,8 @@ mod tests {
     use ::lymaille::EventKind;
     use ::lymaille::EventSink as _;
     #[cfg(feature = "workflow")]
+    use ::lymaille::InferenceFragment;
+    #[cfg(feature = "workflow")]
     use ::lymaille::InferenceRequest;
     use ::lymaille::InferenceResponse;
     #[cfg(feature = "workflow")]
@@ -670,6 +672,16 @@ mod tests {
             &'a self,
             request: InferenceRequest,
             _fragments: &'a mut (dyn FnMut(&str) + Send + 'a),
+        ) -> std::pin::Pin<
+            Box<dyn Future<Output = Result<InferenceResponse, ::lymaille::InferenceError>> + Send + 'a>,
+        > {
+            self.complete_dyn(request)
+        }
+
+        fn stream_events_dyn<'a>(
+            &'a self,
+            request: InferenceRequest,
+            _fragments: &'a mut (dyn FnMut(InferenceFragment) + Send + 'a),
         ) -> std::pin::Pin<
             Box<dyn Future<Output = Result<InferenceResponse, ::lymaille::InferenceError>> + Send + 'a>,
         > {
