@@ -1597,7 +1597,7 @@ async fn ensure_room_invite_remove_cycle() {
     .await
     .expect("le salon créé doit porter m.room.join_rules");
     assert_eq!(
-        join_rules.get("join_rules").and_then(serde_json::Value::as_str),
+        join_rules.get("join_rule").and_then(serde_json::Value::as_str),
         Some("invite"),
         "le preset private_chat laisse le salon sur invitation"
     );
