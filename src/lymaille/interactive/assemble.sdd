@@ -101,6 +101,8 @@ Must:
     ./manager.sdd ; les fonctions publiques continuent de rendre `LymailleError`.
 
   **Issue #147** : @DynInference expose @stream_dyn, qui délègue à @InferenceProvider::stream du provider sous-jacent ; @DynProvider implémente @InferenceProvider::stream par cet adaptateur. Les fragments sont transmis séparément, dans l'ordre d'émission, et la réponse ou l'erreur du provider est retournée sans transformation. @complete reste inchangé.
+
+  **Flux typé (2026-12-23)** : `lymaille` appelle @InferenceProvider::stream_events (raisonnement en flux) ; @DynInference expose @stream_events_dyn, qui délègue à @InferenceProvider::stream_events du provider sous-jacent, et @DynProvider implémente @InferenceProvider::stream_events par cet adaptateur. Sans cela le repli par défaut émet tout le raisonnement APRÈS le texte.
   **Amendement #146 (2026-12-21, arbitré)** : avant de construire `MemoryEnv`, l'assemblage résout la référence du niveau partagé : `deps.host` présent → `host.shared_memory_reference(<nom du contexte lié, vide sans contexte>, caller)` (../host.sdd) ; hôte absent → `None`. Une erreur de l'hôte **ne fait pas échouer l'ouverture** : `tracing::warn!` (sans contenu), niveau partagé non monté (`shared_reference = None`). La valeur est passée telle quelle à `MemoryEnv.shared_reference` ; `memory_modules` la rogne et traite une valeur vide comme `None` (../natives.sdd).
 
 Must not:
@@ -600,6 +602,11 @@ Scenario: le stream délègue les fragments du provider (issue #147)
   Then les callbacks reçoivent `alpha`, `beta` puis `gamma` séparément et dans cet ordre
   And la réponse complète du provider est retournée sans transformation
 
+Scenario: le flux typé garde l'ordre du provider
+  Given un provider factice qui émet `Reasoning("r1")`, `Text("t1")` puis `Reasoning("r2")` via @InferenceProvider::stream_events
+  When @DynProvider::stream_events est appelé sur l'adaptateur de la session
+  Then les callbacks reçoivent les trois fragments dans cet ordre
+
 Scenario: une erreur du stream est propagée (issue #147)
   Given un provider factice qui renvoie une @InferenceError sans émettre de fragment
   When @DynProvider::stream est appelé
@@ -615,3 +622,4 @@ Scenario: une panne de l'hôte n'empêche pas l'ouverture (#146)
   Given un hôte dont `shared_memory_reference` rend `Err(HostError)`
   When une session `Work` est assemblée
   Then l'assemblage réussit sans `memory_shared`
+  [x] Flux typé (2026-12-23) : test du Scenario « le flux typé garde l'ordre du provider » d'abord, puis ./assemble.rs et les fixtures cfg(test) de @DynInference. Avec lymaille 0.7.4. — Validé 2026-12-23 (validator Sonnet PASS : cinq profils, hack, tree, lint).

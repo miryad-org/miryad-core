@@ -18,26 +18,38 @@ use matrix_sdk::SessionMeta;
 use matrix_sdk::SessionTokens;
 use matrix_sdk::authentication::matrix::MatrixSession;
 use matrix_sdk::authentication::oauth::{ClientId, OAuthSession, UserSession};
+use matrix_sdk::config::RequestConfig;
 use matrix_sdk::cross_process_lock::CrossProcessLockConfig;
 use matrix_sdk::deserialized_responses::TimelineEvent;
 use matrix_sdk::room::MessagesOptions;
 use matrix_sdk::room::edit::{EditError, EditedContent};
 use matrix_sdk::room::reply::{EnforceThread, Reply as SdkReply, ReplyError};
+use matrix_sdk::ruma::api::client::alias::get_alias;
+use matrix_sdk::ruma::api::client::membership::invite_user::v3::{InvitationRecipient, InviteUserId};
+use matrix_sdk::ruma::api::client::membership::{invite_user, joined_rooms, kick_user};
+use matrix_sdk::ruma::api::client::room::Visibility;
+use matrix_sdk::ruma::api::client::room::create_room;
+use matrix_sdk::ruma::api::client::state::get_state_event_for_key;
+use matrix_sdk::ruma::api::client::state::get_state_events;
+use matrix_sdk::ruma::api::error::ErrorKind;
+use matrix_sdk::ruma::events::InitialStateEvent;
+use matrix_sdk::ruma::events::StateEventType;
 use matrix_sdk::ruma::events::relation::Thread;
+use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
 use matrix_sdk::ruma::events::room::message::{
     AddMentions, MessageType, Relation, RoomMessageEventContent, RoomMessageEventContentWithoutRelation,
 };
 use matrix_sdk::ruma::events::{AnySyncMessageLikeEvent, AnySyncTimelineEvent, SyncMessageLikeEvent};
 use matrix_sdk::ruma::{
-    EventId, OwnedDeviceId, OwnedEventId, OwnedRoomId, OwnedTransactionId, RoomId, RoomOrAliasId, UInt,
-    UserId,
+    EventId, OwnedDeviceId, OwnedEventId, OwnedRoomId, OwnedTransactionId, OwnedUserId, RoomAliasId, RoomId,
+    RoomOrAliasId, UInt, UserId,
 };
 use matrix_sdk_crypto::store::CryptoStore;
 use sea_orm::DatabaseConnection;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::task::JoinHandle;
 
-use crate::matrix::config::{MatrixConfig, validate_ca_cert_pem, validate_room_id};
+use crate::matrix::config::{MatrixConfig, validate_ca_cert_pem, validate_room_id, validate_user_id};
 use crate::matrix::device_code::{self, DeviceCodePrompt, DeviceCodeTokens};
 use crate::matrix::error::{MatrixError, from_sdk};
 use crate::matrix::session::{self, StoredSession};
@@ -490,6 +502,269 @@ impl MatrixClient {
             .collect())
     }
 
+    /// Garantit un salon privé chiffré portant l'alias `#<alias_localpart>:<serveur du compte>`
+    /// (`src/matrix/client.sdd`, amendement 2026-12-23, issue #150). Interroge le **serveur**
+    /// (jamais le seul cache : un réplica qui ne synchronise pas doit répondre juste) : l'alias
+    /// se résout, le compte est membre (état `join`) **et** le salon est chiffré (événement
+    /// `m.room.encryption` de `state_key` vide portant `m.megolm.v1.aes-sha2`, lu dans l'état
+    /// complet auprès du serveur) → son identifiant, rien n'est
+    /// modifié ; membre non (dont simplement invité), ou salon sans tel événement →
+    /// [`MatrixError::AliasTaken`] (jamais d'alerte en clair dans un salon qu'un tiers aurait
+    /// créé). L'alias n'existe pas → création `private_chat`, visibilité `private`, et l'état
+    /// initial `m.room.encryption` (`m.megolm.v1.aes-sha2`) **dans** la requête de création
+    /// (jamais un salon en clair, même brièvement) ; `M_ROOM_IN_USE` (création concurrente) →
+    /// l'alias est résolu à nouveau et la même règle s'applique.
+    ///
+    /// # Errors
+    ///
+    /// [`MatrixError::InvalidId`] si `alias_localpart` est vide, porte `#`, `:` ou un blanc, ou
+    /// si `name` est blanc — avant toute requête ; [`MatrixError::AliasTaken`] si l'alias est
+    /// pris par un salon dont le compte n'est pas membre, ou non chiffré — une panne de la
+    /// lecture d'état complet reste retryable, jamais prise pour « non chiffré » ;
+    /// [`MatrixError::NotLoggedIn`] si le client n'a pas de session ;
+    /// [`MatrixError::RoomUnavailable`], [`MatrixError::Sdk`] ou [`MatrixError::Network`] pour
+    /// les autres échecs (les erreurs retryable sont conservées telles quelles).
+    pub async fn ensure_room(&self, alias_localpart: &str, name: &str) -> Result<String, MatrixError> {
+        validate_alias_localpart(alias_localpart)?;
+        if name.trim().is_empty() {
+            return Err(MatrixError::InvalidId(name.to_owned()));
+        }
+        let user = self.inner.client.user_id().ok_or(MatrixError::NotLoggedIn)?;
+        let alias = RoomAliasId::parse(format!("#{}:{}", alias_localpart, user.server_name()))
+            .map_err(|_| MatrixError::InvalidId(alias_localpart.to_owned()))?;
+        // L'alias se résout et le compte est membre (état `join`) → son identifiant, rien n'est
+        // modifié ; membre non (dont simplement invité) → `AliasTaken`.
+        if let Some(room_id) = self.resolve_room_alias(&alias).await? {
+            return self.require_joined(room_id, alias.as_ref()).await;
+        }
+        // L'alias n'existe pas → création ; `M_ROOM_IN_USE` (création concurrente) → l'alias est
+        // résolu à nouveau et la même règle s'applique.
+        self.create_private_encrypted_room(alias_localpart, name, &alias)
+            .await
+    }
+
+    /// Invite un utilisateur dans un salon (`src/matrix/client.sdd`, amendement 2026-12-23,
+    /// issue #150). Identifiants validés avant tout réseau ; l'appartenance actuelle est lue sur
+    /// le **serveur** (jamais le seul cache) : `invite` ou `join` → [`Ok`] sans invitation ;
+    /// sinon invitation.
+    ///
+    /// # Errors
+    ///
+    /// [`MatrixError::InvalidId`] si `room_id` ou `user_id` est mal formé — avant toute requête ;
+    /// [`MatrixError::UnknownUser`] si l'utilisateur est inconnu du homeserver (`404
+    /// M_NOT_FOUND` à l'invitation) ; [`MatrixError::InsufficientRights`] sur `403 M_FORBIDDEN`,
+    /// sauf si l'appartenance relue est `invite` ou `join` (course) ; [`MatrixError::RoomUnavailable`]
+    /// si le compte est hors du salon (`403` à la lecture de l'appartenance) ;
+    /// [`MatrixError::Sdk`] ou [`MatrixError::Network`] pour les autres échecs (les erreurs
+    /// retryable sont conservées telles quelles).
+    pub async fn invite(&self, room_id: &str, user_id: &str) -> Result<(), MatrixError> {
+        let room_id = parse_room_id(room_id)?;
+        let user = parse_user_id(user_id)?;
+        let membership = self.room_membership(&room_id, &user).await?;
+        if membership.is_some_and(|membership| membership == "invite" || membership == "join") {
+            return Ok(());
+        }
+        let request = invite_user::v3::Request::new(
+            room_id.clone(),
+            InvitationRecipient::UserId(InviteUserId::new(user.clone())),
+        );
+        match self.inner.client.send(request).await {
+            Ok(_) => Ok(()),
+            Err(err) if matches!(err.client_api_error_kind(), Some(ErrorKind::Forbidden)) => {
+                // `403 M_FORBIDDEN` : droits retirés, sauf course — l'appartenance relue est
+                // `invite` ou `join`. Une relecture en panne reste l'erreur du serveur (retryable
+                // conservée), jamais un refus de droits (issue #150, relecture en panne).
+                match self.room_membership(&room_id, &user).await {
+                    Ok(Some(membership)) if membership == "invite" || membership == "join" => Ok(()),
+                    Ok(_) => Err(MatrixError::InsufficientRights(room_id.to_string())),
+                    Err(err) => Err(err),
+                }
+            }
+            Err(err) => Err(from_invite_error(
+                &matrix_sdk::Error::Http(Box::new(err)),
+                user_id,
+            )),
+        }
+    }
+
+    /// Retire un utilisateur d'un salon (`src/matrix/client.sdd`, amendement 2026-12-23,
+    /// issue #150) : même validation que [`MatrixClient::invite`]. Appartenance absente, `leave`
+    /// ou `ban` → [`Ok`] sans requête de retrait (un bannissement n'est jamais levé) ; sinon
+    /// `kick` (retire un membre comme une invitation).
+    ///
+    /// # Errors
+    ///
+    /// [`MatrixError::InvalidId`] si `room_id` ou `user_id` est mal formé — avant toute requête ;
+    /// [`MatrixError::InsufficientRights`] sur `403 M_FORBIDDEN`, sauf si l'appartenance relue
+    /// est absente ou `leave` ; [`MatrixError::RoomUnavailable`] si le compte est hors du salon
+    /// (`403` à la lecture de l'appartenance) ; [`MatrixError::Sdk`] ou [`MatrixError::Network`]
+    /// pour les autres échecs (les erreurs retryable sont conservées telles quelles).
+    pub async fn remove(&self, room_id: &str, user_id: &str) -> Result<(), MatrixError> {
+        let room_id = parse_room_id(room_id)?;
+        let user = parse_user_id(user_id)?;
+        let removable = self
+            .room_membership(&room_id, &user)
+            .await?
+            .is_some_and(|membership| membership != "leave" && membership != "ban");
+        if !removable {
+            // Absente, `leave` ou `ban` : rien à retirer, aucun bannissement n'est levé.
+            return Ok(());
+        }
+        let request = kick_user::v3::Request::new(room_id.clone(), user.clone());
+        match self.inner.client.send(request).await {
+            Ok(_) => Ok(()),
+            Err(err) if matches!(err.client_api_error_kind(), Some(ErrorKind::Forbidden)) => {
+                // `403` : droits retirés, sauf course — l'appartenance relue est absente ou
+                // `leave`. Une relecture en panne reste l'erreur du serveur (retryable conservée),
+                // jamais un refus de droits (issue #150, relecture en panne).
+                match self.room_membership(&room_id, &user).await {
+                    Ok(None) => Ok(()),
+                    Ok(Some(membership)) if membership == "leave" => Ok(()),
+                    Ok(_) => Err(MatrixError::InsufficientRights(room_id.to_string())),
+                    Err(err) => Err(err),
+                }
+            }
+            Err(err) => Err(from_raw_send(err)),
+        }
+    }
+
+    /// Résout l'alias sur le **serveur** ; `None` si l'alias n'existe pas (`404 M_NOT_FOUND`).
+    /// Les autres échecs sont conservés tels quels (retryable incluse).
+    async fn resolve_room_alias(&self, alias: &RoomAliasId) -> Result<Option<OwnedRoomId>, MatrixError> {
+        let request = get_alias::v3::Request::new(alias.to_owned());
+        match self.inner.client.send(request).await {
+            Ok(response) => Ok(Some(response.room_id)),
+            Err(err) if matches!(err.client_api_error_kind(), Some(ErrorKind::NotFound)) => Ok(None),
+            Err(err) => Err(from_raw_send(err)),
+        }
+    }
+
+    /// Le compte est membre (état `join`, lu sur le **serveur**) du salon résolu **et** le salon
+    /// est chiffré (événement `m.room.encryption` de `state_key` vide portant
+    /// `m.megolm.v1.aes-sha2`, lu dans l'état complet auprès du serveur) → son
+    /// identifiant ; membre non (dont simplement invité), ou salon sans tel événement →
+    /// [`MatrixError::AliasTaken`] de l'alias complet (jamais d'alerte en clair dans un salon
+    /// qu'un tiers aurait créé, arbitré le 2026-12-23).
+    async fn require_joined(&self, room_id: OwnedRoomId, alias: &str) -> Result<String, MatrixError> {
+        let joined = self
+            .inner
+            .client
+            .send(joined_rooms::v3::Request::new())
+            .await
+            .map_err(from_raw_send)?;
+        if joined.joined_rooms.contains(&room_id) && self.room_is_encrypted(&room_id).await? {
+            return Ok(room_id.to_string());
+        }
+        Err(MatrixError::AliasTaken(alias.to_owned()))
+    }
+
+    /// Le salon est chiffré : seul l'événement de type `m.room.encryption` de `state_key`
+    /// **vide** dont `content.algorithm` vaut `m.megolm.v1.aes-sha2` (le même qu'à la création)
+    /// chiffre — un événement du même type sous une autre `state_key`, sans algorithme ou avec un
+    /// autre, ne chiffre rien (`src/matrix/client.sdd`, amendement 2026-12-23, issue #150).
+    /// L'état **complet** (`GET /rooms/{id}/state`) est lu auprès du **serveur**, jamais dans le
+    /// cache du SDK (`src/matrix/client.sdd`, amendement 2026-12-23, issue #150) — un réplica qui
+    /// ne synchronise pas doit répondre juste. Une panne de cette lecture reste une erreur
+    /// retryable conservée telle quelle, jamais prise pour « non chiffré » ; la lecture est
+    /// émise **sans retry** du SDK, comme la lecture d'appartenance : le backoff exponentiel sans
+    /// borne du SDK absorberait une panne passagère.
+    async fn room_is_encrypted(&self, room_id: &RoomId) -> Result<bool, MatrixError> {
+        let request = get_state_events::v3::Request::new(room_id.to_owned());
+        let response = self
+            .inner
+            .client
+            .send(request)
+            .with_request_config(RequestConfig::default().disable_retry())
+            .await
+            .map_err(from_raw_send)?;
+        Ok(response.room_state.iter().any(|event| {
+            event
+                .get_field::<String>("type")
+                .is_ok_and(|field| field.as_deref() == Some("m.room.encryption"))
+                && event
+                    .get_field::<String>("state_key")
+                    .is_ok_and(|field| field.is_some_and(|value| value.is_empty()))
+                && event
+                    .get_field::<serde_json::Value>("content")
+                    .is_ok_and(|field| {
+                        field.is_some_and(|content| {
+                            content.get("algorithm").and_then(serde_json::Value::as_str)
+                                == Some("m.megolm.v1.aes-sha2")
+                        })
+                    })
+        }))
+    }
+
+    /// Création du salon privé chiffré : `preset` `private_chat`, visibilité `private`,
+    /// `room_alias_name`, `name`, et l'état initial `m.room.encryption` **dans** la requête.
+    /// `M_ROOM_IN_USE` (création concurrente) → l'alias est résolu à nouveau et la même règle
+    /// s'applique.
+    async fn create_private_encrypted_room(
+        &self,
+        alias_localpart: &str,
+        name: &str,
+        alias: &RoomAliasId,
+    ) -> Result<String, MatrixError> {
+        let mut request = create_room::v3::Request::default();
+        request.room_alias_name = Some(alias_localpart.to_owned());
+        request.name = Some(name.to_owned());
+        request.preset = Some(create_room::v3::RoomPreset::PrivateChat);
+        request.visibility = Visibility::Private;
+        request.initial_state = vec![
+            InitialStateEvent::with_empty_state_key(RoomEncryptionEventContent::with_recommended_defaults())
+                .to_raw_any(),
+        ];
+        let alias_str = alias.to_string();
+        match self.inner.client.send(request).await {
+            Ok(response) => Ok(response.room_id.to_string()),
+            Err(err) if matches!(err.client_api_error_kind(), Some(ErrorKind::RoomInUse)) => {
+                match self.resolve_room_alias(alias).await? {
+                    Some(room_id) => self.require_joined(room_id, &alias_str).await,
+                    None => Err(MatrixError::AliasTaken(alias_str)),
+                }
+            }
+            Err(err) => Err(from_raw_send(err)),
+        }
+    }
+
+    /// Appartenance d'un utilisateur dans une salle, lue sur le **serveur** (état
+    /// `m.room.member` — jamais le seul cache). `None` : jamais membre. Le compte hors du salon
+    /// (`403` à la lecture) rend [`MatrixError::RoomUnavailable`].
+    ///
+    /// La lecture est émise **sans retry** du SDK : `matrix-sdk` retraye seul les `5xx`/`429`
+    /// (backoff exponentiel, sans limite par défaut), ce qui absorberait une panne passagère de la
+    /// relecture et l'empêcherait de remonter retryable — le Scenario « une relecture en panne ne
+    /// devient pas un refus de droits » (issue #150) exige qu'une erreur retryable soit conservée
+    /// telle quelle pour le retry du step, jamais convertie en `InsufficientRights`.
+    async fn room_membership(&self, room_id: &RoomId, user: &UserId) -> Result<Option<String>, MatrixError> {
+        let request = get_state_event_for_key::v3::Request::new(
+            room_id.to_owned(),
+            StateEventType::RoomMember,
+            user.to_string(),
+        );
+        let response = self
+            .inner
+            .client
+            .send(request)
+            .with_request_config(RequestConfig::default().disable_retry())
+            .await;
+        match response {
+            Ok(response) => {
+                let value: serde_json::Value = serde_json::from_str(response.event_or_content.get())
+                    .map_err(|err| MatrixError::Sdk(format!("état `m.room.member` illisible : {err}")))?;
+                Ok(value
+                    .get("membership")
+                    .and_then(serde_json::Value::as_str)
+                    .map(String::from))
+            }
+            Err(err) if matches!(err.client_api_error_kind(), Some(ErrorKind::NotFound)) => Ok(None),
+            Err(err) if matches!(err.client_api_error_kind(), Some(ErrorKind::Forbidden)) => {
+                Err(MatrixError::RoomUnavailable(room_id.to_string()))
+            }
+            Err(err) => Err(from_raw_send(err)),
+        }
+    }
+
     /// Abonne la persistance des rotations, restaure la session, puis lance la tâche de fond.
     /// L'abonnement précède la restauration pour ne pas manquer un `TokensRefreshed` émis pendant
     /// celle-ci ; la tâche n'écrit qu'une fois la restauration réussie. Le canal des clés en
@@ -570,6 +845,26 @@ fn parse_room_id(room_id: &str) -> Result<OwnedRoomId, MatrixError> {
     RoomId::parse(room_id).map_err(|_| MatrixError::InvalidId(room_id.to_owned()))
 }
 
+/// Identifiant d'utilisateur `@local:domaine` (`src/matrix/client.sdd`, amendement 2026-12-23,
+/// issue #150). Même règle que [`parse_room_id`] : validation commune puis parseur `ruma`.
+fn parse_user_id(user_id: &str) -> Result<OwnedUserId, MatrixError> {
+    validate_user_id(user_id)?;
+    UserId::parse(user_id).map_err(|_| MatrixError::InvalidId(user_id.to_owned()))
+}
+
+/// Localpart d'alias d'un salon (`src/matrix/client.sdd`, amendement 2026-12-23, issue #150) :
+/// non vide, sans `#`, `:` ni blanc.
+fn validate_alias_localpart(localpart: &str) -> Result<(), MatrixError> {
+    if localpart.is_empty()
+        || localpart.contains('#')
+        || localpart.contains(':')
+        || localpart.chars().any(char::is_whitespace)
+    {
+        return Err(MatrixError::InvalidId(localpart.to_owned()));
+    }
+    Ok(())
+}
+
 /// Relation validée : identifiants d'événement convertis, aucune requête réseau implicite
 /// (`src/matrix/client.sdd`, issue #87).
 enum ParsedRelation {
@@ -635,6 +930,24 @@ fn from_edit_error(err: EditError, event_id: &str) -> MatrixError {
             MatrixError::Sdk(err.to_string())
         }
     }
+}
+
+/// Traduit une erreur d'invitation (`src/matrix/client.sdd`, amendement 2026-12-23, issue #150) :
+/// utilisateur inconnu du homeserver (`404 M_NOT_FOUND`) → [`MatrixError::UnknownUser`] de
+/// l'identifiant visé ; le reste suit le traducteur commun [`from_sdk`] (les erreurs retryable
+/// sont conservées telles quelles).
+fn from_invite_error(err: &matrix_sdk::Error, user_id: &str) -> MatrixError {
+    if matches!(err.client_api_error_kind(), Some(ErrorKind::NotFound)) {
+        return MatrixError::UnknownUser(user_id.to_owned());
+    }
+    from_sdk(err)
+}
+
+/// Traduit l'erreur HTTP d'une requête brute (`Client::send`, amendement 2026-12-23, issue #150)
+/// par le traducteur commun : la requête brute rend une `HttpError`, embarquée dans l'erreur du
+/// SDK pour emprunter le même chemin de décision.
+fn from_raw_send(err: matrix_sdk::HttpError) -> MatrixError {
+    from_sdk(&matrix_sdk::Error::Http(Box::new(err)))
 }
 
 /// Message texte, notice ou emote d'un événement de l'historique (`src/matrix/client.sdd`). Rend
@@ -851,14 +1164,15 @@ mod tests {
     use super::{
         MatrixClient, MessageKind, MessageRelation, OAUTH_CLIENT_KEY, SessionImport, apply_thread,
         build_client, build_content, decode_client_id, device_code_ca_certificate, device_code_http_client,
-        encode_client_id, from_edit_error, from_fetch_error, load_client_id, oauth_session, parse_room_id,
-        sdk_ca_certificates, spawn_duplicate_key_watch, text_message,
+        encode_client_id, from_edit_error, from_fetch_error, from_invite_error, load_client_id,
+        oauth_session, parse_room_id, sdk_ca_certificates, spawn_duplicate_key_watch, text_message,
     };
     use crate::matrix::config::{MatrixConfig, TEST_CA_PEM};
     use crate::matrix::device_code::DeviceCodeTokens;
     use crate::matrix::error::MatrixError;
     use crate::matrix::session::{self, StoredSession};
     use crate::matrix::store::{SeaOrmCryptoStore, StoreError};
+    use crate::matrix::testing;
     use matrix_sdk::RoomState;
     use matrix_sdk::SessionMeta;
     use matrix_sdk::SessionTokens;
@@ -873,6 +1187,7 @@ mod tests {
     use matrix_sdk::ruma::events::room::message::{MessageType, RoomMessageEventContent};
     use matrix_sdk::ruma::serde::Raw;
     use matrix_sdk_crypto::store::CryptoStore;
+    use ruma::api::EndpointError;
     use sea_orm::{ConnectOptions, Database, DatabaseConnection};
     use sea_orm_migration::MigratorTrait;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -2020,6 +2335,432 @@ mod tests {
         assert!(
             keys_conflict.load(Ordering::SeqCst),
             "le signal de clés en double doit être mémorisé"
+        );
+    }
+
+    // ---------------------------------------------------------------------------
+    // Amendement 2026-12-23 (issue #150) : salon privé, invitations. Les
+    // Scenarios de l'issue s'exécutent contre le faux homeserver public de
+    // `src/matrix/testing.sdd` — il est l'unique faux pour ces routes.
+    // ---------------------------------------------------------------------------
+
+    /// Client importé contre le faux homeserver public (`src/matrix/testing.sdd`).
+    async fn imported_testing_client(hs: &testing::FakeHomeserver) -> MatrixClient {
+        let db = fresh_db().await;
+        let config = MatrixConfig::new(hs.base_url(), "passphrase-150", "pod-150");
+        MatrixClient::import_session(db, config, hs.session())
+            .await
+            .expect("import_session contre le faux homeserver public")
+    }
+
+    /// Serveur du faux homeserver, extrait de l'identifiant de session `@bot:<serveur>`.
+    fn fake_server(hs: &testing::FakeHomeserver) -> String {
+        hs.session()
+            .user_id
+            .split_once(':')
+            .map_or_else(String::new, |(_, rest)| rest.to_owned())
+    }
+
+    // Scenario: créer deux fois rend le même salon (issue #150) — un faux homeserver
+    // sans l'alias ; `ensure_room` deux fois : le même identifiant, une seule
+    // création, dont la requête porte `private_chat` et l'état initial
+    // `m.room.encryption` (lus par le faux depuis la requête).
+    #[tokio::test]
+    async fn ensure_room_twice_returns_the_same_room() {
+        let hs = testing::FakeHomeserver::start()
+            .await
+            .expect("le faux homeserver écoute sur un port local libre");
+        let client = imported_testing_client(&hs).await;
+        let first = client
+            .ensure_room("alertes", "Alertes")
+            .await
+            .expect("première création du salon");
+        let second = client
+            .ensure_room("alertes", "Alertes")
+            .await
+            .expect("second appel sur l'alias créé");
+        assert_eq!(first, second, "le même identifiant de salle");
+        let rooms = hs.rooms();
+        assert_eq!(rooms.len(), 1, "une seule création");
+        let room = rooms.first().expect("le salon créé");
+        assert_eq!(
+            room.alias,
+            format!("#alertes:{}", fake_server(&hs)),
+            "alias complet"
+        );
+        assert_eq!(room.name, "Alertes", "nom porté par la requête");
+        assert!(room.private, "la requête porte une visibilité `private`");
+        assert!(
+            room.encrypted,
+            "la requête porte l'état initial `m.room.encryption`"
+        );
+        assert!(
+            room.members
+                .iter()
+                .any(|(user, membership)| user == &client.user_id() && membership == "join"),
+            "le compte est membre dès la création : {:?}",
+            room.members
+        );
+    }
+
+    // Scenario: alias pris par un salon étranger (issue #150) — premier cas : un
+    // alias résolu vers un salon dont le compte n'est pas membre → `AliasTaken`.
+    // Second cas : deux créations concurrentes sur un alias libre — l'une crée,
+    // l'autre reçoit `M_ROOM_IN_USE`, résout l'alias à nouveau et trouve le salon
+    // dont le compte est membre : le même identifiant, une seule salle.
+    #[tokio::test]
+    async fn ensure_room_distinguishes_a_taken_alias() {
+        let hs = testing::FakeHomeserver::start()
+            .await
+            .expect("le faux homeserver écoute sur un port local libre");
+        hs.add_foreign_room("alertes");
+        let client = imported_testing_client(&hs).await;
+        let result = client.ensure_room("alertes", "Alertes").await;
+        assert!(
+            matches!(&result, Err(MatrixError::AliasTaken(alias)) if alias.starts_with("#alertes:")),
+            "AliasTaken de l'alias complet attendu, obtenu : {result:?}"
+        );
+        assert_eq!(hs.rooms().len(), 1, "le salon étranger n'est pas modifié");
+
+        let hs = testing::FakeHomeserver::start()
+            .await
+            .expect("le faux homeserver écoute sur un port local libre");
+        let client = imported_testing_client(&hs).await;
+        let (first, second) = tokio::join!(
+            client.ensure_room("concurrentes", "Concurrentes"),
+            client.ensure_room("concurrentes", "Concurrentes"),
+        );
+        let first = first.expect("création concurrente réussie");
+        let second = second.expect("création concurrente rejouée (M_ROOM_IN_USE résolu)");
+        assert_eq!(first, second, "le même identifiant de salle");
+        assert_eq!(hs.rooms().len(), 1, "une seule salle créée");
+    }
+
+    // Scenario: un salon rejoint mais en clair est refusé (issue #150) — un alias
+    // résolu vers un salon dont le compte est membre mais qui n'a pas de
+    // `m.room.encryption` (`add_plain_room`) : `AliasTaken` de l'alias complet, rien
+    // n'est créé ni envoyé ; si la lecture d'état échoue passagèrement
+    // (`fail_state_read`), l'erreur est retryable, jamais prise pour « non chiffré ».
+    #[tokio::test]
+    async fn joined_plain_room_is_refused() {
+        let hs = testing::FakeHomeserver::start()
+            .await
+            .expect("le faux homeserver écoute sur un port local libre");
+        hs.add_plain_room("alertes");
+        let client = imported_testing_client(&hs).await;
+        let result = client.ensure_room("alertes", "Alertes").await;
+        assert!(
+            matches!(&result, Err(MatrixError::AliasTaken(alias))
+                if alias == &format!("#alertes:{}", fake_server(&hs))),
+            "AliasTaken de l'alias complet attendu, obtenu : {result:?}"
+        );
+        assert_eq!(hs.rooms().len(), 1, "rien n'est créé ni modifié");
+        assert!(hs.sent().is_empty(), "rien n'est envoyé");
+        // Panne passagère de la lecture d'état complet : l'erreur est retryable,
+        // jamais un refus d'alias ni un « non chiffré ».
+        let plain = hs.rooms().into_iter().next().expect("le salon en clair");
+        hs.fail_state_read(&plain.id);
+        let result = client.ensure_room("alertes", "Alertes").await;
+        assert!(
+            matches!(result, Err(MatrixError::Network { retryable: true, .. })),
+            "lecture d'état en panne : erreur retryable attendue, jamais AliasTaken, obtenu : {result:?}"
+        );
+    }
+
+    // Scenario: un faux événement de chiffrement ne trompe pas (issue #150) — seul
+    // l'événement `m.room.encryption` de `state_key` **vide** dont
+    // `content.algorithm` vaut `m.megolm.v1.aes-sha2` (le même qu'à la création)
+    // chiffre : un salon en clair dont le compte est membre portant un faux
+    // événement — sous une autre `state_key`, sans algorithme, avec un autre
+    // algorithme, ou d'un autre type — est refusé (`AliasTaken`), jamais tenu
+    // pour chiffré.
+    #[tokio::test]
+    async fn fake_encryption_event_does_not_deceive() {
+        let hs = testing::FakeHomeserver::start()
+            .await
+            .expect("le faux homeserver écoute sur un port local libre");
+        hs.add_plain_room("cle-etrangere");
+        hs.add_plain_room("sans-algorithme");
+        hs.add_plain_room("autre-algorithme");
+        hs.add_plain_room("autre-type");
+        let client = imported_testing_client(&hs).await;
+        let cases = [
+            // Sous une autre `state_key` que la clé vide.
+            (
+                "cle-etrangere",
+                "m.room.encryption",
+                "x",
+                serde_json::json!({"algorithm": "m.megolm.v1.aes-sha2"}),
+            ),
+            // `state_key` vide, mais sans `algorithm`.
+            ("sans-algorithme", "m.room.encryption", "", serde_json::json!({})),
+            // `state_key` vide, mais avec un autre algorithme.
+            (
+                "autre-algorithme",
+                "m.room.encryption",
+                "",
+                serde_json::json!({"algorithm": "m.megolm.v2.aes-sha256"}),
+            ),
+            // D'un autre type, à `state_key` vide, portant l'algorithme megolm de la
+            // création : seul le `type` manque à la condition.
+            (
+                "autre-type",
+                "m.room.topic",
+                "",
+                serde_json::json!({"algorithm": "m.megolm.v1.aes-sha2"}),
+            ),
+        ];
+        for (localpart, event_type, state_key, content) in cases {
+            let room = hs
+                .rooms()
+                .into_iter()
+                .find(|room| room.alias == format!("#{localpart}:{}", fake_server(&hs)))
+                .expect("le salon en clair du cas existe");
+            hs.add_state_event(&room.id, event_type, state_key, content);
+            let result = client.ensure_room(localpart, "Salon").await;
+            assert!(
+                matches!(&result, Err(MatrixError::AliasTaken(alias))
+                    if alias == &format!("#{localpart}:{}", fake_server(&hs))),
+                "faux chiffrement ({localpart}, type {event_type}, state_key {state_key:?}) → \
+                 AliasTaken de l'alias complet attendu, obtenu : {result:?}"
+            );
+        }
+        assert_eq!(hs.rooms().len(), 4, "rien n'est créé ni modifié");
+        assert!(hs.sent().is_empty(), "rien n'est envoyé");
+    }
+
+    // Scenario: inviter et retirer sont rejouables (issue #150) — un salon du
+    // compte et un utilisateur ; `invite` deux fois puis `remove` deux fois :
+    // quatre `Ok`, et `@ana` termine retirée (`leave`). La seconde invitation lit
+    // l'appartenance `invite` et n'émet rien ; le second retrait lit `leave` et
+    // n'émet rien — l'état final du faux le prouve.
+    #[tokio::test]
+    async fn invite_and_remove_are_replayable() {
+        let hs = testing::FakeHomeserver::start()
+            .await
+            .expect("le faux homeserver écoute sur un port local libre");
+        let ana = format!("@ana:{}", fake_server(&hs));
+        hs.add_user(&ana);
+        let client = imported_testing_client(&hs).await;
+        let room_id = client
+            .ensure_room("salon", "Salon")
+            .await
+            .expect("le salon est créé");
+        client.invite(&room_id, &ana).await.expect("première invitation");
+        client
+            .invite(&room_id, &ana)
+            .await
+            .expect("invitation rejouée : appartenance `invite` lue, rien n'est émis");
+        client.remove(&room_id, &ana).await.expect("premier retrait");
+        client
+            .remove(&room_id, &ana)
+            .await
+            .expect("retrait rejoué : appartenance `leave` lue, rien n'est émis");
+        let rooms = hs.rooms();
+        let room = rooms.first().expect("le salon");
+        assert_eq!(
+            room.members
+                .iter()
+                .find(|(user, _)| user == &ana)
+                .map(|(_, membership)| membership.as_str()),
+            Some("leave"),
+            "@ana termine retirée : {:?}",
+            room.members
+        );
+    }
+
+    // Scenario: les refus sont distingués (issue #150) — volets 404 et 403 contre
+    // le faux homeserver ; le volet 429 est joué en unité plus bas (la surface du
+    // faux, fixée par `src/matrix/testing.sdd`, n'a pas de réglage pour ce statut).
+    #[tokio::test]
+    async fn invite_refusals_are_distinguished() {
+        let hs = testing::FakeHomeserver::start()
+            .await
+            .expect("le faux homeserver écoute sur un port local libre");
+        let client = imported_testing_client(&hs).await;
+        let room_id = client
+            .ensure_room("salon", "Salon")
+            .await
+            .expect("le salon est créé");
+        // 404 M_NOT_FOUND : un utilisateur inconnu du homeserver.
+        let stranger = format!("@inconnu:{}", fake_server(&hs));
+        let result = client.invite(&room_id, &stranger).await;
+        assert!(
+            matches!(&result, Err(MatrixError::UnknownUser(id)) if *id == stranger),
+            "UnknownUser de l'utilisateur visé attendu, obtenu : {result:?}"
+        );
+        // 403 M_FORBIDDEN : droits retirés (`deny`), un utilisateur connu.
+        let ana = format!("@ana:{}", fake_server(&hs));
+        hs.add_user(&ana);
+        hs.deny(&room_id);
+        let result = client.invite(&room_id, &ana).await;
+        assert!(
+            matches!(&result, Err(MatrixError::InsufficientRights(id)) if *id == room_id),
+            "InsufficientRights de la salle attendu, obtenu : {result:?}"
+        );
+    }
+
+    // Scenario: un postulant est retiré, un banni reste banni (issue #150) —
+    // un utilisateur en `knock` reçoit un `kick` (le `Must` : absente, `leave`
+    // ou `ban` uniquement rend `Ok` sans requête) ; un utilisateur en `ban` ne
+    // déclenche aucune requête de retrait et reste banni.
+    #[tokio::test]
+    async fn knock_is_kicked_and_ban_stays_banned() {
+        let hs = testing::FakeHomeserver::start()
+            .await
+            .expect("le faux homeserver écoute sur un port local libre");
+        let client = imported_testing_client(&hs).await;
+        let room_id = client
+            .ensure_room("salon", "Salon")
+            .await
+            .expect("le salon est créé");
+        let postulant = format!("@postulant:{}", fake_server(&hs));
+        let banni = format!("@banni:{}", fake_server(&hs));
+        hs.set_membership(&room_id, &postulant, "knock");
+        hs.set_membership(&room_id, &banni, "ban");
+        client
+            .remove(&room_id, &postulant)
+            .await
+            .expect("retrait du postulant : un kick est émis");
+        client
+            .remove(&room_id, &banni)
+            .await
+            .expect("retrait du banni : aucun bannissement n'est levé");
+        assert_eq!(
+            hs.membership_requests(),
+            vec![("kick".to_owned(), room_id.clone(), postulant.clone())],
+            "un seul kick, pour le postulant : {:?}",
+            hs.membership_requests()
+        );
+        let rooms = hs.rooms();
+        let room = rooms.first().expect("le salon");
+        assert_eq!(
+            room.members
+                .iter()
+                .find(|(user, _)| user == &banni)
+                .map(|(_, membership)| membership.as_str()),
+            Some("ban"),
+            "le banni reste banni : {:?}",
+            room.members
+        );
+    }
+
+    // Scenario: une relecture en panne ne devient pas un refus de droits
+    // (issue #150) — une invitation puis un retrait répondant `403` (droits
+    // retirés, `deny`), dont la relecture de l'appartenance qui suit répond
+    // `502` (panne passagère, `fail_membership_read`) : l'erreur est retryable
+    // (`Network`), jamais `InsufficientRights`.
+    #[tokio::test]
+    async fn failed_membership_read_is_not_a_rights_refusal() {
+        let hs = testing::FakeHomeserver::start()
+            .await
+            .expect("le faux homeserver écoute sur un port local libre");
+        let ana = format!("@ana:{}", fake_server(&hs));
+        hs.add_user(&ana);
+        let client = imported_testing_client(&hs).await;
+        let room_id = client
+            .ensure_room("salon", "Salon")
+            .await
+            .expect("le salon est créé");
+        // Volet invitation : l'invitation répond `403`, la relecture qui suit
+        // répond `502` (l'armement est consommé par cette relecture).
+        hs.deny(&room_id);
+        hs.fail_membership_read(&room_id);
+        let result = client.invite(&room_id, &ana).await;
+        assert!(
+            matches!(result, Err(MatrixError::Network { retryable: true, .. })),
+            "invitation : erreur retryable attendue, jamais InsufficientRights, obtenu : {result:?}"
+        );
+        // Volet retrait : `@ana` est remise `invite` (retrait possible), la
+        // panne est réarmée ; le retrait répond `403`, la relecture `502`.
+        hs.set_membership(&room_id, &ana, "invite");
+        hs.fail_membership_read(&room_id);
+        let result = client.remove(&room_id, &ana).await;
+        assert!(
+            matches!(result, Err(MatrixError::Network { retryable: true, .. })),
+            "retrait : erreur retryable attendue, jamais InsufficientRights, obtenu : {result:?}"
+        );
+    }
+
+    // Scenario: les demandes de création et de retrait sont exactes (issue
+    // #150) — la création porte `preset` `private_chat` et `visibility` `private`
+    // ou absente (défaut du protocole, que `ruma` n'écrit pas sur le fil), jamais
+    // `public` ; deux `invite` puis deux `remove` ne reçoivent qu'une seule
+    // invitation et un seul `kick`.
+    #[tokio::test]
+    async fn creation_and_removal_requests_are_exact() {
+        let hs = testing::FakeHomeserver::start()
+            .await
+            .expect("le faux homeserver écoute sur un port local libre");
+        let ana = format!("@ana:{}", fake_server(&hs));
+        hs.add_user(&ana);
+        let client = imported_testing_client(&hs).await;
+        let room_id = client
+            .ensure_room("salon", "Salon")
+            .await
+            .expect("le salon est créé");
+        client.invite(&room_id, &ana).await.expect("première invitation");
+        client
+            .invite(&room_id, &ana)
+            .await
+            .expect("invitation rejouée : rien n'est émis");
+        client.remove(&room_id, &ana).await.expect("premier retrait");
+        client
+            .remove(&room_id, &ana)
+            .await
+            .expect("retrait rejoué : rien n'est émis");
+        let rooms = hs.rooms();
+        let room = rooms.first().expect("le salon");
+        assert_eq!(
+            room.preset.as_deref(),
+            Some("private_chat"),
+            "preset porté par la requête de création"
+        );
+        // `visibility` : `private` ou absente (défaut du protocole, que `ruma` n'écrit pas
+        // sur le fil — `Private` est la valeur par défaut, sautée à la sérialisation),
+        // jamais `public`.
+        assert!(
+            matches!(room.visibility.as_deref(), None | Some("private")),
+            "visibility `private` ou absente, jamais `public` ; obtenu : {:?}",
+            room.visibility
+        );
+        assert_eq!(
+            hs.membership_requests(),
+            vec![
+                ("invite".to_owned(), room_id.clone(), ana.clone()),
+                ("kick".to_owned(), room_id, ana),
+            ],
+            "une seule invitation et un seul kick : {:?}",
+            hs.membership_requests()
+        );
+    }
+
+    /// `matrix_sdk::Error` construite par le chemin public réel (réponse HTTP →
+    /// `RumaApiError`), comme dans les tests de `src/matrix/error.rs`.
+    fn sdk_http_error(status: u16, body: &str) -> matrix_sdk::Error {
+        let response = ruma::exports::http::Response::builder()
+            .status(status)
+            .body(body.as_bytes())
+            .expect("réponse de test valide");
+        let api_error = matrix_sdk::RumaApiError::from_http_response(response);
+        matrix_sdk::Error::Http(Box::new(matrix_sdk::HttpError::Api(Box::new(
+            ruma::api::error::FromHttpResponseError::Server(api_error),
+        ))))
+    }
+
+    // Scenario: les refus sont distingués (issue #150) — volet 429 : le faux
+    // homeserver n'a pas de réglage pour ce statut ; la décision retryable est
+    // celle du traducteur commun, conservée telle quelle par `from_invite_error`.
+    #[test]
+    fn invite_retryable_failure_is_kept() {
+        let err = sdk_http_error(
+            429,
+            r#"{"errcode":"M_LIMIT_EXCEEDED","error":"Too many requests","retry_after_ms":1000}"#,
+        );
+        let translated = from_invite_error(&err, "@bob:example.org");
+        assert!(
+            matches!(translated, MatrixError::Network { retryable: true, .. }),
+            "429 conservé retryable, obtenu : {translated:?}"
         );
     }
 }

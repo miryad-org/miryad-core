@@ -133,6 +133,11 @@ dont la remontée de code et de spec n'est pas prête) consommera `MatrixEventHa
 - **FR-18 - MUST:** L'hôte peut remettre à zéro le magasin d'un compte, par un appel explicite ; la crate ne le fait jamais
   d'elle-même.
     - **Realized by:** `SpecDD /src/matrix/store/crypto.sdd`
+- **FR-19 - MUST:** Un hôte peut créer ou retrouver, à partir d'un alias local, un salon privé sur invitation, hors annuaire et chiffré dès la création, puis y
+  inviter et en retirer un utilisateur ; les trois opérations sont idempotentes et distinguent utilisateur inconnu, droits insuffisants, alias pris par un
+  salon étranger, et échec rejouable ou définitif.
+    - **Source:** issue #150 (2026-12-23), besoin d'un bot « prêt à l'emploi »
+    - **Realized by:** SpecDD /src/matrix/client.sdd
 
 ## Constraints
 

@@ -11,6 +11,9 @@ Purpose:
 Owns:
   ./routes.rs
 
+Can modify:
+  ../reasoning.rs : `effective_default` passe `pub(crate)`, seulement.
+
 References:
   ./mod.sdd — montage ; ./sse.sdd — flux ; ../interactive/manager.sdd ; ../interactive/activation.sdd ; ../error.sdd — `LymailleError` ;
   ../../rest/error.sdd — @RestError ; /dsd/miryad-core/lymaille.md — `FR-12`, `DEC-25`, `AC-16`
@@ -41,7 +44,7 @@ Must:
   **Amendement 2026-12-13** :
     (#114) chaque ligne de la liste porte `context` (chaîne, vide sans contexte) et `updated_at` (RFC 3339 UTC, dernière activité) ; `?context=`
     filtre par égalité exacte ; l'ordre reste du plus récent au plus ancien.
-    (#122) l'historique rend **un seul** `turn_ended` par tour, pour le dernier texte d'assistant non vide du tour ; les textes d'assistant non
+    (#122) l'historique rend **un seul** `turn_ended` par tour, pour le dernier texte d'assistant non vide du tour (réserve 2026-12-23 : voir Scenario « le turn_ended ferme le tour » quand ce texte porte des appels) ; les textes d'assistant non
     vides qui le précèdent dans le même tour sont rendus en `text_delta { turn, text }`, à leur place et expurgés, comme le flux. Les événements
     `script` relus gardent leur source (./../interactive/event.sdd).
 
@@ -188,6 +191,21 @@ Scenario: un tour texte, outil, texte n'a qu'une fin
   When l'historique est lu
   Then `user_message`, `text_delta`, `tool_call_summary`, `turn_ended` avec le dernier texte
 
+Scenario: l'historique rend le raisonnement avant la réponse
+  Given un message d'assistant persisté avec un raisonnement et un texte
+  When `GET /conversations/{id}/history`
+  Then un `reasoning_delta` du même tour précède le `turn_ended` ; un message sans raisonnement n'en produit aucun
+
+Scenario: un raisonnement désactivé ne revient pas au rechargement
+  Given un message d'assistant persisté avec un raisonnement, et un plafond effectif désactivé (puis nul)
+  When l'historique est rendu
+  Then aucun `reasoning_delta` ; avec un plafond de 3 caractères, le raisonnement rendu en a 3
+
+Scenario: le turn_ended ferme le tour, après ses appels
+  Given un tour dont le dernier texte non vide est porté par un message qui a aussi des appels d'outil, suivi d'une réponse vide
+  When `GET /conversations/{id}/history`
+  Then ce texte est rendu en `text_delta` à sa place, puis les `tool_call_summary`, et `turn_ended` (`response` vide) est le DERNIER événement du tour
+
 Scenario: l'historique avec scripts=true rend le source et le résultat d'un rhai_pad, expurgés (issue #144)
   Given une session persistée dont un message d'assistant porte un `ToolCall` `rhai_pad` (argument `script` contenant un secret connu du `Redactor`) suivi de son `Message::ToolResult`
   When `GET …/history?scripts=true`
@@ -202,3 +220,6 @@ Scenario: l'option ne livre que rhai_pad et refuse une valeur invalide (issue #1
   Given un message d'assistant portant un `ToolCall` d'un autre outil, avec arguments et résultat
   When `GET …/history?scripts=true`, puis `GET …/history?scripts=oui`
   Then le premier rend un `tool_call_summary` sans `script` ni argument ; le second rend `422`
+  [x] Raisonnement dans l'historique (2026-12-23) : `render_history` rend, pour un `Message::Assistant` qui porte un raisonnement non vide, un `ReasoningDelta { turn, text }` AVANT son texte et ses `ToolCallSummary`, expurgé comme le reste, borné par tour au plafond par défaut du processus (../../reasoning.sdd ; défaut désactivé : rien). Les messages `Discarded` restent muets. Test d'abord. — Validé 2026-12-23 (validator Sonnet PASS : cinq profils, hack, tree, lint).
+  [x] Plafond effectif (2026-12-23) : l'historique borne le raisonnement au défaut **effectif** du processus, `reasoning::effective_default()` (../reasoning.sdd), et non à la constante `DEFAULT_REASONING_CAP_CHARS` : `None` ou `Some(0)` → aucun `reasoning_delta` ; `Some(n)` → `n` caractères au plus par tour. Le rendu reçoit le plafond en paramètre, pour être testé sans la cellule de processus. Test d'abord. — Validé 2026-12-23 (validator Sonnet PASS : cinq profils, hack, tree, lint).
+  [x] Fin de tour (2026-12-23) : aujourd'hui `turn_ended` peut précéder les appels d'outil du même tour, que le client perd au rechargement. `turn_ended` est toujours le dernier événement d'un tour rendu ; si le message du dernier texte porte des appels, le texte sort en `text_delta` et `turn_ended.response` est vide. Test d'abord. — Validé 2026-12-23 (validator Sonnet PASS : cinq profils, hack, tree, lint).

@@ -77,6 +77,21 @@ pub enum MatrixError {
     /// jamais par `from_sdk`.
     #[error("MRD-MATRIX-015: store passphrase does not open this crypto store: restore it or reset_store")]
     StorePassphrase,
+    /// Utilisateur inconnu du homeserver : l'invitation le vise, le serveur ne le connaît pas.
+    /// Non retryable (amendement 2026-12-23, issue #150). Décidée par ./client.rs, jamais par
+    /// `from_sdk`.
+    #[error("MRD-MATRIX-016: unknown user on the homeserver: {0}")]
+    UnknownUser(String),
+    /// Droits insuffisants dans la salle : le compte n'a pas le droit d'inviter ou de retirer.
+    /// Non retryable (amendement 2026-12-23, issue #150). Décidée par ./client.rs, jamais par
+    /// `from_sdk`.
+    #[error("MRD-MATRIX-017: insufficient rights in room: {0}")]
+    InsufficientRights(String),
+    /// Alias pris par un salon inutilisable : le compte n'en est pas membre, ou le salon n'est
+    /// pas chiffré. Non retryable (amendement 2026-12-23, issue #150). Décidée par
+    /// ./client.rs, jamais par `from_sdk`.
+    #[error("MRD-MATRIX-018: room alias taken by an unusable room (not a member, or not encrypted): {0}")]
+    AliasTaken(String),
 }
 
 impl MatrixError {
@@ -443,6 +458,44 @@ mod tests {
             },
             MatrixError::StoreKeysConflict,
             MatrixError::StorePassphrase,
+        ];
+        for err in cases {
+            assert!(!err.retryable(), "variante non retryable : {err}");
+        }
+    }
+
+    // Amendement 2026-12-23 (issue #150) : les codes `-016` à `-018` sont stables, Display exact
+    // au caractère près (égalité stricte, comme pour `-009`/`-010`).
+    #[test]
+    fn issue_150_variant_codes_and_displays_are_stable() {
+        let cases = [
+            (
+                MatrixError::UnknownUser("@ana:example.org".into()),
+                "MRD-MATRIX-016: unknown user on the homeserver: @ana:example.org",
+            ),
+            (
+                MatrixError::InsufficientRights("!room:example.org".into()),
+                "MRD-MATRIX-017: insufficient rights in room: !room:example.org",
+            ),
+            (
+                MatrixError::AliasTaken("#alertes:example.org".into()),
+                "MRD-MATRIX-018: room alias taken by an unusable room (not a member, or not \
+                 encrypted): #alertes:example.org",
+            ),
+        ];
+        for (err, expected) in cases {
+            assert_eq!(err.to_string(), expected, "Display de {err:?}");
+        }
+    }
+
+    // Amendement 2026-12-23 (issue #150) : les trois variantes neuves sont toutes non
+    // retryables (`Must`) — décidées par ./client.rs, jamais par `from_sdk`.
+    #[test]
+    fn issue_150_variants_are_not_retryable() {
+        let cases = [
+            MatrixError::UnknownUser("@ana:example.org".into()),
+            MatrixError::InsufficientRights("!room:example.org".into()),
+            MatrixError::AliasTaken("#alertes:example.org".into()),
         ];
         for err in cases {
             assert!(!err.retryable(), "variante non retryable : {err}");

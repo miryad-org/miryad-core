@@ -407,6 +407,14 @@ impl DynInference for HangInference {
     ) -> Pin<Box<dyn Future<Output = Result<InferenceResponse, InferenceError>> + Send + 'a>> {
         self.complete_dyn(request)
     }
+
+    fn stream_events_dyn<'a>(
+        &'a self,
+        request: InferenceRequest,
+        _fragments: &'a mut (dyn FnMut(InferenceFragment) + Send + 'a),
+    ) -> Pin<Box<dyn Future<Output = Result<InferenceResponse, InferenceError>> + Send + 'a>> {
+        self.complete_dyn(request)
+    }
 }
 
 struct HangFactory;
@@ -4459,5 +4467,38 @@ async fn une_erreur_du_stream_est_propagee() {
     assert!(
         fragments.is_empty(),
         "aucun callback n'est invoque sur une erreur de stream"
+    );
+}
+
+/// Scenario « le flux typé du sous-agent garde l'ordre du provider » (amendement du
+/// 2026-12-23) : les fragments typés du provider traversent l'adaptateur du step séparément
+/// et dans leur ordre d'émission, sans le repli agrégé qui émettrait tout le raisonnement
+/// après le texte.
+#[tokio::test]
+async fn le_flux_typed_du_sous_agent_garde_lordre_du_provider() {
+    let response = final_text("alpha beta gamma");
+    let fragments_attendus = vec![
+        ::lymaille::InferenceFragment::Reasoning("r1".to_owned()),
+        ::lymaille::InferenceFragment::Text("t1".to_owned()),
+        ::lymaille::InferenceFragment::Reasoning("r2".to_owned()),
+    ];
+    let inner: Arc<dyn DynInference> = Arc::new(
+        ScriptedProvider::new(vec![Ok(response.clone())])
+            .with_typed_fragments(vec![fragments_attendus.clone()]),
+    );
+    let provider = DynProvider(inner);
+    let mut fragments = Vec::new();
+    let result = ::lymaille::InferenceProvider::stream_events(&provider, request_pour_stream(), |fragment| {
+        fragments.push(fragment);
+    })
+    .await;
+
+    assert_eq!(
+        fragments, fragments_attendus,
+        "les fragments typés sont transmis séparément et dans l'ordre d'émission du provider"
+    );
+    assert!(
+        result.is_ok(),
+        "la réponse du provider est retournée sans transformation"
     );
 }

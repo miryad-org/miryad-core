@@ -57,6 +57,7 @@ use ::lymaille::DEFAULT_SUMMARY_PROMPT;
 use ::lymaille::DefaultStrategy;
 use ::lymaille::EventSink;
 use ::lymaille::InferenceError;
+use ::lymaille::InferenceFragment;
 use ::lymaille::InferenceProvider;
 use ::lymaille::InferenceRequest;
 use ::lymaille::InferenceResponse;
@@ -213,6 +214,16 @@ pub(crate) trait DynInference: Send + Sync {
         request: InferenceRequest,
         fragments: &'a mut (dyn FnMut(&str) + Send + 'a),
     ) -> Pin<Box<dyn Future<Output = Result<InferenceResponse, InferenceError>> + Send + 'a>>;
+
+    /// Flux typé (amendement du 2026-12-23, `./subagent_step.sdd`) : délègue à
+    /// [`InferenceProvider::stream_events`] du provider sous-jacent, fragments typés dans leur
+    /// ordre de réception. Sans lui le repli par défaut de `lymaille` émet tout le raisonnement
+    /// après le texte.
+    fn stream_events_dyn<'a>(
+        &'a self,
+        request: InferenceRequest,
+        fragments: &'a mut (dyn FnMut(InferenceFragment) + Send + 'a),
+    ) -> Pin<Box<dyn Future<Output = Result<InferenceResponse, InferenceError>> + Send + 'a>>;
 }
 
 impl<P> DynInference for P
@@ -232,6 +243,14 @@ where
         fragments: &'a mut (dyn FnMut(&str) + Send + 'a),
     ) -> Pin<Box<dyn Future<Output = Result<InferenceResponse, InferenceError>> + Send + 'a>> {
         Box::pin(self.stream(request, fragments))
+    }
+
+    fn stream_events_dyn<'a>(
+        &'a self,
+        request: InferenceRequest,
+        fragments: &'a mut (dyn FnMut(InferenceFragment) + Send + 'a),
+    ) -> Pin<Box<dyn Future<Output = Result<InferenceResponse, InferenceError>> + Send + 'a>> {
+        Box::pin(self.stream_events(request, fragments))
     }
 }
 
@@ -267,6 +286,20 @@ impl InferenceProvider for DynProvider {
         F: FnMut(&str) + Send,
     {
         Box::pin(async move { self.0.stream_dyn(request, &mut fragments).await })
+    }
+
+    /// Flux typé (amendement du 2026-12-23, `./subagent_step.sdd`) : délègue au `stream_events`
+    /// du client sous-jacent plutôt que de laisser le repli par défaut de `lymaille` émettre tout
+    /// le raisonnement après le texte.
+    fn stream_events<F>(
+        &self,
+        request: InferenceRequest,
+        mut fragments: F,
+    ) -> impl Future<Output = Result<InferenceResponse, InferenceError>> + Send
+    where
+        F: FnMut(InferenceFragment) + Send,
+    {
+        Box::pin(async move { self.0.stream_events_dyn(request, &mut fragments).await })
     }
 }
 

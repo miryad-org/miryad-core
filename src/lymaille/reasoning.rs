@@ -43,8 +43,10 @@ pub fn configure_reasoning(cap_chars: Option<u64>) -> Result<(), LymailleError> 
         .map_err(|_| LymailleError::Config("reasoning default already configured".to_string()))
 }
 
-/// Défaut effectif du processus : la cellule posée, sinon le plafond documenté.
-fn effective_default() -> Option<u64> {
+/// Défaut effectif du processus : la cellule posée, sinon le plafond documenté. Consommé par
+/// [`apply_default`] et par `./http/routes.rs` (rendu de l'historique, tâche « Plafond effectif »
+/// de `./http/routes.sdd`, 2026-12-23).
+pub(crate) fn effective_default() -> Option<u64> {
     match DEFAULT_CAP.get() {
         Some(cap) => *cap,
         None => Some(DEFAULT_REASONING_CAP_CHARS),

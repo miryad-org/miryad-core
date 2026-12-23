@@ -405,6 +405,11 @@ Scenario: un step de workflow voit les toolsets ajoutés pour son propriétaire
   When un run d'`alice` puis un run de `bob` exécutent le même step
   Then seul le sous-agent d'`alice` monte `G_extra`
 
+Scenario: le flux typé du sous-agent garde l'ordre du provider
+  Given un provider factice qui émet `Reasoning("r1")`, `Text("t1")` puis `Reasoning("r2")` via @InferenceProvider::stream_events
+  When le `DynProvider` du step appelle `stream_events`
+  Then les callbacks reçoivent les trois fragments dans cet ordre
+
 Scenario: le stream du sous-agent délègue les fragments du provider (issue #147)
   Given un provider factice qui émet `alpha`, `beta` puis `gamma` via @InferenceProvider::stream
   When @DynProvider::stream est appelé sur l'adaptateur du step
@@ -416,3 +421,4 @@ Scenario: une erreur du stream du sous-agent est propagée (issue #147)
   When @DynProvider::stream est appelé
   Then la même @InferenceError est rendue
   And aucun callback n'est invoqué
+  [x] Flux typé (2026-12-23) : le `DynProvider` de ce fichier délègue aussi `stream_events` (voir ../lymaille/interactive/assemble.sdd) ; test d'abord. — Validé 2026-12-23 (validator Sonnet PASS : cinq profils, hack, tree, lint).

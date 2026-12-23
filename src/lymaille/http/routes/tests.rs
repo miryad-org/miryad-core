@@ -7,6 +7,7 @@ use super::cancel_conversation;
 use super::close_conversation;
 use super::create_conversation;
 use super::discard_draft_route;
+use super::effective_default;
 use super::forward_token;
 use super::history;
 use super::history_events;
@@ -617,8 +618,8 @@ async fn l_historique_avec_scripts_true_rend_le_source_et_le_resultat_d_un_rhai_
     redactor
         .add_secret("SECRET-CONNU-DU-REDACTEUR")
         .expect("le secret de fixture est assez long");
-    let json =
-        serde_json::to_value(super::render_history_scripts(&state, &redactor)).expect("le rendu sérialise");
+    let rendu = super::render_history_scripts(&state, &redactor, effective_default());
+    let json = serde_json::to_value(rendu).expect("le rendu sérialise");
     assert_eq!(
         json,
         json!([
@@ -723,8 +724,12 @@ async fn l_historique_avec_scripts_true_rend_le_source_et_le_resultat_d_un_rhai_
 #[tokio::test(flavor = "multi_thread")]
 async fn sans_l_option_l_historique_reste_muet_sur_les_scripts() {
     let state = session_rhai_pad();
-    let json = serde_json::to_value(super::render_history(&state, &::lymaille::Redactor::new()))
-        .expect("le rendu sérialise");
+    let json = serde_json::to_value(super::render_history(
+        &state,
+        &::lymaille::Redactor::new(),
+        effective_default(),
+    ))
+    .expect("le rendu sérialise");
     assert_eq!(
         json,
         json!([
@@ -850,6 +855,256 @@ async fn l_option_ne_livre_que_rhai_pad_et_refuse_une_valeur_invalide() {
         status,
         StatusCode::UNPROCESSABLE_ENTITY,
         "une valeur non booleenne est refusee"
+    );
+}
+
+/// Scenario « l'historique rend le raisonnement avant la réponse » (tâche « Raisonnement
+/// dans l'historique », 2026-12-23) : un message d'assistant persisté portant un raisonnement
+/// et un texte rend, au niveau du mapping, un `reasoning_delta` du même tour **avant** le
+/// `turn_ended` ; un message sans raisonnement n'en produit aucun. Au niveau HTTP, la même
+/// session sert les mêmes événements via `GET …/history`.
+#[tokio::test(flavor = "multi_thread")]
+async fn l_historique_rend_le_raisonnement_avant_la_reponse() {
+    let state = state_history_fixture(
+        "s-raisonnement",
+        json!([
+            { "role": "user", "content": "bonjour" },
+            {
+                "role": "assistant",
+                "content": "voila",
+                "reasoning": { "emitter": "m1", "text": "pense" },
+                "tool_calls": []
+            }
+        ]),
+    );
+    let json = serde_json::to_value(history_events(&state)).expect("le rendu sérialise");
+    assert_eq!(
+        json,
+        json!([
+            {
+                "session": "s-raisonnement",
+                "at": state_at_rfc3339(),
+                "kind": { "type": "user_message", "turn": 1, "text": "bonjour" }
+            },
+            {
+                "session": "s-raisonnement",
+                "at": state_at_rfc3339(),
+                "kind": { "type": "reasoning_delta", "turn": 1, "text": "pense" }
+            },
+            {
+                "session": "s-raisonnement",
+                "at": state_at_rfc3339(),
+                "kind": {
+                    "type": "turn_ended",
+                    "turn": 1,
+                    "outcome": "valid",
+                    "response": "voila"
+                }
+            }
+        ]),
+        "le reasoning_delta du même tour précède le turn_ended"
+    );
+
+    // Un message sans raisonnement n'en produit aucun.
+    let sans = state_history_fixture(
+        "s-sans-raisonnement",
+        json!([
+            { "role": "user", "content": "bonjour" },
+            {
+                "role": "assistant",
+                "content": "voila",
+                "reasoning": null,
+                "tool_calls": []
+            }
+        ]),
+    );
+    let rendu = serde_json::to_string(&history_events(&sans)).expect("le rendu sérialise");
+    assert!(
+        !rendu.contains("reasoning_delta"),
+        "un message sans raisonnement n'en produit aucun : {rendu}"
+    );
+
+    let (db, _hub, manager) = setup().await;
+    persister_chez_alice(&db, &state).await;
+    let alice = token_for(&db, "alice").await;
+    let (status, body) = serve_json(
+        app(manager, db),
+        get_json("/api/v1/lymaille/conversations/s-raisonnement/history", &alice),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "l'historique se relit : {body}");
+    let events = body["events"].as_array().expect("evenements en tableau");
+    let types: Vec<&str> = events
+        .iter()
+        .map(|event| event["kind"]["type"].as_str().expect("kind.type present"))
+        .collect();
+    assert_eq!(
+        types,
+        vec!["user_message", "reasoning_delta", "turn_ended"],
+        "la route sert le reasoning_delta avant la réponse : {events:?}"
+    );
+}
+
+/// Fixture du Scenario « le `turn_ended` ferme le tour, après ses appels » (tâche « Fin de
+/// tour », 2026-12-23) : un tour dont le dernier texte non vide est porté par un message qui a
+/// aussi un appel d'outil, suivi de son résultat et d'une réponse vide.
+fn state_fin_apres_appels() -> ::lymaille::SessionState {
+    state_history_fixture(
+        "s-fin-apres-appels",
+        json!([
+            { "role": "user", "content": "bonjour" },
+            {
+                "role": "assistant",
+                "content": "texte",
+                "reasoning": null,
+                "tool_calls": [
+                    { "id": "call-1", "name": "lookup", "arguments": {} }
+                ]
+            },
+            {
+                "role": "tool_result",
+                "call_id": "call-1",
+                "tool": "lookup",
+                "content": "contenu",
+                "original_chars": null
+            },
+            { "role": "assistant", "content": "", "reasoning": null, "tool_calls": [] }
+        ]),
+    )
+}
+
+/// Variante pure de la fixture précédente : aucune réponse vide ne suit le message à appels.
+fn state_fin_pur() -> ::lymaille::SessionState {
+    state_history_fixture(
+        "s-fin-pur",
+        json!([
+            { "role": "user", "content": "bonjour" },
+            {
+                "role": "assistant",
+                "content": "texte",
+                "reasoning": null,
+                "tool_calls": [
+                    { "id": "call-1", "name": "lookup", "arguments": {} }
+                ]
+            }
+        ]),
+    )
+}
+
+/// Scenario « le `turn_ended` ferme le tour, après ses appels » (tâche « Fin de tour »,
+/// 2026-12-23) : un tour dont le dernier texte non vide est porté par un message qui a aussi
+/// des appels d'outil, suivi d'une réponse vide, rend ce texte en `text_delta` à sa place,
+/// puis les `tool_call_summary`, et `turn_ended` (`response` vide) est le **dernier**
+/// événement du tour — le client ne perd plus les appels au rechargement.
+#[tokio::test(flavor = "multi_thread")]
+async fn le_turn_ended_ferme_le_tour_apres_ses_appels() {
+    let state = state_fin_apres_appels();
+    let json = serde_json::to_value(history_events(&state)).expect("le rendu sérialise");
+    assert_eq!(
+        json,
+        json!([
+            {
+                "session": "s-fin-apres-appels",
+                "at": state_at_rfc3339(),
+                "kind": { "type": "user_message", "turn": 1, "text": "bonjour" }
+            },
+            {
+                "session": "s-fin-apres-appels",
+                "at": state_at_rfc3339(),
+                "kind": { "type": "text_delta", "turn": 1, "text": "texte" }
+            },
+            {
+                "session": "s-fin-apres-appels",
+                "at": state_at_rfc3339(),
+                "kind": {
+                    "type": "tool_call_summary",
+                    "turn": 1,
+                    "tool": "lookup",
+                    "call_id": "call-1",
+                    "has_result": true
+                }
+            },
+            {
+                "session": "s-fin-apres-appels",
+                "at": state_at_rfc3339(),
+                "kind": {
+                    "type": "turn_ended",
+                    "turn": 1,
+                    "outcome": "valid",
+                    "response": ""
+                }
+            }
+        ]),
+        "le dernier texte du tour sort en text_delta à sa place, turn_ended (response vide) ferme le tour"
+    );
+
+    let (db, _hub, manager) = setup().await;
+    persister_chez_alice(&db, &state).await;
+    let alice = token_for(&db, "alice").await;
+    let (status, body) = serve_json(
+        app(manager, db),
+        get_json(
+            "/api/v1/lymaille/conversations/s-fin-apres-appels/history",
+            &alice,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "l'historique se relit : {body}");
+    let events = body["events"].as_array().expect("evenements en tableau");
+    let dernier = events.last().expect("au moins un événement");
+    assert_eq!(
+        dernier["kind"]["type"],
+        json!("turn_ended"),
+        "turn_ended est le DERNIER événement du tour : {events:?}"
+    );
+    assert_eq!(
+        dernier["kind"]["response"],
+        json!(""),
+        "sa response est vide : {dernier}"
+    );
+}
+
+/// Tâche « Fin de tour » (2026-12-23), cas pur : aucune réponse vide ne suit le message à
+/// appels — la même règle, `turn_ended` (`response` vide) reste le dernier événement du tour.
+#[test]
+fn le_turn_ended_ferme_le_tour_meme_sans_reponse_vide() {
+    let json = serde_json::to_value(history_events(&state_fin_pur())).expect("le rendu sérialise");
+    assert_eq!(
+        json,
+        json!([
+            {
+                "session": "s-fin-pur",
+                "at": state_at_rfc3339(),
+                "kind": { "type": "user_message", "turn": 1, "text": "bonjour" }
+            },
+            {
+                "session": "s-fin-pur",
+                "at": state_at_rfc3339(),
+                "kind": { "type": "text_delta", "turn": 1, "text": "texte" }
+            },
+            {
+                "session": "s-fin-pur",
+                "at": state_at_rfc3339(),
+                "kind": {
+                    "type": "tool_call_summary",
+                    "turn": 1,
+                    "tool": "lookup",
+                    "call_id": "call-1",
+                    "has_result": false
+                }
+            },
+            {
+                "session": "s-fin-pur",
+                "at": state_at_rfc3339(),
+                "kind": {
+                    "type": "turn_ended",
+                    "turn": 1,
+                    "outcome": "valid",
+                    "response": ""
+                }
+            }
+        ]),
+        "sans réponse vide suivante, la même règle : turn_ended est le dernier événement du tour"
     );
 }
 
@@ -1495,7 +1750,8 @@ fn l_historique_expurge_les_teneurs_par_le_redacteur() {
     redactor
         .add_secret("CLE-SECRETE-DE-TEST")
         .expect("le secret de fixture est assez long");
-    let json = serde_json::to_value(render_history(&state, &redactor)).expect("le rendu serialise");
+    let json = serde_json::to_value(render_history(&state, &redactor, effective_default()))
+        .expect("le rendu serialise");
     assert_eq!(
         json,
         json!([
@@ -1528,14 +1784,16 @@ fn l_historique_expurge_les_teneurs_par_le_redacteur() {
 /// et n'ouvre **aucun tour** — le rang des tours suit les seuls messages utilisateur. Contrat
 /// de non-régression : le repli `_unknown_amont` du mapping la couvrait déjà par accident,
 /// le bras explicite le verrouille. L'amendement historique complet (DSD `DEC-30`) ajoute le
-/// `user_message` du tour, que le message écarté ne remplace ni ne décale.
+/// `user_message` du tour, que le message écarté ne remplace ni ne décale. Tâche «
+/// Raisonnement dans l'historique » (2026-12-23) : le message écarté porte un raisonnement —
+/// il reste **muet**, aucun `reasoning_delta` ne sort de sa pensée.
 #[test]
 fn une_reponse_ecartee_n_est_jamais_rendue_ni_comptee_comme_tour() {
     let state = state_history_fixture(
         "s-discarded",
         json!([
             { "role": "user", "content": "bonjour" },
-            { "role": "discarded", "cause": "empty", "reasoning": null },
+            { "role": "discarded", "cause": "empty", "reasoning": { "emitter": "m1", "text": "pensee ecartee" } },
             { "role": "assistant", "content": "reponse", "reasoning": null, "tool_calls": [] }
         ]),
     );
@@ -1632,6 +1890,310 @@ fn un_etat_sans_instant_date_tous_les_evenements_de_la_creation() {
             "sans instant, l'evenement vaut la creation de la session : {json}"
         );
     }
+}
+
+/// Tâche « Raisonnement dans l'historique » (2026-12-23) : le raisonnement est rendu **avant**
+/// le texte de son message et ses `ToolCallSummary` — le message « je regarde » porte un
+/// raisonnement, un texte et un appel ; l'ordre rendu est `reasoning_delta`, `text_delta`,
+/// `tool_call_summary`, puis la fin du tour portée par le dernier texte du tour.
+#[test]
+fn le_raisonnement_precede_le_texte_et_les_appels_de_son_message() {
+    let state = state_history_fixture(
+        "s-raisonnement-position",
+        json!([
+            { "role": "user", "content": "bonjour" },
+            {
+                "role": "assistant",
+                "content": "je regarde",
+                "reasoning": { "emitter": "m1", "text": "r1" },
+                "tool_calls": [
+                    { "id": "call-1", "name": "lookup", "arguments": {} }
+                ]
+            },
+            {
+                "role": "tool_result",
+                "call_id": "call-1",
+                "tool": "lookup",
+                "content": "contenu",
+                "original_chars": null
+            },
+            { "role": "assistant", "content": "voila", "reasoning": null, "tool_calls": [] }
+        ]),
+    );
+    let json = serde_json::to_value(history_events(&state)).expect("le rendu sérialise");
+    assert_eq!(
+        json,
+        json!([
+            {
+                "session": "s-raisonnement-position",
+                "at": state_at_rfc3339(),
+                "kind": { "type": "user_message", "turn": 1, "text": "bonjour" }
+            },
+            {
+                "session": "s-raisonnement-position",
+                "at": state_at_rfc3339(),
+                "kind": { "type": "reasoning_delta", "turn": 1, "text": "r1" }
+            },
+            {
+                "session": "s-raisonnement-position",
+                "at": state_at_rfc3339(),
+                "kind": { "type": "text_delta", "turn": 1, "text": "je regarde" }
+            },
+            {
+                "session": "s-raisonnement-position",
+                "at": state_at_rfc3339(),
+                "kind": {
+                    "type": "tool_call_summary",
+                    "turn": 1,
+                    "tool": "lookup",
+                    "call_id": "call-1",
+                    "has_result": true
+                }
+            },
+            {
+                "session": "s-raisonnement-position",
+                "at": state_at_rfc3339(),
+                "kind": {
+                    "type": "turn_ended",
+                    "turn": 1,
+                    "outcome": "valid",
+                    "response": "voila"
+                }
+            }
+        ]),
+        "le raisonnement précède le texte et les appels de son message"
+    );
+}
+
+/// Tâche « Raisonnement dans l'historique » (« expurgé comme le reste ») : le raisonnement de
+/// l'historique passe par le `Redactor` du chemin d'affichage — un secret déclaré est remplacé
+/// par le masque, la donnée brute ne sort jamais.
+#[test]
+fn le_raisonnement_de_l_historique_passe_par_le_redacteur() {
+    let state = state_history_fixture(
+        "s-raisonnement-redige",
+        json!([
+            { "role": "user", "content": "bonjour" },
+            {
+                "role": "assistant",
+                "content": "voila",
+                "reasoning": { "emitter": "m1", "text": "je pense a CLE-SECRETE-DE-TEST" },
+                "tool_calls": []
+            }
+        ]),
+    );
+    let mut redactor = ::lymaille::Redactor::new();
+    redactor
+        .add_secret("CLE-SECRETE-DE-TEST")
+        .expect("le secret de fixture est assez long");
+    let json = serde_json::to_value(render_history(&state, &redactor, effective_default()))
+        .expect("le rendu sérialise");
+    assert_eq!(
+        json,
+        json!([
+            {
+                "session": "s-raisonnement-redige",
+                "at": state_at_rfc3339(),
+                "kind": { "type": "user_message", "turn": 1, "text": "bonjour" }
+            },
+            {
+                "session": "s-raisonnement-redige",
+                "at": state_at_rfc3339(),
+                "kind": {
+                    "type": "reasoning_delta",
+                    "turn": 1,
+                    "text": "je pense a *redacted secret*"
+                }
+            },
+            {
+                "session": "s-raisonnement-redige",
+                "at": state_at_rfc3339(),
+                "kind": {
+                    "type": "turn_ended",
+                    "turn": 1,
+                    "outcome": "valid",
+                    "response": "voila"
+                }
+            }
+        ]),
+        "le raisonnement est expurgé par le Redactor"
+    );
+}
+
+/// Tâche « Raisonnement dans l'historique » (« borné par tour au plafond par défaut du
+/// processus », `../reasoning.sdd`) : le raisonnement relu de l'état est borné **par tour** au
+/// plafond par défaut du processus (`DEFAULT_REASONING_CAP_CHARS`, défaut effectif sans pose ;
+/// depuis la tâche « Plafond effectif » le chemin HTTP passe `effective_default`, qui vaut cette
+/// constante sans `configure_reasoning`) — troncature à une frontière de caractère, et le budget
+/// repart à zéro à chaque tour.
+#[test]
+fn le_raisonnement_de_l_historique_est_borne_par_tour() {
+    let plafond = usize::try_from(crate::lymaille::DEFAULT_REASONING_CAP_CHARS)
+        .expect("le plafond par défaut tient dans un usize");
+    let long = "x".repeat(plafond + 100);
+    let state = state_history_fixture(
+        "s-raisonnement-borne",
+        json!([
+            { "role": "user", "content": "premier" },
+            {
+                "role": "assistant",
+                "content": "un",
+                "reasoning": { "emitter": "m1", "text": long.clone() },
+                "tool_calls": []
+            },
+            { "role": "user", "content": "second" },
+            {
+                "role": "assistant",
+                "content": "deux",
+                "reasoning": { "emitter": "m1", "text": long },
+                "tool_calls": []
+            }
+        ]),
+    );
+    let rendu = serde_json::to_value(history_events(&state)).expect("le rendu sérialise");
+    let tableau = rendu.as_array().expect("le rendu est un tableau");
+    let textes: Vec<&str> = tableau
+        .iter()
+        .filter(|event| event["kind"]["type"] == json!("reasoning_delta"))
+        .filter_map(|event| event["kind"]["text"].as_str())
+        .collect();
+    assert_eq!(
+        textes.len(),
+        2,
+        "deux tours, deux raisonnements rendus : {}",
+        textes.len()
+    );
+    for texte in &textes {
+        assert_eq!(
+            texte.chars().count(),
+            plafond,
+            "chaque tour est borné au plafond par défaut du processus"
+        );
+    }
+}
+
+/// Tâche « Plafond effectif » (2026-12-23, `./routes.sdd`) : `None` ou `Some(0)` → aucun
+/// `reasoning_delta` — le rendu reçoit le plafond en paramètre (`render_history`), testé sans la
+/// cellule de processus ; le reste du tour (texte, fin de tour) est quand même rendu.
+#[test]
+fn un_plafond_absent_ou_nul_ne_rend_aucun_raisonnement() {
+    let state = state_history_fixture(
+        "s-raisonnement-plafond-nul",
+        json!([
+            { "role": "user", "content": "bonjour" },
+            {
+                "role": "assistant",
+                "content": "voila",
+                "reasoning": { "emitter": "m1", "text": "une pensee qui depasse le plafond" },
+                "tool_calls": []
+            }
+        ]),
+    );
+    for plafond in [None, Some(0_u64)] {
+        let rendu = serde_json::to_value(render_history(&state, &::lymaille::Redactor::new(), plafond))
+            .expect("le rendu sérialise");
+        let types: Vec<serde_json::Value> = rendu
+            .as_array()
+            .expect("le rendu est un tableau")
+            .iter()
+            .map(|event| event["kind"]["type"].clone())
+            .collect();
+        assert!(
+            !types.contains(&json!("reasoning_delta")),
+            "plafond {plafond:?} : aucun reasoning_delta : {rendu}"
+        );
+        assert!(
+            types.contains(&json!("turn_ended")),
+            "plafond {plafond:?} : le tour reste rendu : {rendu}"
+        );
+    }
+}
+
+/// Tâche « Plafond effectif » (2026-12-23, `./routes.sdd`) : `Some(n)` → au plus `n`
+/// caractères de raisonnement **par tour**, le budget repartant à zéro à chaque tour
+/// (`Message::User`).
+#[test]
+fn un_plafond_effectif_borne_le_raisonnement_par_tour() {
+    let state = state_history_fixture(
+        "s-raisonnement-plafond-3",
+        json!([
+            { "role": "user", "content": "premier" },
+            {
+                "role": "assistant",
+                "content": "un",
+                "reasoning": { "emitter": "m1", "text": "abcdef" },
+                "tool_calls": []
+            },
+            { "role": "user", "content": "second" },
+            {
+                "role": "assistant",
+                "content": "deux",
+                "reasoning": { "emitter": "m1", "text": "abcdef" },
+                "tool_calls": []
+            }
+        ]),
+    );
+    let rendu = serde_json::to_value(render_history(&state, &::lymaille::Redactor::new(), Some(3)))
+        .expect("le rendu sérialise");
+    let textes: Vec<&str> = rendu
+        .as_array()
+        .expect("le rendu est un tableau")
+        .iter()
+        .filter(|event| event["kind"]["type"] == json!("reasoning_delta"))
+        .filter_map(|event| event["kind"]["text"].as_str())
+        .collect();
+    assert_eq!(
+        textes,
+        vec!["abc", "abc"],
+        "chaque tour rend au plus 3 caractères de raisonnement : {rendu}"
+    );
+}
+
+/// Tâche « Plafond effectif » (2026-12-23, `./routes.sdd`) : le plafond est **par tour** — deux
+/// messages d'assistant d'un même tour partagent le budget, le second ne rend rien une fois le
+/// plafond épuisé ; le tour se ferme quand même.
+#[test]
+fn le_plafond_effectif_est_partage_par_les_messages_d_un_meme_tour() {
+    let state = state_history_fixture(
+        "s-raisonnement-plafond-partage",
+        json!([
+            { "role": "user", "content": "bonjour" },
+            {
+                "role": "assistant",
+                "content": "un",
+                "reasoning": { "emitter": "m1", "text": "abcdef" },
+                "tool_calls": []
+            },
+            {
+                "role": "assistant",
+                "content": "voila",
+                "reasoning": { "emitter": "m1", "text": "abcdef" },
+                "tool_calls": []
+            }
+        ]),
+    );
+    let rendu = serde_json::to_value(render_history(&state, &::lymaille::Redactor::new(), Some(4)))
+        .expect("le rendu sérialise");
+    let tableau = rendu.as_array().expect("le rendu est un tableau");
+    let textes: Vec<&str> = tableau
+        .iter()
+        .filter(|event| event["kind"]["type"] == json!("reasoning_delta"))
+        .filter_map(|event| event["kind"]["text"].as_str())
+        .collect();
+    assert_eq!(
+        textes,
+        vec!["abcd"],
+        "les deux messages du même tour partagent le budget de 4 : {rendu}"
+    );
+    let fin = tableau
+        .iter()
+        .find(|event| event["kind"]["type"] == json!("turn_ended"))
+        .expect("le tour se ferme quand même");
+    assert_eq!(
+        fin["kind"]["response"],
+        json!("voila"),
+        "la fin de tour est intacte : {rendu}"
+    );
 }
 
 /// Fixture de l'instant par message : l'historique est bâti par `History::push` (API publique

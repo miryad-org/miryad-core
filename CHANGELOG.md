@@ -3,6 +3,37 @@
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/). L'API reste
 instable avant `1.0` : un changement de version mineure peut être cassant.
 
+## [0.8.0] — 2026-12-23
+
+Thinking en direct et au rechargement, écriture des mémoires, salons privés et faux homeserver Matrix (issue #150).
+
+### Ruptures
+
+- **`matrix`, `MatrixError`** : trois variantes neuves non retryables — `UnknownUser`
+  (`MRD-MATRIX-016`), `InsufficientRights` (`MRD-MATRIX-017`), `AliasTaken`
+  (`MRD-MATRIX-018`). Un `match` sans bras `_` doit les traiter.
+
+### Ajouts
+
+- **#150** : `MatrixClient::ensure_room`, `MatrixClient::invite` et `MatrixClient::remove`
+  (feature `matrix`) : salon privé chiffré, invitations et retraits, interrogés contre le serveur.
+  `ensure_room` refuse (`AliasTaken`) un salon déjà rejoint sous l'alias s'il n'est pas chiffré.
+  Limite connue : un salon où le processus a déjà envoyé en clair, puis chiffré après coup sans
+  synchronisation, reste envoyé en clair jusqu'au redémarrage.
+- **#150** : feature `matrix-test` (implique `matrix`) : `matrix::testing::FakeHomeserver`, un
+  faux homeserver Matrix en mémoire qui écoute sur `127.0.0.1`, pour éprouver les hôtes sans
+  homeserver ; destinée aux `dev-dependencies`, jamais dans un binaire de production.
+- **Mémoires** : `POST /memories` (`201`, `409` si l'identifiant est pris) et
+  `PUT /memories/{id}` (`200`, `404` si absente), types `MemoryCreate` et `MemoryUpdate`.
+
+### Corrections
+
+- `lymaille` 0.7.4 : le masqueur de secrets ne retient plus le flux, le texte arrive au fil de l'eau.
+- Le raisonnement n'arrive plus après le texte de la réponse : le flux typé du fournisseur est
+  transmis par les conversations et par les pas de sous-agent.
+- L'historique rend le raisonnement persisté, borné au plafond effectif du processus.
+- L'historique ferme chaque tour par `turn_ended`, après les appels d'outil de ce tour.
+
 ## [0.7.0] — 2026-12-22
 
 Verrou de migration, lanceur de runs, mémoire lymaille par utilisateur, événements de raisonnement (`lymaille` 0.7.3) et durcissement issu de l'audit.

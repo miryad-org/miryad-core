@@ -1,0 +1,62 @@
+Spec: testing — faux homeserver Matrix public, pour les tests de la crate et des hôtes
+
+Purpose:
+  Permettre à un hôte d'éprouver ses usages de @MatrixClient (salon privé, invitations, envoi — issue #150, `matrix#FR-19`) sans homeserver : un serveur
+  HTTP local en mémoire qui répond au sous-ensemble de l'API client-serveur que ces opérations emploient. Feature `matrix-test` (implique `matrix`),
+  destinée aux `dev-dependencies` : jamais dans un binaire de production. Fichier neuf.
+
+Owns:
+  ./testing.rs
+
+Can modify:
+  ./mod.rs : la seule déclaration `pub mod testing` sous `#[cfg(any(test, feature = "matrix-test"))]`
+  /Cargo.toml : la feature `matrix-test = ["matrix"]` et ce qu'elle exige (`tokio` réseau)
+  /CHANGELOG.md
+
+References:
+  ./client.sdd — les requêtes à servir ; /dsd/miryad-core/matrix.md — `FR-19`
+
+Exposes:
+  `FakeHomeserver` : `async start() -> std::io::Result<FakeHomeserver>` (écoute `127.0.0.1` sur un port libre, arrêté au `Drop`) ;
+    `base_url() -> String` ; `session() -> SessionImport` (compte `@bot:<serveur du faux>`, à passer à `import_session` avec `homeserver_url = base_url()`) ;
+    `add_user(user_id)` (utilisateur connu ; tout autre est inconnu) ; `accept_invite(room_id, user_id)` ; `add_foreign_room(alias_localpart)` (salon dont le compte n'est pas membre) ;
+    `add_plain_room(alias_localpart)` (salon non chiffré dont le compte est membre) ; `add_state_event(room_id, event_type, state_key, content)` (événement
+    d'état de plus, rendu par la route d'état complet ; `content` est un `serde_json::Value`) ; `fail_state_read(room_id)` (la prochaine lecture de l'état complet
+    répond `502`) ; `GET /rooms/{id}/state` rend la liste des événements d'état, dont `m.room.encryption` si `FakeRoom.encrypted` ;
+    `deny(room_id)` (le compte n'a plus le droit d'inviter ni de retirer) ; `rooms() -> Vec<FakeRoom>` ; `sent() -> Vec<FakeEvent>`.
+  `FakeRoom { id, alias, name, private, encrypted, preset: Option<String>, visibility: Option<String>, members: Vec<(String, String)> }` (utilisateur,
+    `invite` | `join` | `leave` | `knock` | `ban` ; `preset` et `visibility` sont ceux que la requête de création a portés, `None` si absents) ;
+    `set_membership(room_id, user_id, membership)` (pose un état, pour éprouver `knock` et `ban`) ; `membership_requests() -> Vec<(String, String, String)>`
+    (les requêtes `invite` et `kick` reçues, dans l'ordre : action, salon, utilisateur) ; `fail_membership_read(room_id)` (après une invitation ou un retrait
+    refusé, la lecture suivante de l'appartenance répond `502` : panne passagère) ;
+  `FakeEvent { room_id, event_id, event_type, content: serde_json::Value }`. Aucun type `matrix-sdk` ni `ruma` (`matrix#FR-1`).
+
+Handles:
+  Découverte et session (`versions`, `whoami`, téléversement et interrogation de clés : réponses vides valides) ; résolution d'alias ; `createRoom`
+    (`M_ROOM_IN_USE` si l'alias est pris ; `private` et `encrypted` lus dans la requête) ; liste des salons rejoints ; `join` ; état `m.room.member` ;
+    `invite` (`404 M_NOT_FOUND` pour un utilisateur inconnu, `403 M_FORBIDDEN` après `deny` ou pour un utilisateur déjà présent) ; `kick` ;
+    envoi d'événement, avec déduplication par `txn_id`.
+  Limite assumée : l'état `m.room.encryption` répond `404` à l'envoi, les messages sont donc reçus en clair ; `FakeRoom.encrypted` dit seulement ce que la
+    création a demandé. Pas de `sync`. Toute autre route répond `404 M_UNRECOGNIZED`.
+
+Must:
+  N'écouter que sur la boucle locale ; n'émettre aucune requête sortante ; ne journaliser ni jeton ni contenu ; aucun `unwrap`/`panic` (harnais, le
+    module est compilé hors `cfg(test)`).
+  Les tests de ./client.sdd (issue #150) s'exécutent contre ce faux : il est l'unique faux pour ces routes.
+
+Must not:
+  Être activé par une feature par défaut ou par `matrix` seule.
+
+Scenario: un hôte éprouve le cycle d'un salon
+  Given un `FakeHomeserver` avec l'utilisateur `@ana:<serveur>`, et un @MatrixClient importé sur une base SQLite mémoire
+  When `ensure_room`, `invite`, `send` puis `remove`
+  Then `rooms()` porte un salon privé et chiffré où `@ana` est `leave`, et `sent()` porte le message
+
+Scenario: utilisateur inconnu et droits retirés
+  Given le faux sans `@bob`, puis après `deny(salon)`
+  When `invite` est appelée
+  Then `UnknownUser` puis `InsufficientRights`
+
+Tasks:
+  [x] Issue #150 : tests d'abord (les deux Scenarios, dans ../../tests/matrix_fake.rs, feature `matrix-test`), puis ./testing.rs, la feature et le CHANGELOG. Après ./client.sdd. — Validé 2026-12-23 (validator Sonnet PASS : cinq profils, hack, tree, lint).
+  [x] Observation (validation 2026-12-23) : `preset`, `visibility`, `set_membership`, `membership_requests`, `fail_membership_read` (Exposes), dans ./testing.rs seul ; un test par ajout dans ../../tests/matrix_fake.rs. — Validé 2026-12-23 (validator Sonnet PASS : cinq profils, hack, tree, lint).

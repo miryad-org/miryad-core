@@ -1,6 +1,6 @@
 [package]
 name = "miryad-core"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 description = "Moteur générique (auth OIDC, RBAC, REST/MCP, workflow) derrière le template d'application miryad — une ligne de trait par entité, tout le reste est fourni"
 license = "BSD-3-Clause AND Apache-2.0"
@@ -95,7 +95,7 @@ zeroize = { version = "1.9.1", optional = true }
 # (`mcp-http`, `rig`) ; `fs` et `shell` ne sont jamais activés (relais de `vynil-core`, DSD `OI-1`).
 # La feature amont `ts-rs` (montée 0.3.0, mod.sdd amendement 2026-11-13) dérive `TS` sur les types de
 # définition ; elle ne tire `ts-rs` dans le graphe que sous notre feature `lymaille`.
-lymaille = { version = "0.7.3", optional = true, features = ["ts-rs"] }
+lymaille = { version = "0.7.4", optional = true, features = ["ts-rs"] }
 # Provider `ring` du provider TLS de src/lymaille/tls.sdd (DSD `DEC-4`) ; `rustls` est déjà dans
 # le graphe via `reqwest`, aucune dépendance de fond nouvelle.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"], optional = true }
@@ -155,6 +155,10 @@ systemone = []
 # `dep:rustls` (arbitrage 2026-11-18, DSD `matrix` `DEC-4`) : provider `ring` de src/matrix/tls.sdd,
 # sans lequel `reqwest` 0.13 panique à la construction du client HTTP sous `matrix-sdk` 0.19.
 matrix = ["db", "dep:matrix-sdk", "dep:matrix-sdk-crypto", "dep:matrix-sdk-store-encryption", "dep:zeroize", "dep:tokio", "dep:rustls"]
+# Faux homeserver Matrix public (src/matrix/testing.sdd), pour les tests de la crate et des hôtes
+# (issue #150, `matrix#FR-19`) : jamais dans un binaire de production ; `tokio` réseau (écoute du
+# faux serveur) et `io-util` (lecture/écriture des requêtes), hors `default`.
+matrix-test = ["matrix", "tokio/net", "tokio/io-util"]
 # Hôte de la bibliothèque `lymaille` (src/lymaille/mod.sdd), hors `default` (arbitrage 2026-11-02) ; implique `db`.
 # `dep:uuid` (amendement R10 du 2026-11-05) : identifiant opaque des sessions du SessionManager —
 # `Depends on: @uuid` de `src/lymaille/interactive/manager.sdd`. `dep:subtle` et `dep:getrandom`
@@ -235,5 +239,5 @@ vynil-core = { version = "0.10", default-features = false, features = ["hbs", "f
 
 [package.metadata.docs.rs]
 all-features = false
-features = ["static-frontend", "db", "swagger-ui", "mcp", "workflow", "systemone", "matrix", "lymaille"]
+features = ["static-frontend", "db", "swagger-ui", "mcp", "workflow", "systemone", "matrix", "matrix-test", "lymaille"]
 rustdoc-args = ["--cfg", "docsrs"]

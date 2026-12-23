@@ -23,6 +23,7 @@ use axum::extract::FromRef;
 use axum::routing::delete;
 use axum::routing::get;
 use axum::routing::post;
+use axum::routing::put;
 
 use crate::auth::MiryadAuthState;
 use crate::lymaille::interactive::manager::SessionManager;
@@ -36,19 +37,27 @@ mod memories;
 /// le texte d'un message est borné plus fin par le handler (`32 Ko`).
 const MAX_BODY_BYTES: usize = 64 * 1024;
 
+/// Borne du corps des deux routes d'écriture de la mémoire (`POST /memories`,
+/// `PUT /memories/{id}` — amendement 2026-12-23 de `./mod.sdd`) : 512 Ko au lieu de 64 Ko, pour
+/// qu'un `body` de 65 536 caractères (`./memories.sdd`) passe, y compris en UTF-8 et échappé en
+/// JSON. Posée par méthode sur ces deux routes (la couche méthode prime sur la couche routeur) ;
+/// les autres routes gardent `MAX_BODY_BYTES`.
+const MAX_MEMORY_BODY_BYTES: usize = 512 * 1024;
+
 /// Routeur des conversations interactives, à merger par l'application consommatrice (DSD
 /// `FR-12`, `DEC-25`). `manager` est un `Extension` propre au routeur, jamais un état global ;
 /// `S` est l'état de l'application, dont le `MiryadAuthState` est extrait pour l'extracteur
 /// `AuthPrincipal` et les lectures d'état persisté (même borne que `me_router`).
 ///
-/// Les treize routes servies, sous `/api/v1/lymaille` et nulle part ailleurs :
+/// Les quinze routes servies, sous `/api/v1/lymaille` et nulle part ailleurs :
 /// `POST /conversations` · `GET /conversations` · `POST /conversations/{id}/messages` ·
 /// `GET /conversations/{id}/events` · `GET /conversations/{id}/history` ·
 /// `POST /conversations/{id}/cancel` · `POST /conversations/{id}/resume` ·
 /// `DELETE /conversations/{id}` · `POST /toolsets/{name}/activate` ·
-/// `DELETE /toolsets/{name}/draft` · `GET /memories` · `GET /memories/{id}` ·
-/// `DELETE /memories/{id}`. Aucun slash final n'est normalisé. Les trois routes de mémoire
-/// servent la mémoire de l'utilisateur authentifié (`./memories.sdd`, amendement #146) ; leur
+/// `DELETE /toolsets/{name}/draft` · `GET /memories` · `POST /memories` ·
+/// `GET /memories/{id}` · `PUT /memories/{id}` · `DELETE /memories/{id}`. Aucun slash final
+/// n'est normalisé. Les cinq routes de mémoire servent la mémoire de l'utilisateur authentifié
+/// (`./memories.sdd`, amendement #146 et « Création et modification » du 2026-12-23) ; leur
 /// droit passe par le même `AuthPrincipal` et la même cloisonnement par `subject`.
 pub fn conversations_router<S>(manager: SessionManager) -> Router<S>
 where
@@ -70,10 +79,24 @@ where
             .route("/conversations/{id}", delete(routes::close_conversation))
             .route("/toolsets/{name}/activate", post(routes::activate_toolset_route))
             .route("/toolsets/{name}/draft", delete(routes::discard_draft_route))
+            // Les deux routes d'écriture portent leur propre borne de 512 Ko (amendement
+            // 2026-12-23 de `./mod.sdd`) : axum fusionne les `.route` d'un même chemin, et la
+            // couche posée ici (interne à la couche routeur de 64 Ko posée plus bas — chaque
+            // `DefaultBodyLimitService` insère sa borne dans les extensions de la requête, la
+            // dernière insertion l'emportant) prime pour `POST` et `PUT`. Les autres routes
+            // gardent la borne routeur.
             .route("/memories", get(memories::list_memories))
+            .route(
+                "/memories",
+                post(memories::create_memory).layer(DefaultBodyLimit::max(MAX_MEMORY_BODY_BYTES)),
+            )
             .route(
                 "/memories/{id}",
                 get(memories::read_memory).delete(memories::delete_memory),
+            )
+            .route(
+                "/memories/{id}",
+                put(memories::update_memory).layer(DefaultBodyLimit::max(MAX_MEMORY_BODY_BYTES)),
             )
             .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
             .layer(Extension(manager)),
@@ -82,8 +105,9 @@ where
 
 #[cfg(test)]
 mod tests {
-    //! Scénarios d'agrégation de `./mod.sdd` : table exacte des treize routes servies, refus
-    //! anonyme `401`, slash final non normalisé, corps borné à 64 Ko.
+    //! Scénarios d'agrégation de `./mod.sdd` : table exacte des quinze routes servies, refus
+    //! anonyme `401`, slash final non normalisé, corps borné à 64 Ko — sauf les deux routes
+    //! d'écriture de la mémoire, bornées à 512 Ko (amendement 2026-12-23).
 
     use super::conversations_router;
     use crate::lymaille::http::routes::fix;
@@ -95,6 +119,7 @@ mod tests {
     use axum::http::StatusCode;
     use axum::http::header::AUTHORIZATION;
     use axum::http::header::CONTENT_TYPE;
+    use serde_json::json;
     use tower::ServiceExt;
 
     /// Le routeur monté sur son état d'auth (base de `setup`, jamais consultée par ces sondes).
@@ -120,14 +145,26 @@ mod tests {
         app.oneshot(request).await.expect("le routeur repond").status()
     }
 
-    /// Scenario « les routes exactes existent, rien d'autre » (amendement #146 : treize routes) :
-    /// les treize routes (méthode comprise) appellent l'extracteur `AuthPrincipal` — une sonde
-    /// anonyme y rend `401` — et aucune forme hors table n'atteint un handler (`404`/`405`,
-    /// jamais `401`).
+    /// Requête JSON authentifiée (`POST`/`PUT`) : `Content-Type: application/json`, même motif
+    /// que `le_corps_est_borne_a_64_ko` — la borne de corps ne s'applique qu'aux corps JSON.
+    fn json_request(method: Method, uri: &str, token: &str, body: Body) -> Request<Body> {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .header(CONTENT_TYPE, "application/json")
+            .body(body)
+            .expect("requete JSON valide")
+    }
+
+    /// Scenario « les routes exactes existent, rien d'autre » (amendement #146 : treize routes ;
+    /// « Création et modification » du 2026-12-23 : quinze routes) : les quinze routes
+    /// (méthode comprise) appellent l'extracteur `AuthPrincipal` — une sonde anonyme y rend
+    /// `401` — et aucune forme hors table n'atteint un handler (`404`/`405`, jamais `401`).
     #[tokio::test(flavor = "multi_thread")]
     async fn les_routes_exactes_existent_rien_dautre() {
         let (app, _alice) = mounted().await;
-        let treize: [(&str, &str); 13] = [
+        let quinze: [(&str, &str); 15] = [
             ("POST", "/api/v1/lymaille/conversations"),
             ("GET", "/api/v1/lymaille/conversations"),
             ("POST", "/api/v1/lymaille/conversations/x1/messages"),
@@ -139,10 +176,12 @@ mod tests {
             ("POST", "/api/v1/lymaille/toolsets/ts/activate"),
             ("DELETE", "/api/v1/lymaille/toolsets/ts/draft"),
             ("GET", "/api/v1/lymaille/memories"),
+            ("POST", "/api/v1/lymaille/memories"),
             ("GET", "/api/v1/lymaille/memories/x1"),
+            ("PUT", "/api/v1/lymaille/memories/x1"),
             ("DELETE", "/api/v1/lymaille/memories/x1"),
         ];
-        for (method, uri) in treize {
+        for (method, uri) in quinze {
             let status = probe(
                 app.clone(),
                 Method::from_bytes(method.as_bytes()).expect("méthode"),
@@ -249,6 +288,90 @@ mod tests {
             status,
             StatusCode::UNPROCESSABLE_ENTITY,
             "le corps de 70 Ko est refusé"
+        );
+    }
+
+    /// Scenario « un corps à la borne passe par le routeur monté » (amendement 2026-12-23 de
+    /// `./mod.sdd`, case « Borne de corps » de `./memories.sdd`) : sur le routeur monté de
+    /// `conversations_router` — avec ses couches, pas un routeur de test sans elles — un `body`
+    /// de 65 536 caractères accentués passe par les deux routes d'écriture (`201` puis `200`),
+    /// un corps de requête de plus de 512 Ko est refusé (`422`), et les routes hors mémoire
+    /// restent bornées à 64 Ko.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn un_corps_a_la_borne_passe_par_le_routeur_monte() {
+        let (app, alice) = mounted().await;
+        // 65 536 caractères accentués : 131 072 octets en UTF-8 — au-delà de la borne de 64 Ko
+        // des autres routes, sous la borne de 512 Ko des deux routes d'écriture.
+        let grand_body = "é".repeat(65_536);
+        let create_uri = "/api/v1/lymaille/memories?level=shared&reference=projet-1";
+        let update_uri = "/api/v1/lymaille/memories/k?level=shared&reference=projet-1";
+
+        let request = json_request(
+            Method::POST,
+            create_uri,
+            &alice,
+            Body::from(json!({ "id": "k", "title": "titre", "body": grand_body.clone() }).to_string()),
+        );
+        let status = app
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("le routeur repond")
+            .status();
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "le POST d'un corps de 65 536 caractères accentués rend 201"
+        );
+
+        let request = json_request(
+            Method::PUT,
+            update_uri,
+            &alice,
+            Body::from(json!({ "title": "titre", "body": grand_body }).to_string()),
+        );
+        let status = app
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("le routeur repond")
+            .status();
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "le PUT d'un corps de 65 536 caractères accentués rend 200"
+        );
+
+        let request = json_request(
+            Method::POST,
+            create_uri,
+            &alice,
+            Body::from(json!({ "id": "h", "title": "titre", "body": "é".repeat(300_000) }).to_string()),
+        );
+        let status = app
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("le routeur repond")
+            .status();
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "un corps de requête de plus de 512 Ko est refusé"
+        );
+
+        let padding = "p".repeat(70 * 1024);
+        let request = json_request(
+            Method::POST,
+            "/api/v1/lymaille/conversations",
+            &alice,
+            Body::from(format!(r#"{{"context":"c1","padding":"{padding}"}}"#)),
+        );
+        let status = app.oneshot(request).await.expect("le routeur repond").status();
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "les routes hors mémoire restent bornées à 64 Ko"
         );
     }
 }

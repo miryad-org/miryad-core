@@ -4,21 +4,27 @@ use axum::Json;
 use axum::extract::Path;
 use axum::extract::Query;
 use axum::extract::State;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::rejection::QueryRejection;
 use axum::http::StatusCode;
 use serde::Deserialize;
 use serde::Serialize;
 
+use ::lymaille::Memory;
 use ::lymaille::MemoryLevel;
+use ::lymaille::MemoryScope;
+use ::lymaille::MemoryStore as _;
+use ::lymaille::ModulesError;
 
 use crate::auth::AuthPrincipal;
 use crate::auth::MiryadAuthState;
 use crate::lymaille::error::LymailleError;
 use crate::lymaille::identity::CallerPrincipal;
 use crate::lymaille::identity::Identity;
+use crate::lymaille::store::SeaMemoryStore;
 use crate::rest::error::RestError;
 
-/// Query commune des trois routes : `level` obligatoire (`user` ou `shared`), `reference`
+/// Query commune des cinq routes : `level` obligatoire (`user` ou `shared`), `reference`
 /// obligatoire non blanche pour `shared`, ignorée pour `user`. Tout champ inconnu est refusé.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -45,8 +51,8 @@ pub(crate) struct MemoryItem {
     title: String,
 }
 
-/// Mémoire rendue par `GET /memories/{id}` : le corps est rendu tel que stocké à son
-/// propriétaire (aucun masquage — c'est sa donnée).
+/// Mémoire rendue par `GET /memories/{id}`, `POST /memories` et `PUT /memories/{id}` : le corps
+/// est rendu tel que stocké à son propriétaire (aucun masquage — c'est sa donnée).
 #[derive(Serialize, ts_rs::TS)]
 pub(crate) struct MemoryBody {
     /// Identifiant de la mémoire.
@@ -54,6 +60,30 @@ pub(crate) struct MemoryBody {
     /// Titre de la mémoire.
     title: String,
     /// Corps de la mémoire, tel que stocké.
+    body: String,
+}
+
+/// Corps `POST /memories` : `{ id, title, body }` (`Returns` de `./memories.sdd`).
+/// `deny_unknown_fields` refuse tout champ inconnu, comme la query commune.
+#[derive(Deserialize, ts_rs::TS)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MemoryCreate {
+    /// Identifiant de la mémoire, dans les bornes d'écriture de `./memories.sdd`.
+    id: String,
+    /// Titre, non blanc, dans les bornes d'écriture de `./memories.sdd`.
+    title: String,
+    /// Corps, dans les bornes d'écriture de `./memories.sdd`.
+    body: String,
+}
+
+/// Corps `PUT /memories/{id}` : `{ title, body }` — l'identifiant vient du chemin, jamais du
+/// corps (`Returns` de `./memories.sdd`). `deny_unknown_fields` refuse tout champ inconnu.
+#[derive(Deserialize, ts_rs::TS)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MemoryUpdate {
+    /// Titre, non blanc, dans les bornes d'écriture de `./memories.sdd`.
+    title: String,
+    /// Corps, dans les bornes d'écriture de `./memories.sdd`.
     body: String,
 }
 
@@ -107,6 +137,78 @@ fn scope_of(query: &Result<Query<MemoryQuery>, QueryRejection>) -> Result<(Memor
         ));
     }
     Ok((level, reference))
+}
+
+/// Corps JSON accepté : toute syntaxe ou forme invalide (champ inconnu, champ manquant) est le
+/// même `422` à texte fixe (`Returns` de `./memories.sdd`, champ inconnu refusé).
+fn json_body<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, RestError> {
+    match body {
+        Ok(Json(value)) => Ok(value),
+        Err(_rejection) => Err(RestError::InvalidInput("invalid memory body".to_owned())),
+    }
+}
+
+/// Borne d'écriture de l'identifiant (`Returns` de `./memories.sdd`), en caractères.
+const MAX_ID_CHARS: usize = 128;
+
+/// Borne d'écriture du titre (`Returns` de `./memories.sdd`), en caractères.
+const MAX_TITLE_CHARS: usize = 200;
+
+/// Borne d'écriture du corps (`Returns` de `./memories.sdd`), en caractères.
+const MAX_BODY_CHARS: usize = 65_536;
+
+/// Borne d'écriture de l'`id` (`Returns` de `./memories.sdd`) : 1 à 128 caractères, sans `/`
+/// ni blanc en tête ou en queue. Le blanc interne passe la borne HTTP mais est refusé plus bas
+/// par `Memory::new` (`./memories.rs`, branche défensive) — le même `422` à texte fixe.
+fn valid_id(id: &str) -> Result<(), RestError> {
+    if !id.is_empty() && id.chars().count() <= MAX_ID_CHARS && !id.contains('/') && id.trim() == id {
+        Ok(())
+    } else {
+        Err(RestError::InvalidInput("invalid memory id".to_owned()))
+    }
+}
+
+/// Borne d'écriture du `title` (`Returns` de `./memories.sdd`) : non blanc, au plus 200
+/// caractères.
+fn valid_title(title: &str) -> Result<(), RestError> {
+    if !title.trim().is_empty() && title.chars().count() <= MAX_TITLE_CHARS {
+        Ok(())
+    } else {
+        Err(RestError::InvalidInput("invalid memory title".to_owned()))
+    }
+}
+
+/// Borne d'écriture du `body` (`Returns` de `./memories.sdd`) : au plus 65 536 caractères.
+fn valid_body(body: &str) -> Result<(), RestError> {
+    if body.chars().count() <= MAX_BODY_CHARS {
+        Ok(())
+    } else {
+        Err(RestError::InvalidInput("invalid memory body".to_owned()))
+    }
+}
+
+/// Portée du store pour la portée demandée — miroir de `scope_for_caller` (privée) de
+/// `../store/memory_user.rs` : `User` → la portée utilisateur du `subject` (la `reference` est
+/// ignorée) ; `Shared` → la portée partagée de la `reference` rognée. `scope_of` a déjà refusé
+/// `Session` (et toute autre valeur) avant cet appel : la branche joker garde le même refus
+/// fixe que le store, jamais un `unreachable!`.
+fn store_scope(level: MemoryLevel, reference: &str, subject: &str) -> Result<MemoryScope, RestError> {
+    match level {
+        MemoryLevel::User => Ok(MemoryScope::user(subject)),
+        MemoryLevel::Shared => Ok(MemoryScope::shared(reference)),
+        _ => Err(RestError::InvalidInput("invalid memory level".to_owned())),
+    }
+}
+
+/// Traduit un échec du store de mémoires en erreur de l'hôte — miroir de `from_memory_store`
+/// (privée) de `../store/memory_user.rs` : la variante `Store` porte un texte déjà expurgé par
+/// `db_text` ; toute autre variante amont — impossible depuis ce store — est réduite à une
+/// phrase fixe, sans contenu de Memory (`Must not` de `../store/memory.sdd`).
+fn from_memory_store(error: ModulesError) -> LymailleError {
+    match error {
+        ModulesError::Store(text) => LymailleError::Store(text),
+        _ => LymailleError::Store("memory store failed".to_owned()),
+    }
 }
 
 /// `GET /memories?level=&reference=` : les mémoires de l'appelant (ordre du store), résumés
@@ -174,14 +276,99 @@ pub(super) async fn delete_memory(
     }
 }
 
+/// `POST /memories?level=&reference=` : crée la Memory de l'appelant dans la portée demandée
+/// (`Returns` de `./memories.sdd`) — `201` `{ id, title, body }` ; l'identifiant déjà pris dans
+/// la portée rend `409` ; les bornes d'écriture sont celles du `Returns` (sinon `422`). Le
+/// `subject` vient uniquement du principal ; la mémoire d'un autre n'est jamais écrite.
+pub(super) async fn create_memory(
+    State(auth): State<MiryadAuthState>,
+    principal: AuthPrincipal,
+    query: Result<Query<MemoryQuery>, QueryRejection>,
+    body: Result<Json<MemoryCreate>, JsonRejection>,
+) -> Result<(StatusCode, Json<MemoryBody>), RestError> {
+    let (level, reference) = scope_of(&query)?;
+    let body = json_body(body)?;
+    valid_id(&body.id)?;
+    valid_title(&body.title)?;
+    valid_body(&body.body)?;
+    let caller = caller_of(&auth, &principal.subject).await?;
+    if crate::lymaille::store::read_memory(&auth.db, &caller, level, &reference, &body.id)
+        .await
+        .map_err(to_rest)?
+        .is_some()
+    {
+        return Err(RestError::UniqueViolation);
+    }
+    let scope = store_scope(level, &reference, &caller.subject)?;
+    // `Memory::new` refuse tout blanc dans l'identifiant (y compris interne, que la borne HTTP
+    // laisse passer) : le même `422` à texte fixe, jamais un `500` ni un contenu de Memory.
+    let memory = Memory::new(&body.id, &body.title, &body.body)
+        .map_err(|_cause| RestError::InvalidInput("invalid memory id".to_owned()))?;
+    SeaMemoryStore::new(auth.db.clone(), caller.subject.clone())
+        .put(&scope, &memory)
+        .await
+        .map_err(|error| to_rest(from_memory_store(error)))?;
+    Ok((
+        StatusCode::CREATED,
+        Json(MemoryBody {
+            id: body.id,
+            title: body.title,
+            body: body.body,
+        }),
+    ))
+}
+
+/// `PUT /memories/{id}?level=&reference=` : remplace le titre et le corps de la Memory de
+/// l'appelant (`Returns` de `./memories.sdd`) — `200` `{ id, title, body }` ; absente (ou
+/// d'un autre) : le même `404` indiscernable, jamais de création. L'`id` vient du chemin, le
+/// `subject` uniquement du principal ; les bornes d'écriture sont celles du `Returns`.
+pub(super) async fn update_memory(
+    State(auth): State<MiryadAuthState>,
+    principal: AuthPrincipal,
+    Path(id): Path<String>,
+    query: Result<Query<MemoryQuery>, QueryRejection>,
+    body: Result<Json<MemoryUpdate>, JsonRejection>,
+) -> Result<(StatusCode, Json<MemoryBody>), RestError> {
+    let (level, reference) = scope_of(&query)?;
+    let body = json_body(body)?;
+    valid_id(&id)?;
+    valid_title(&body.title)?;
+    valid_body(&body.body)?;
+    let caller = caller_of(&auth, &principal.subject).await?;
+    if crate::lymaille::store::read_memory(&auth.db, &caller, level, &reference, &id)
+        .await
+        .map_err(to_rest)?
+        .is_none()
+    {
+        return Err(RestError::NotFound);
+    }
+    let scope = store_scope(level, &reference, &caller.subject)?;
+    let memory = Memory::new(&id, &body.title, &body.body)
+        .map_err(|_cause| RestError::InvalidInput("invalid memory id".to_owned()))?;
+    SeaMemoryStore::new(auth.db.clone(), caller.subject.clone())
+        .put(&scope, &memory)
+        .await
+        .map_err(|error| to_rest(from_memory_store(error)))?;
+    Ok((
+        StatusCode::OK,
+        Json(MemoryBody {
+            id,
+            title: body.title,
+            body: body.body,
+        }),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
-    //! Les trois `Scenario` de `./memories.sdd` exercés par `tower::ServiceExt::oneshot` sur le
+    //! Les `Scenario` de `./memories.sdd` exercés par `tower::ServiceExt::oneshot` sur le
     //! montage des routes de mémoire, SQLite mémoire (motif de `../routes/tests.rs`).
 
+    use super::create_memory;
     use super::delete_memory;
     use super::list_memories;
     use super::read_memory;
+    use super::update_memory;
     use crate::lymaille::http::routes::fix;
     use crate::lymaille::store::memory::SeaMemoryStore;
     use crate::lymaille::store::test_support::test_db;
@@ -194,6 +381,7 @@ mod tests {
     use axum::http::Request;
     use axum::http::StatusCode;
     use axum::http::header::AUTHORIZATION;
+    use axum::http::header::CONTENT_TYPE;
     use axum::routing::get;
     use sea_orm::DatabaseConnection;
     use serde_json::Value;
@@ -207,8 +395,11 @@ mod tests {
             .nest(
                 "/api/v1/lymaille",
                 Router::new()
-                    .route("/memories", get(list_memories))
-                    .route("/memories/{id}", get(read_memory).delete(delete_memory)),
+                    .route("/memories", get(list_memories).post(create_memory))
+                    .route(
+                        "/memories/{id}",
+                        get(read_memory).put(update_memory).delete(delete_memory),
+                    ),
             )
             .with_state(fix::test_state(db))
     }
@@ -245,6 +436,17 @@ mod tests {
             .header(AUTHORIZATION, format!("Bearer {token}"))
             .body(Body::empty())
             .expect("requete de suppression valide")
+    }
+
+    /// Requête JSON (`POST`/`PUT`) : corps sérialisé, `Content-Type: application/json`.
+    fn json_bearer(method: &str, uri: &str, token: &str, body: &Value) -> Request<Body> {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .expect("requete JSON valide")
     }
 
     /// Mémoire posée par le store lui-même (`./memory.sdd`), même motif que les tests de
@@ -476,5 +678,143 @@ mod tests {
             StatusCode::UNAUTHORIZED,
             "l'anonyme est refusé à la porte : {body}"
         );
+    }
+
+    /// Scenario « création puis modification » : un utilisateur authentifié `POST` `k` au
+    /// niveau partagé (`201` `{ id, title, body }`), `POST` `k` à nouveau (`409` —
+    /// l'identifiant est déjà pris dans la portée), `PUT` `k` (`200` avec le nouveau contenu
+    /// relu), puis `PUT` un identifiant absent (`404`, jamais de création).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn creation_puis_modification() {
+        let db = test_db().await;
+        let alice = fix::token_for(&db, "alice").await;
+        let create_uri = "/api/v1/lymaille/memories?level=shared&reference=projet-1";
+        let update_uri = "/api/v1/lymaille/memories/k?level=shared&reference=projet-1";
+
+        let (status, body) = serve(
+            app(db.clone()),
+            json_bearer(
+                "POST",
+                create_uri,
+                &alice,
+                &json!({ "id": "k", "title": "titre k", "body": "corps k" }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "la création rend 201 : {body}");
+        assert_eq!(
+            body,
+            json!({ "id": "k", "title": "titre k", "body": "corps k" }),
+            "la création rend id, title, body : {body}"
+        );
+
+        let (status, body) = serve(
+            app(db.clone()),
+            json_bearer(
+                "POST",
+                create_uri,
+                &alice,
+                &json!({ "id": "k", "title": "autre titre", "body": "autre corps" }),
+            ),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "l'identifiant déjà pris dans la portée rend 409 : {body}"
+        );
+
+        let (status, body) = serve(
+            app(db.clone()),
+            json_bearer(
+                "PUT",
+                update_uri,
+                &alice,
+                &json!({ "title": "nouveau titre", "body": "nouveau corps" }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "la modification rend 200 : {body}");
+        assert_eq!(
+            body,
+            json!({ "id": "k", "title": "nouveau titre", "body": "nouveau corps" }),
+            "la modification rend le nouveau contenu : {body}"
+        );
+
+        let (status, body) = serve(app(db.clone()), get_bearer(update_uri, &alice)).await;
+        assert_eq!(status, StatusCode::OK, "la relecture rend 200 : {body}");
+        assert_eq!(
+            body,
+            json!({ "id": "k", "title": "nouveau titre", "body": "nouveau corps" }),
+            "la relecture porte le nouveau contenu : {body}"
+        );
+
+        let (status, body) = serve(
+            app(db),
+            json_bearer(
+                "PUT",
+                "/api/v1/lymaille/memories/absent?level=shared&reference=projet-1",
+                &alice,
+                &json!({ "title": "titre", "body": "corps" }),
+            ),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "le PUT d'un absent rend 404, jamais de création : {body}"
+        );
+    }
+
+    /// Scenario « écriture hors bornes » : un utilisateur authentifié `POST` un titre blanc,
+    /// un identifiant contenant `/`, un corps de 65 537 caractères ou au niveau `session` —
+    /// chaque appel rend `422` et rien n'est écrit.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ecriture_hors_bornes() {
+        let db = test_db().await;
+        let alice = fix::token_for(&db, "alice").await;
+        let create_uri = "/api/v1/lymaille/memories?level=shared&reference=projet-1";
+        let refus = [
+            (
+                json!({ "id": "k", "title": "   ", "body": "corps" }),
+                "titre blanc",
+            ),
+            (
+                json!({ "id": "a/b", "title": "titre", "body": "corps" }),
+                "identifiant contenant `/`",
+            ),
+            (
+                json!({ "id": "k", "title": "titre", "body": "x".repeat(65_537) }),
+                "corps de 65 537 caractères",
+            ),
+        ];
+        for (body, libelle) in refus {
+            let (status, rendu) =
+                serve(app(db.clone()), json_bearer("POST", create_uri, &alice, &body)).await;
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{libelle} : écriture hors bornes refusée en 422 : {rendu}"
+            );
+        }
+        let (status, body) = serve(
+            app(db.clone()),
+            json_bearer(
+                "POST",
+                "/api/v1/lymaille/memories?level=session",
+                &alice,
+                &json!({ "id": "k", "title": "titre", "body": "corps" }),
+            ),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "le niveau session n'est pas monté : 422 : {body}"
+        );
+
+        let (status, body) = serve(app(db), get_bearer(create_uri, &alice)).await;
+        assert_eq!(status, StatusCode::OK, "liste après refus : {body}");
+        assert_eq!(body["items"], json!([]), "rien n'est écrit par un refus : {body}");
     }
 }
