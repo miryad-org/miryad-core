@@ -54,7 +54,7 @@ Must:
       (ceux que l'étape 5 enregistre) : un rôle MCP du nom d'un tel module est refusé comme un rôle du nom d'un module de base — même garde que ../script_runner.sdd ;
     5. capacités (amendement 2026-11-22) : `Capabilities::compiled()`, plus `resources` (`with_module`), **tous** les modules d'hôte enregistrés (`mount_host_modules(…, All)`) et les modules des rôles MCP (`mount_role`) ; aucune n'est présentée au LLM : seul `assemble(toolsets actifs, &capabilities, &contexte résolu, &limites)` produit la `Presentation` (`Assembled::into_presentation`, `failures()` en avis), donnée à `ScratchpadEngine::builder(limites, presentation)` ; un toolset en échec d'assemblage est omis et signalé, jamais fatal ; si `kind = Config` : `config_registration(...)` (stores = nos `Sea*`, index = `SeaSessionIndex`, slot
       d'inspection par session), l'agent `Config` n'appelle aucun serveur MCP, ne délègue pas et n'active rien (`agent-sessions#BR-8`, garanti par
-      la définition de l'agent et par ce fichier : aucun client MCP monté pour `Config`) ;
+      la définition de l'agent et par ce fichier : aucun client MCP MONTÉ pour `Config` ; l'inspection en crée un pour LISTER les tools seulement, jamais pour en appeler un) ;
     6. `TurnConfig` : horloge, `Redactor` de la session (secrets du provider et du jeton ajoutés), le `EventHub` en `EventSink`, `Budget` du profil.
   `AssembleDeps` regroupe : connexion, `Arc<HostModules>` (registre vide par défaut), `ResourceReaders`/écrivains, `Arc<dyn SecretResolver>`, fabrique d'inférence, hub, horloge, hôte optionnel
     (`SharedHost`) ; les stores `Sea*` sont dérivés de la connexion et du `subject` à l'assemblage, non portés par la structure.
@@ -76,7 +76,7 @@ Must:
   Session reprise (`lymaille` 0.5.0, `sebt3/lymaille#23`) : le gestionnaire reprend la session à chaque tour ; `TurnRunner::new` ouvre un segment
     `Restore` quand le prompt ou les définitions d'outils fournis diffèrent du dernier segment persisté, et la requête porte alors les courants. Une
     session ouverte avant cet amendement se voit donc annoncer `skill` dès sa reprise. Le prompt et les définitions d'outils doivent être
-    **déterministes** d'un tour à l'autre (définitions dans l'ordre fixe `rhai_pad` puis `skill`, aucune valeur dépendant de l'instant) : sinon un
+    **déterministes** d'un tour à l'autre (définitions dans l'ordre fixe `rhai_pad`, `skill`, puis, en session `Config`, `rhai_prod_inspect`, aucune valeur dépendant de l'instant) : sinon un
     segment s'ajoute à chaque tour.
   **Amendement du 2026-12-07 (lot 9, DSD `miryad-core/delegation-sessions` `FR-1`, `FR-3`, `FR-4`, `FR-8`, `FR-10`, `DEC-1`, `DEC-5`, `DEC-7`, `DEC-8`)** — la délégation de session :
     (a) **Champ unique** : `AssembleDeps` gagne `#[cfg(feature = "workflow")] pub delegation: Option<Arc<DelegationSessions>>` (../lymaille/driver/sessions.sdd), `None` par défaut (`AssembleDeps::new`). **`None` laisse le comportement antérieur à l'identique** : ni module `delegate`, ni `todo`, store non décoré en effet. Rupture du littéral, notée au CHANGELOG ; c'est la dernière de la 0.5.0 (`DEC-1`).
@@ -105,18 +105,34 @@ Must:
   **Flux typé (2026-12-23)** : `lymaille` appelle @InferenceProvider::stream_events (raisonnement en flux) ; @DynInference expose @stream_events_dyn, qui délègue à @InferenceProvider::stream_events du provider sous-jacent, et @DynProvider implémente @InferenceProvider::stream_events par cet adaptateur. Sans cela le repli par défaut émet tout le raisonnement APRÈS le texte.
   **Amendement #146 (2026-12-21, arbitré)** : avant de construire `MemoryEnv`, l'assemblage résout la référence du niveau partagé : `deps.host` présent → `host.shared_memory_reference(<nom du contexte lié, vide sans contexte>, caller)` (../host.sdd) ; hôte absent → `None`. Une erreur de l'hôte **ne fait pas échouer l'ouverture** : `tracing::warn!` (sans contenu), niveau partagé non monté (`shared_reference = None`). La valeur est passée telle quelle à `MemoryEnv.shared_reference` ; `memory_modules` la rogne et traite une valeur vide comme `None` (../natives.sdd).
 
+  Inspection (2026-12-24) : `InspectionHost` reçoit les rôles liés par le contexte de la CIBLE ouverte. Les liaisons, le nom de contexte passé à
+    `resolve_role`/`forward_token` et la résolution de serveur sont ceux de cette cible (lue dans l'`InspectionSlot`), jamais ceux de la session `Config` ;
+    les droits restent ceux du sujet. Un rôle non résolu fait rendre à l'appel une erreur fixe qui le nomme, sans la cause ; il n'est jamais omis en silence. Aucun tool appelé, aucun secret dans les erreurs.
+
 Must not:
   Ne pas grouper les fragments ni ajouter de fragment de synthèse dans @DynProvider ; ne pas modifier @complete.
   Monter un client MCP pour une session `Config` ; accorder un module que `check_grants` refuse ; utiliser un brouillon comme version active ;
     lire un contexte d'un autre utilisateur ; garder le jeton hors du tour ; inclure un prompt, un secret ou une URL dans une erreur.
 
 Depends on:
+  `lymaille` : `InspectTool`, `InspectEnv`, `InspectionHost`, `session_tool_definitions` (inspection des sessions `Config`).
   ../natives.rs, ../identity.rs, ../host_module.rs, ../mcp_access.rs, ../mcp_mount.rs, ../resource_module.rs, ../store/*.rs, ./hub.rs, ../secret.rs, @zeroize, `lymaille`
 
 Exposes:
   `assemble_session`, `AssembleDeps`, `AssembledSession`
 
+Scenario: inspection des rôles de la cible
+  Given une session `Config` dont le contexte ne lie aucun rôle, et un contexte cible liant un rôle MCP
+  When le script ouvre la cible puis appelle `modules()`
+  Then les tools du serveur de la CIBLE sont listés, aucun n'est appelé, un rôle non résolu est signalé, et aucune erreur ne porte de secret
+
+Scenario: une session de configuration persistée gagne l'outil
+  Given une session `Config` persistée avec les seules définitions `rhai_pad` et `skill`
+  When elle est reprise
+  Then un segment `Restore` s'ouvre avec `rhai_prod_inspect`
+
 Tasks:
+  [x] Session de configuration à trois tools (2026-12-24, `lymaille` `agent-sessions#FR-1`, `AC-6bis`) : quand `kind == Config`, les définitions du segment sont `session_tool_definitions(Config)` (`rhai_pad`, `skill`, `rhai_prod_inspect`) et `InspectTool` est enregistré, sur les mêmes stores et le même `InspectionSlot` que les modules de configuration ; l'`InspectionHost` décrit les rôles MCP par un listage seul (aucun tool de serveur appelé, aucun secret dans ses erreurs). Les autres natures sont inchangées. Une session déjà persistée gagne un segment `Restore`. Tests d'abord.
   [x] Réalignement R9 (DSD `DEC-27, DEC-28`, 2026-11-03) : Après R1, R5, R6, R8 : résoudre contexte (`G_`, privé, `H_` par `resolve_context`) et rôles MCP (`resolve_mcp` puis repli) à l'assemblage ; nature et agent
     par défaut issus du type de contexte ; la session `Config` voit les liaisons de l'hôte en lecture seule, sans client MCP. Spec seule.
   [x] Tests d'abord (SQLite mémoire, `ScriptedProvider`, serveur MCP factice de `lymaille` si disponible, sinon `McpAuth` espion), puis ./assemble.rs. Validé 2026-11-05 (validator PASS checkpoint 5 — 7 Scenario verrouillés, DEC-28 câblé).
@@ -623,3 +639,8 @@ Scenario: une panne de l'hôte n'empêche pas l'ouverture (#146)
   When une session `Work` est assemblée
   Then l'assemblage réussit sans `memory_shared`
   [x] Flux typé (2026-12-23) : test du Scenario « le flux typé garde l'ordre du provider » d'abord, puis ./assemble.rs et les fixtures cfg(test) de @DynInference. Avec lymaille 0.7.4. — Validé 2026-12-23 (validator Sonnet PASS : cinq profils, hack, tree, lint).
+
+Scenario: la configuration reçoit rhai_prod_inspect
+  Given un tour d'une session de nature `Config`, puis d'une session `Work`
+  When les requêtes d'inférence sont observées
+  Then la première annonce `rhai_pad`, `skill`, `rhai_prod_inspect` et l'appel de `rhai_prod_inspect` répond (jamais « unknown tool ») ; la seconde n'annonce que `rhai_pad` et `skill`

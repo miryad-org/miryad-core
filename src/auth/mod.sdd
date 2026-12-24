@@ -274,6 +274,7 @@ Handles:
   Trois branches distinctes de pending (absent, indéchiffrable, malformé) sous un seul code
     `MRD-AUTH-012` ; la variante étant unitaire (error.sdd), le client ne peut pas les distinguer
     au code ni au message — seule la source les distingue.
+  Exception (#153, 2026-12-24, prime sur les deux paragraphes d'erreur) : un échec de l'ÉCHANGE avec le fournisseur au callback rend une page HTML `502` (codes `MRD-*` seuls, lien « Recommencer la connexion ») et purge le pending.
   Chemins d'erreur sans ménage : `400` (`MRD-AUTH-012`/`013`, révisé 2026-09-27), `502` (échecs
     @Response::builder ou du fournisseur) et `500` du callback n'émettent pas de purge — le
     pending reste posé jusqu'à son expiration `300` s ou jusqu'au prochain login qui le réémet.
@@ -297,6 +298,7 @@ Handles:
     toute trace du module se limite aux deux @tracing citées en `Must`.
 
 Tasks:
+  [x] #153 : page de reprise sur échec d'échange (Scenario « page de reprise ») ; test d'abord.
   [x] `Secure` sur le cookie pending (revue 2026-09-29) : appliquer `MiryadAuthState::secure_cookies`
     à la pose et au retrait de `miryad_oidc_pending` (mêmes règles que la session, `SameSite=Lax`
     conservé — retour cross-site de l'IdP). Spec amendée le 2026-09-30 : attributs littéraux de
@@ -351,6 +353,13 @@ Done when:
     Validé 2026-11-23 (validator PASS sur HEAD `705bf65` : prescription honorée à l'identique dans le test seul, aucune ligne de
     production touchée, 200 rejeux verts, mutation à jeter rouge déterministe, batterie 17 tests + 17 clippy + fmt + 10 contrôles
     `cargo tree` verts ; seul warning résiduel : les trois « failed to parse serde attribute » de `ts-rs` en amont, déjà tracés).
+
+Scenario: échec d'échange au callback, page de reprise (#153)
+  Given un callback valide dont @exchange_code échoue avec @AuthError::Oidc
+  When @handler_callback
+  Then `502`, `Content-Type` HTML, une page qui dit que la connexion a échoué, porte les codes `MRD-AUTH-*` sans le message du
+    fournisseur, et propose le lien « Recommencer la connexion » vers la route de login ; le cookie pending est purgé. Les autres
+    erreurs du callback et la table d'@IntoResponse de ./error.rs sont inchangées
 
 Scenario: login redirige vers le fournisseur et pose le pending chiffré
   Given un routeur @auth_router monté avec `S` = @MiryadAuthState, saturé par @with_state avec

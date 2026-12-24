@@ -53,10 +53,17 @@ use ::lymaille::InferenceFragment;
 use ::lymaille::InferenceProvider;
 use ::lymaille::InferenceRequest;
 use ::lymaille::InferenceResponse;
+use ::lymaille::InspectEnv;
+use ::lymaille::InspectTool;
+use ::lymaille::InspectionHost;
 use ::lymaille::InspectionSlot;
+use ::lymaille::InspectionTargetRef;
 use ::lymaille::McpEnv;
 use ::lymaille::McpRetryPolicy;
 use ::lymaille::ModelSnapshot;
+use ::lymaille::ModuleDescriptor;
+use ::lymaille::NativeTool;
+use ::lymaille::Presentation;
 use ::lymaille::ProfileStore as _;
 use ::lymaille::Provenance;
 use ::lymaille::Provider;
@@ -89,10 +96,10 @@ use ::lymaille::TurnPermit;
 use ::lymaille::TurnRunner;
 use ::lymaille::assemble;
 use ::lymaille::config_registration;
+use ::lymaille::mcp_shell_descriptor;
 use ::lymaille::restore_session;
-use ::lymaille::rhai_pad_definition;
 use ::lymaille::session_context_registration;
-use ::lymaille::skill_definition;
+use ::lymaille::session_tool_definitions;
 
 use crate::lymaille::driver::NotificationSource;
 #[cfg(feature = "workflow")]
@@ -106,15 +113,24 @@ use crate::lymaille::driver::{ExtrasSessionStore, SharedExtras};
 use crate::lymaille::error::LymailleError;
 use crate::lymaille::host::SharedHost;
 use crate::lymaille::host_module::{HostCall, HostModules, HostSelect, mount_host_modules};
-use crate::lymaille::identity::{CallerPrincipal, IdKind, check_grants, classify, raw_admin_only_modules};
+use crate::lymaille::identity::{
+    CallerPrincipal, IdKind, Identity, check_grants, classify, raw_admin_only_modules,
+};
 use crate::lymaille::install_crypto_provider;
-use crate::lymaille::mcp_mount::{McpConnectorFactory, MountDeps, RmcpConnectorFactory, mount_role_watched};
+use crate::lymaille::mcp_access::{
+    McpAuthMode, RoleBinding, SeaHostMcpAuth, auth_mode, build_auth, forward_token, resolve_role,
+};
+use crate::lymaille::mcp_mount::{
+    DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, DynConnector, DynMcpAuth, DynMcpConnector,
+    McpConnectorFactory, MountDeps, RmcpConnectorFactory, mount_role_watched, timeout,
+};
 use crate::lymaille::natives::{
     MEMORY_MODULE_NAMES, MemoryEnv, SessionSkills, memory_modules, register_modules,
 };
 use crate::lymaille::resource_module::{ResourceRegistry, resources_module};
 use crate::lymaille::secret::SecretResolver;
 use crate::lymaille::store::LymailleStores;
+use crate::lymaille::store::SeaContextStore;
 use crate::lymaille::store::SeaSessionStore;
 use crate::lymaille::upstream::UpstreamModules;
 #[cfg(feature = "workflow")]
@@ -766,6 +782,11 @@ async fn assemble_with(
     // Amendement #146 : la référence du niveau partagé est résolue avant la construction du
     // moteur (`MemoryEnv`) ; une panne de l'hôte ne fait pas échouer l'ouverture.
     let shared_reference = shared_reference_for(deps, caller, &scope).await;
+    // Tâche du 2026-12-24 (`assemble.sdd`) : l'emplacement d'inspection est créé ici et partagé entre
+    // les modules de configuration (`config_registration`) et l'outil `rhai_prod_inspect` de la session
+    // `Config` — le même `InspectionSlot`, pour que la cible ouverte par les modules soit celle que
+    // l'outil lit.
+    let inspection_slot = Arc::new(InspectionSlot::new());
     let (engine, assembly_notices, skills) = build_engine(
         deps,
         &resolved,
@@ -775,6 +796,7 @@ async fn assemble_with(
         &capabilities,
         token.as_ref(),
         shared_reference.as_deref(),
+        &inspection_slot,
         #[cfg(feature = "workflow")]
         delegation_entry.as_deref(),
     )?;
@@ -833,17 +855,37 @@ async fn assemble_with(
         None => turn_config,
     };
     // Amendement du 2026-12-01 (d) : `skill` est construit une fois l'état connu (début de session),
-    // et les définitions du segment gardent l'ordre fixe `rhai_pad` puis `skill` (`lymaille` 0.5.0,
-    // reprise : un ordre ou une valeur instable ajouterait un segment à chaque tour).
+    // et les définitions du segment gardent un ordre fixe (`lymaille` 0.5.0, reprise : un ordre ou
+    // une valeur instable ajouterait un segment à chaque tour). Tâche du 2026-12-24 (`assemble.sdd`) :
+    // cet ordre est `session_tool_definitions(kind)` — `rhai_pad`, `skill` puis `rhai_prod_inspect`
+    // pour `Config`, `rhai_pad`, `skill` seuls pour les autres natures.
     // Garde : l'outil passe toujours par `skill_tool_de_session`, seul porteur du redactor de session
     // (clé du provider, jeton) ; le test `le_skill_masque_la_cle_du_provider` n'observe que ce chemin.
     // Amendement du 2026-12-03 (a) : prompt rendu puis masqué, avant que `skills` ne parte dans l'outil.
     let prompt = prompt_de_session(&resolved, &scope, &skills, state.created_at(), token.as_ref())
         .map_err(|error| au_pas(AssembleStep::AgentUnavailable, error))?;
     let skill_tool = skill_tool_de_session(deps, skills, &resolved, &state, &limits, token.as_ref())?;
+    // Tâche du 2026-12-24 (`assemble.sdd`) : l'outil `rhai_prod_inspect` de la session `Config` est
+    // construit ici — tant que `resolved` est intact (`resolved.client` et `resolved.profile` ne
+    // sont déplacés dans le provider et le coureur que plus bas) — puis enregistré sur le coureur
+    // après `skill`. Le connecteur d'inspection est éphémère : il est créé à l'appel de l'outil,
+    // pour lister seulement, jamais monté sur le moteur (`Must not` — « monter un client MCP pour
+    // une session `Config` »).
+    let inspection = if kind == SessionKind::Config {
+        Some(outil_inspection_de_session(
+            deps,
+            caller,
+            &resolved,
+            token.as_ref(),
+            capabilities,
+            &inspection_slot,
+        )?)
+    } else {
+        None
+    };
     let segment = SegmentContext::new(
         prompt,
-        vec![rhai_pad_definition(), skill_definition()],
+        session_tool_definitions(kind),
         ModelSnapshot::new(resolved.profile.model(), resolved.profile.replay()),
     );
     let provider = DynProvider(resolved.client);
@@ -879,6 +921,12 @@ async fn assemble_with(
         turn_config,
     );
     runner.with_native_tool(skill_tool).map_err(from_session)?;
+    // Tâche du 2026-12-24 (`assemble.sdd`) : l'outil d'inspection de la session `Config`, construit
+    // plus haut tant que `resolved` est intact, est enregistré ici — sur les mêmes stores et le même
+    // `InspectionSlot` que les modules de configuration. Les autres natures sont inchangées.
+    if let Some(inspection) = inspection {
+        runner.with_native_tool(inspection).map_err(from_session)?;
+    }
     // Lot 9, run G-b (case G4, `Must` (d)) : la portée de tour du pilote porte le contexte stocké
     // et un clone du jeton du tour ; la pompe suit les rôles montés à ce tour (remplacement,
     // `DEC-8` (d)) ; la boîte du pilote est donnée au coureur. Sans pilote, rien ne change.
@@ -1010,11 +1058,18 @@ async fn resolve_inference(
                 LymailleError::Config("inference provider is unknown".to_string()),
             )
         })?;
-    let api_key: Option<Zeroizing<String>> = provider
-        .auth()
-        .map(|reference| deps.secrets.resolve(reference))
-        .transpose()
-        .map_err(|error| au_pas(AssembleStep::ProviderUnavailable, error))?;
+    // La référence d'auth du provider est résolue **sous le sujet de l'appelant**
+    // (`resolve_for`, tâche 2026-12-24, `../secret.sdd`) : une clé par utilisateur est rendue
+    // pour le propriétaire de la session, jamais pour un sujet absent.
+    let api_key: Option<Zeroizing<String>> = match provider.auth() {
+        Some(reference) => Some(
+            deps.secrets
+                .resolve_for(reference, &caller.subject)
+                .await
+                .map_err(|error| au_pas(AssembleStep::ProviderUnavailable, error))?,
+        ),
+        None => None,
+    };
     let client = deps.inference.make(
         provider.address().to_owned(),
         api_key.as_deref().map(ToString::to_string),
@@ -1543,8 +1598,9 @@ async fn shared_reference_for(
 /// monté dessus (`agent-sessions#BR-8`).
 // Spec `assemble.sdd` (`Must` (c2) (iii), amendement du 2026-12-09, lot 9 run W3 ; amendement
 // #146) : le pilote de la session et la référence du niveau partagé rejoignent les paramètres —
-// le doublon de la source `workspace` et la construction de `MemoryEnv` ; sous `workflow`, neuf
-// paramètres — la même allowance que `assemble_session` et `assemble_with`.
+// le doublon de la source `workspace` et la construction de `MemoryEnv` ; la tâche du 2026-12-24
+// (`assemble.sdd`) y ajoute l'emplacement d'inspection partagé — sous `workflow`, dix paramètres —
+// la même allowance que `assemble_session` et `assemble_with`.
 #[allow(clippy::too_many_arguments)]
 fn build_engine(
     deps: &AssembleDeps,
@@ -1555,6 +1611,7 @@ fn build_engine(
     capabilities: &Capabilities,
     token: Option<&Zeroizing<String>>,
     shared_reference: Option<&str>,
+    inspection_slot: &Arc<InspectionSlot>,
     #[cfg(feature = "workflow")] delegation: Option<&SessionDelegation>,
 ) -> Result<(Arc<ScratchpadEngine>, Vec<String>, SessionSkills), AssembleError> {
     let limits = ScratchpadLimits::new();
@@ -1615,7 +1672,10 @@ fn build_engine(
         Arc::new(configured_redactor(resolved.api_key.as_ref(), token)),
     ));
     if kind == SessionKind::Config {
-        let slot = Arc::new(InspectionSlot::new());
+        // Tâche du 2026-12-24 (`assemble.sdd`) : l'emplacement d'inspection est celui créé par
+        // `assemble_with` et partagé avec l'outil `rhai_prod_inspect` — un clone de l'`Arc`, pas un
+        // slot neuf, pour que la cible ouverte par les modules soit celle que l'outil lit.
+        let slot = Arc::clone(inspection_slot);
         let registration = config_registration(
             ConfigStores::new(
                 resolved.stores.agents(),
@@ -1644,6 +1704,207 @@ fn build_engine(
         notices,
         skills,
     ))
+}
+
+/// L'hôte d'inspection d'une session `Config` (tâche du 2026-12-24, `assemble.sdd`) : il décrit
+/// les rôles MCP par **listage seul** — aucun tool de serveur n'est appelé, et ses erreurs ne portent
+/// ni secret ni URL. Il porte l'emplacement d'inspection et les stores des contextes : les liaisons,
+/// le nom de contexte passé à `resolve_role`/`forward_token` et la résolution de serveur sont ceux de
+/// la **cible** ouverte dans l'emplacement — jamais ceux de la session `Config` ; les droits restent
+/// ceux du sujet. Un rôle que la cible ne lie pas n'a pas de descripteur (le trait `InspectionHost`
+/// l'autorise) ; un rôle que la cible lie mais dont la résolution échoue est signalé, jamais omis. La
+/// duplication de la logique de connecteur de `../mcp_mount.rs` (privée là-bas, hors périmètre de
+/// cette spec) est assumée : mêmes règles, mêmes erreurs, sans jeton interactif.
+struct InspectionHostSession {
+    db: DatabaseConnection,
+    caller: CallerPrincipal,
+    host: Option<SharedHost>,
+    secrets: Arc<dyn SecretResolver>,
+    mcp: Arc<dyn McpConnectorFactory>,
+    slot: Arc<InspectionSlot>,
+    contexts: SeaContextStore,
+}
+
+impl InspectionHostSession {
+    /// Descripteur du rôle MCP `role` du contexte `context` (celui de la cible), lié au serveur
+    /// `server`, par **listage seul** : résolution de la liaison (`resolve_role`, hôte d'abord —
+    /// aucune décision de droit dupliquée), connecteur éphémère, puis liste des tools du serveur
+    /// (`mcp_shell_descriptor`). Aucune décision de droit n'est dupliquée : tout passe par
+    /// `../mcp_access.rs`.
+    async fn descripteur_de_role(
+        &self,
+        context: &str,
+        role: &str,
+        server: &str,
+    ) -> Result<ModuleDescriptor, LymailleError> {
+        let binding = resolve_role(
+            self.host.as_deref(),
+            &self.db,
+            &self.caller,
+            context,
+            role,
+            Some(server),
+        )
+        .await?;
+        let connector = self.connecteur_de_role(context, role, binding).await?;
+        let lister = DynConnector(connector);
+        mcp_shell_descriptor(role, &lister)
+            .await
+            .map_err(|error| LymailleError::Store(error.to_string()))
+    }
+
+    /// Connecteur **éphémère** d'inspection du rôle `role` du contexte `context` (celui de la
+    /// cible) : la logique de `connector_for` de `../mcp_mount.rs`, sans jeton interactif —
+    /// l'inspection liste, elle ne détient pas la session de l'utilisateur. Un `forward` s'appuie
+    /// sur le jeton de l'hôte (`forward_token`), un `static` sur son secret, un `none` sur aucune
+    /// auth.
+    async fn connecteur_de_role(
+        &self,
+        context: &str,
+        role: &str,
+        binding: RoleBinding,
+    ) -> Result<Arc<dyn DynMcpConnector>, LymailleError> {
+        match binding {
+            RoleBinding::Host(grant) => {
+                let host = self
+                    .host
+                    .as_ref()
+                    .ok_or_else(|| LymailleError::Config("host binding without a host".to_string()))?;
+                // Le jeton du `Grant` n'est pas lu ici : l'auth le redemande à chaque appel.
+                let auth: Arc<dyn DynMcpAuth> = Arc::new(SeaHostMcpAuth::new(
+                    Arc::clone(host),
+                    Identity::new(self.db.clone()),
+                    self.caller.subject.clone(),
+                    context.to_owned(),
+                    role.to_owned(),
+                ));
+                Ok(self.mcp.make(
+                    &grant.url,
+                    DEFAULT_REQUEST_TIMEOUT,
+                    DEFAULT_CONNECT_TIMEOUT,
+                    Some(auth),
+                ))
+            }
+            RoleBinding::Table(model) => {
+                let forward = auth_mode(&model.auth_mode) == McpAuthMode::Forward;
+                // Pas de jeton interactif pour l'inspection : un `forward` rely sur le jeton de
+                // l'hôte, les autres modes ne consultent aucun fournisseur.
+                let token = if forward {
+                    forward_token(self.host.as_deref(), &self.caller, context, role, None).await
+                } else {
+                    None
+                };
+                let auth = build_auth(&model, Arc::clone(&self.secrets), &self.caller.subject, token)?
+                    .map(|sea_auth| Arc::new(sea_auth) as Arc<dyn DynMcpAuth>);
+                Ok(self.mcp.make(
+                    &model.url,
+                    timeout(model.request_timeout_secs),
+                    timeout(model.connect_timeout_secs),
+                    auth,
+                ))
+            }
+        }
+    }
+}
+
+impl InspectionHost for InspectionHostSession {
+    async fn role_descriptors(&self, roles: &[String]) -> Result<Vec<ModuleDescriptor>, String> {
+        // Les liaisons sont celles de la CIBLE ouverte dans l'emplacement — jamais celles de la
+        // session `Config` (tâche du 2026-12-24, `assemble.sdd`) : le nom de contexte, la liaison
+        // et la résolution de serveur passent tous par la cible ; les droits restent ceux du sujet.
+        let Some(InspectionTargetRef::Definition { context, .. }) = self.slot.get() else {
+            // Aucune cible de définition ouverte : le trait n'impose aucun descripteur.
+            return Ok(Vec::new());
+        };
+        let bindings = match self.contexts.get_context(&context).await {
+            Ok(Some(cible)) => toolset_context_roles(&cible),
+            // La cible n'existe plus : plus aucune liaison, donc aucun descripteur (le trait
+            // l'autorise). Défense — `definition_pad` relit la cible avant cet appel.
+            Ok(None) => BTreeMap::new(),
+            Err(_erreur) => {
+                // La cible ne se relit pas : aucun rôle ne peut être listé — refus fermé sur une
+                // phrase fixe, jamais la source de l'erreur. Défense — même relecture amont.
+                tracing::warn!("mcp role inspection target unreadable");
+                return Err(ROLES_INDESCRIVIBLES.to_owned());
+            }
+        };
+        let mut described = Vec::new();
+        for role in roles {
+            // Un rôle que la cible ne lie pas n'est pas un rôle MCP de cette cible : pas de
+            // descripteur (le trait l'autorise), jamais une erreur.
+            let Some(server) = bindings.get(role.as_str()) else {
+                continue;
+            };
+            match self.descripteur_de_role(&context, role, server).await {
+                Ok(descriptor) => described.push(descriptor),
+                Err(_erreur) => {
+                    // Panne ou refus : phrase fixe nommant le rôle, jamais l'URL, un secret ou
+                    // la source de l'erreur.
+                    tracing::warn!("mcp role inspection failed");
+                    return Err(role_indescriptible(role));
+                }
+            }
+        }
+        Ok(described)
+    }
+}
+
+/// Phrase fixe d'une inspection MCP dont la cible ne se relit pas (défense — voir
+/// `role_descriptors`) : aucun rôle n'est nommé, jamais la source de l'erreur.
+const ROLES_INDESCRIVIBLES: &str = "mcp roles cannot be described";
+
+/// Texte fixe d'un rôle MCP indescriptible (tâche du 2026-12-24, `assemble.sdd`) : il nomme le rôle,
+/// jamais une URL, un secret ni l'erreur de l'hôte.
+#[must_use]
+fn role_indescriptible(role: &str) -> String {
+    format!("mcp role cannot be described: {role}")
+}
+
+/// L'outil d'inspection `rhai_prod_inspect` d'une session `Config` (tâche du 2026-12-24,
+/// `assemble.sdd`) : `InspectTool` sur les **mêmes** stores et le **même** `InspectionSlot` que les
+/// modules de configuration. Le moteur de base ne donne que les limites (le moteur de session est
+/// retenu par l'`Arc` rendu par `build_engine`, non cloneable) ; les capacités brutes sont lues une
+/// fois en coquilles et jamais exécutées. L'`InspectionHost` porte l'emplacement et les stores des
+/// contextes : il décrit les rôles MCP de la **cible** ouverte, par listage seul.
+fn outil_inspection_de_session(
+    deps: &AssembleDeps,
+    caller: &CallerPrincipal,
+    resolved: &Resolved,
+    token: Option<&Zeroizing<String>>,
+    capabilities: Capabilities,
+    inspection_slot: &Arc<InspectionSlot>,
+) -> Result<Arc<dyn NativeTool>, AssembleError> {
+    let base = ScratchpadEngine::builder(ScratchpadLimits::new(), Presentation::new())
+        .build()
+        .map_err(|error| LymailleError::InvalidDefinition(format!("engine build failed: {error}")))?;
+    let env = InspectEnv::new(
+        base,
+        configured_redactor(resolved.api_key.as_ref(), token),
+        Arc::clone(&deps.clock),
+        capabilities,
+    );
+    let host = InspectionHostSession {
+        db: deps.db.clone(),
+        caller: caller.clone(),
+        host: deps.host.clone(),
+        secrets: Arc::clone(&deps.secrets),
+        mcp: Arc::clone(&deps.mcp),
+        slot: Arc::clone(inspection_slot),
+        contexts: resolved.stores.contexts(),
+    };
+    let inspection: Arc<dyn NativeTool> = Arc::new(InspectTool::new(
+        ConfigStores::new(
+            resolved.stores.agents(),
+            resolved.stores.toolsets(),
+            resolved.stores.context_types(),
+            resolved.stores.contexts(),
+        ),
+        resolved.stores.sessions(),
+        Arc::clone(inspection_slot),
+        host,
+        env,
+    ));
+    Ok(inspection)
 }
 
 /// Contexte résolu de la portée (le contexte lié, ou le contexte vide sans lien) : paramètres et rôles que le gabarit

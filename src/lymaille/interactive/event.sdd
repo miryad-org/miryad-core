@@ -26,6 +26,7 @@ Must:
     `TurnStarted { turn }`, `TextDelta { turn, text }`, `TurnEnded { turn, outcome: SessionOutcome, response, code: Option<String> }`, `RunEnded { run: String, outcome }`,
     `TokenUsage { prompt, completion }`, `TodoChanged`, `TitleChanged { title }`, `ReviewRequested { reason }`,
     `Script { agent, script, script_truncated, duration_ms, result, truncated, error: Option<String> }`, `McpCall { role, function, status, duration_ms }` (**sans** arguments),
+    `Skill { agent, form, query, name, document, result, error }` (#151, issue de `EventKind::SkillCall` ; `form` ∈ `list`, `search`, `load`). `agent` est vide en direct (l'événement amont n'en porte pas) et vaut l'agent de la session à la relecture : écart connu.
     `McpReconnect { role, attempt, delay_ms }`, `InferenceRetry { attempt, delay_ms, error_class }`, `Overrun { elapsed_ms }`, `ResponseTruncated { has_text, has_tool_calls }`,
     `UserMessage { turn, text }` et `ToolCallSummary { turn, tool, call_id, has_result }` — **propres à l'historique** (arbitrage du 2026-11-05, `../http/routes.sdd`) :
       aucune conversion `From<&Event>` ne les produit, seule la route d'historique les émet ; `text` est déjà expurgé par l'appelant ; `ToolCallSummary` **sans arguments** ni résultat ;
@@ -70,7 +71,13 @@ Depends on:
 Exposes:
   `SessionEvent`, `SessionEventKind`, `SessionOutcome`, `impl From<&Event> for SessionEvent`, `export_typescript`
 
+Scenario: appel de skill
+  Given un `EventKind::SkillCall` de recherche
+  When il est converti et exporté en TypeScript
+  Then `type` vaut `skill`, les champs sont repris tels quels, `agent` est vide
+
 Tasks:
+  [x] #151 : variante `Skill { agent, form, query, name, document, result, error }` (`form` ∈ `list`, `search`, `load`), issue de `EventKind::SkillCall` de `lymaille`, identique en direct et à la relecture hormis `agent`, exportée en TypeScript. Tests d'abord.
   [x] Alignement `lymaille` 0.2.0 (2026-11-05) — rouverte le 2026-11-06 : livrée au niveau du lot (commit fce0732), à refermer par un cycle qui la touche (un commit par case) : variante `EmptyResponse { will_retry }` (miroir de `EventKind::EmptyResponse`, sinon elle tomberait dans `Other { name }` et le client ne verrait pas le nouvel essai) ; la `From<&Event>` reste infaillible ; test d'abord (conversion + sérialisation `type` = `empty_response`), puis ./event.rs. Avant la tâche « historique complet ».
     Validé 2026-11-06 (validator PASS clôture : variante typée, conversion infaillible, test `une_reponse_vide_est_miroitee_en_empty_response` avec verrou « pas un Other » et `will_retry` des deux valeurs).
     Livré et validé dans le cycle « Alignement `lymaille` 0.2.0 » de `../mod.sdd` (2026-11-05, commit fce0732, validator PASS sur les 15+15

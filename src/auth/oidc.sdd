@@ -123,6 +123,12 @@ Must:
     `3xx` laissé passer par @Policy::none) → @RequestTokenError rendu en charge utile
     `MRD-AUTH-003: OIDC error: MRD-AUTH-009: OIDC code exchange failed: ` + message amont (double
     préfixe depuis le 2026-09-27, `Raises`), précédé de la même @tracing::error qu'avant
+  Robustesse du transport (#153, 2026-12-24 — échecs intermittents sans requête reçue par le fournisseur, cause non identifiée) :
+    le client HTTP ne conserve aucune connexion inactive (@pool_max_idle_per_host à 0 : les appels sont rares, une connexion fermée
+    par un intermédiaire ne peut plus être réutilisée) ; une requête dont la connexion n'a pas pu s'établir (@reqwest::Error::is_connect,
+    donc jamais partie) est retentée UNE fois, après 200 ms ; aucune autre erreur n'est retentée (le code d'autorisation est à usage
+    unique). La trace @tracing::error d'un échec d'échange porte la chaîne complète des causes (chaque @Error::source, séparées par
+    « : »), sans code, vérificateur, jeton ni secret ; la charge utile de l'erreur, elle, est inchangée
   Vérification du token : @id_token.claims(@id_token_verifier, expected_nonce), déléguée à
     @openidconnect sans ajout ni relaxation locale ; @id_token_verifier est celui issu de la
     metadata (algos limités à `id_token_signing_alg_values_supported`, clé symétrique =
@@ -381,6 +387,7 @@ Handles:
     `MRD-AUTH-009: ...` (échange) après au plus la durée configurée, jamais une attente indéfinie
 
 Tasks:
+  [x] #153 : tests des trois Scenario du transport d'abord, puis le code (`send_http_request`, `build_http_client`, trace d'échange).
   [x] AJOUT REQUIS (Sébastien, 2026-09-27) : exposer le claim standard `preferred_username`
     sur @OidcIdentity (@Option<@String>, même patron que @email —
     `id_token_claims.preferred_username().map(|u| u.to_string())` dans @exchange_code) et le
@@ -724,3 +731,18 @@ Scenario: une réponse OIDC plus grosse que 1 Mio est refusée (audit-5a)
   Given un serveur factice qui répond à la découverte (ou au jeton) avec un corps de 2 Mio
   When l'adaptateur de transport lit la réponse
   Then une erreur de transport est rendue (même chemin que `reqwest::Error`) et le corps n'est pas conservé au-delà du plafond
+
+Scenario: la cause d'un échec d'échange est journalisée
+  Given un point de jeton injoignable
+  When @exchange_code
+  Then la trace porte `MRD-AUTH-009` et la cause système (refus de connexion), ni le code ni le secret ; l'erreur rendue est inchangée
+
+Scenario: connexion non établie retentée une fois
+  Given un point de jeton qui refuse la première connexion puis accepte
+  When @exchange_code
+  Then l'échange réussit ; avec un point de jeton toujours injoignable, exactement deux tentatives
+
+Scenario: réponse reçue jamais retentée
+  Given un point de jeton qui répond `400` ou ferme la connexion après avoir lu la requête
+  When @exchange_code
+  Then exactement une requête

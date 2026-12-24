@@ -62,10 +62,14 @@ pub struct SeaMcpAuth {
     kind: AuthKind,
 }
 
+#[derive(Clone)]
 enum AuthKind {
     Static {
         resolver: Arc<dyn SecretResolver>,
         auth_ref: String,
+        /// `subject` du propriétaire de la session ou du run (tâche 2026-12-24,
+        /// `../secret.sdd`) : passé à `resolve_for` à chaque résolution.
+        subject: String,
     },
     Forward(Zeroizing<String>),
 }
@@ -80,11 +84,17 @@ impl std::fmt::Debug for SeaMcpAuth {
 
 impl SeaMcpAuth {
     /// Mode `static` : la référence `auth_ref` est résolue par `resolver` **à chaque appel de
-    /// `headers()`** — un jeton renouvelé est pris en compte au plus tard à la connexion suivante.
+    /// `headers()`** — un jeton renouvelé est pris en compte au plus tard à la connexion
+    /// suivante. La résolution passe le `subject` du propriétaire de la session ou du run
+    /// (tâche 2026-12-24, `../secret.sdd`).
     #[must_use]
-    pub fn new_static(resolver: Arc<dyn SecretResolver>, auth_ref: String) -> Self {
+    pub fn new_static(resolver: Arc<dyn SecretResolver>, auth_ref: String, subject: String) -> Self {
         Self {
-            kind: AuthKind::Static { resolver, auth_ref },
+            kind: AuthKind::Static {
+                resolver,
+                auth_ref,
+                subject,
+            },
         }
     }
 
@@ -100,27 +110,38 @@ impl SeaMcpAuth {
 
 impl McpAuth for SeaMcpAuth {
     fn headers(&self) -> impl std::future::Future<Output = Result<McpHeaders, McpError>> + Send {
-        // Mode synchrone par nature (résolution d'une référence, jeton déjà en main) : la
-        // résolution a lieu à l'appel de `headers()`, rendu par `ready` — pas de `.await`
-        // intérieur, l'implémentation `async fn` est refusée par `unused_async`.
-        std::future::ready(match &self.kind {
+        // Le futur ne peut pas emprunter `self` (RPITIT sans `use<'_>`, même raison que
+        // `BoxAuth` de `./mcp_mount.rs`) : le `kind` est cloné dans le futur, qui ne garde que
+        // des données owned. La résolution statique est `async` depuis la tâche 2026-12-24
+        // (`../secret.sdd`) : `resolve_for(reference, subject)` porte le `subject` du
+        // propriétaire de la session ou du run.
+        let kind = self.kind.clone();
+        async move {
             // Résolution à chaque appel — la valeur fraîche est injectée directement, aucun
             // cache. Une référence introuvable rend la phrase fixe, sans le nom de la
             // référence ni la valeur (`Must` de la spec) : l'erreur du résolveur, qui porte
             // la référence, est écartée ici.
-            AuthKind::Static { resolver, auth_ref } => resolver
-                .resolve(auth_ref)
-                .map_err(|_erreur| McpError::Failed(AUTH_REF_UNRESOLVED.to_owned()))
-                .map(|secret| McpHeaders::new().with_bearer(&secret)),
-            AuthKind::Forward(token) => Ok(McpHeaders::new().with_bearer(token)),
-        })
+            match kind {
+                AuthKind::Static {
+                    resolver,
+                    auth_ref,
+                    subject,
+                } => resolver
+                    .resolve_for(&auth_ref, &subject)
+                    .await
+                    .map_err(|_erreur| McpError::Failed(AUTH_REF_UNRESOLVED.to_owned()))
+                    .map(|secret| McpHeaders::new().with_bearer(&secret)),
+                AuthKind::Forward(token) => Ok(McpHeaders::new().with_bearer(&token)),
+            }
+        }
     }
 }
 
 /// Fabrique l'authentification correspondant au mode du serveur : `none` → `Ok(None)` (aucun
 /// en-tête), `static` → `SeaMcpAuth` statique, `forward` avec jeton interactif → `SeaMcpAuth`
 /// forward. `Forward` **sans** jeton interactif (step batch, ou session sans jeton) est refusé
-/// non retryable.
+/// non retryable. `subject` est le `subject` du propriétaire de la session ou du run — passé au
+/// résolveur à chaque résolution statique (tâche 2026-12-24, `../secret.sdd`).
 ///
 /// # Errors
 ///
@@ -130,13 +151,18 @@ impl McpAuth for SeaMcpAuth {
 pub fn build_auth(
     model: &mcp_server::Model,
     resolver: Arc<dyn SecretResolver>,
+    subject: &str,
     interactive_token: Option<Zeroizing<String>>,
 ) -> Result<Option<SeaMcpAuth>, LymailleError> {
     match auth_mode(&model.auth_mode) {
         // `none` → aucun objet : le connecteur n'ajoutera aucun en-tête.
         McpAuthMode::None => Ok(None),
         McpAuthMode::Static => match &model.auth_ref {
-            Some(reference) => Ok(Some(SeaMcpAuth::new_static(resolver, reference.clone()))),
+            Some(reference) => Ok(Some(SeaMcpAuth::new_static(
+                resolver,
+                reference.clone(),
+                subject.to_owned(),
+            ))),
             // Les hooks de `../definitions/mcp_server.sdd` interdisent un `static` sans
             // référence : branche de garde sur une ligne corrompue, sans `unwrap`.
             None => Err(LymailleError::Config(
@@ -473,6 +499,40 @@ mod tests {
         }
     }
 
+    /// Résolveur qui enregistre les `(référence, sujet)` reçus par `resolve_for` et rend une
+    /// clé par sujet (motif du Scenario « le propriétaire de la session atteint le résolveur »
+    /// de `../secret.sdd`, tâche 2026-12-24) ; `resolve` seul échoue — seule la passe qui
+    /// porte le sujet satisfait le contrat.
+    #[derive(Default)]
+    struct ResolveurSujet {
+        appels: std::sync::Mutex<Vec<(String, String)>>,
+    }
+
+    impl ResolveurSujet {
+        fn appels(&self) -> Vec<(String, String)> {
+            self.appels.lock().expect("verrou du résolveur sujet").clone()
+        }
+    }
+
+    #[::async_trait::async_trait]
+    impl SecretResolver for ResolveurSujet {
+        fn resolve(&self, reference: &str) -> Result<Zeroizing<String>, LymailleError> {
+            Err(LymailleError::SecretUnresolved(reference.to_owned()))
+        }
+
+        async fn resolve_for(
+            &self,
+            reference: &str,
+            subject: &str,
+        ) -> Result<Zeroizing<String>, LymailleError> {
+            self.appels
+                .lock()
+                .expect("verrou du résolveur sujet")
+                .push((reference.to_owned(), subject.to_owned()));
+            Ok(Zeroizing::new(format!("cle-{subject}")))
+        }
+    }
+
     /// Hôte scripté : rend ses décisions dans l'ordre, `Unprovided` ensuite ; le compteur prouve
     /// la relecture à chaque appel.
     struct ScriptedHost {
@@ -622,7 +682,7 @@ mod tests {
             Some("valeur-courante-1".to_string()),
             Some("valeur-courante-2".to_string()),
         ]);
-        let auth = SeaMcpAuth::new_static(resolver.clone(), "MA_REF".to_string());
+        let auth = SeaMcpAuth::new_static(resolver.clone(), "MA_REF".to_string(), "alice".to_string());
 
         let premier = auth.headers().await.expect("premiers en-têtes statiques");
         let second = auth.headers().await.expect("deuxièmes en-têtes statiques");
@@ -645,7 +705,7 @@ mod tests {
     #[tokio::test]
     async fn une_reference_introuvable_ne_fuit_pas() {
         let resolver = ScriptedResolver::with(vec![None]);
-        let auth = SeaMcpAuth::new_static(resolver, "REF-MISTERIEUSE".to_string());
+        let auth = SeaMcpAuth::new_static(resolver, "REF-MISTERIEUSE".to_string(), "alice".to_string());
 
         let erreur = auth
             .headers()
@@ -666,12 +726,36 @@ mod tests {
         );
     }
 
+    /// Tâche 2026-12-24 (`../secret.sdd`) : la résolution statique passe le `subject` du
+    /// propriétaire de la session au résolveur — `resolve_for(reference, subject)`, à chaque
+    /// `headers()` (aucun cache, même contrat que la résolution d'avant).
+    #[tokio::test]
+    async fn le_statique_passe_le_sujet_au_resolveur() {
+        let resolver = Arc::new(ResolveurSujet::default());
+        let auth = SeaMcpAuth::new_static(
+            Arc::clone(&resolver) as Arc<dyn SecretResolver>,
+            "MA_REF".to_string(),
+            "alice".to_string(),
+        );
+
+        let entetes = auth.headers().await.expect("les en-têtes statiques sont rendus");
+        assert!(
+            format!("{entetes:?}").contains("bearer: true"),
+            "l'en-tête porte un porteur : {entetes:?}"
+        );
+        assert_eq!(
+            resolver.appels(),
+            vec![("MA_REF".to_owned(), "alice".to_owned())],
+            "la référence et le sujet du propriétaire atteignent le résolveur"
+        );
+    }
+
     /// Scenario « forward refuse hors session interactive » : `Forbidden` au texte exact, et
     /// **non retryable** (contrat du step `subagent`).
     #[test]
     fn forward_refuse_hors_session_interactive() {
         let srv = modele("fwd", "forward", None, json!(["all"]));
-        let rendu = build_auth(&srv, ScriptedResolver::with(vec![]), None);
+        let rendu = build_auth(&srv, ScriptedResolver::with(vec![]), "alice", None);
         match rendu {
             Err(erreur) => {
                 match &erreur {
@@ -701,7 +785,7 @@ mod tests {
         );
 
         let resolver = ScriptedResolver::with(vec![Some("s3cret".to_string())]);
-        let statique = SeaMcpAuth::new_static(resolver, "REF-SECRETE".to_string());
+        let statique = SeaMcpAuth::new_static(resolver, "REF-SECRETE".to_string(), "alice".to_string());
         let rendu_statique = format!("{statique:?}");
         assert!(
             !rendu_statique.contains("REF-SECRETE") && !rendu_statique.contains("s3cret"),
@@ -1150,7 +1234,7 @@ mod tests {
         );
 
         let srv = modele("fwd_srv", "forward", None, json!(["all"]));
-        let auth = build_auth(&srv, ScriptedResolver::with(vec![]), Some(jeton))
+        let auth = build_auth(&srv, ScriptedResolver::with(vec![]), "alice", Some(jeton))
             .expect("le forward avec jeton se monte");
         let entetes = auth
             .as_ref()
@@ -1276,7 +1360,7 @@ mod tests {
 
         // build_auth refuse du texte actuel, jamais d'un texte d'hôte
         for jeton in [sans_hote, rendu_none, rendu_panne] {
-            let refus = build_auth(&srv, ScriptedResolver::with(vec![]), jeton)
+            let refus = build_auth(&srv, ScriptedResolver::with(vec![]), "alice", jeton)
                 .expect_err("un forward sans jeton est refusé");
             match &refus {
                 LymailleError::Forbidden(message) => {

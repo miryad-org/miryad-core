@@ -613,11 +613,19 @@ impl SubagentStep {
             .await
             .map_err(from_agents)?
             .ok_or_else(|| permanent("inference provider is unknown"))?;
-        let api_key: Option<Zeroizing<String>> = provider
-            .auth()
-            .map(|reference| self.deps.secrets.resolve(reference))
-            .transpose()
-            .map_err(|error| from_lymaille(&error))?;
+        // La référence d'auth du provider est résolue **sous le sujet du déclencheur du
+        // run** (`resolve_for`, tâche 2026-12-24, `../secret.sdd`) : `trigger` est le
+        // `subject` de la personne qui a déclenché le run.
+        let api_key: Option<Zeroizing<String>> = match provider.auth() {
+            Some(reference) => Some(
+                self.deps
+                    .secrets
+                    .resolve_for(reference, trigger)
+                    .await
+                    .map_err(|error| from_lymaille(&error))?,
+            ),
+            None => None,
+        };
         let client = self.inference.make(
             provider.address().to_owned(),
             api_key.as_deref().map(ToString::to_string),
