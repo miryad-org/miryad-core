@@ -3,6 +3,28 @@
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/). L'API reste
 instable avant `1.0` : un changement de version mineure peut être cassant.
 
+## [0.9.0] — 2026-12-24
+
+Skills visibles, inspection en session de configuration, jeton d'inférence par utilisateur, connexion OIDC plus robuste.
+
+### Ruptures
+
+- **`SessionEventKind::Skill`** : variante neuve ; un `match` sans bras `_` doit la traiter.
+- **`RelayBody::Event`** porte un `Box<SessionEvent>` (forme JSON inchangée).
+- **`build_auth`** et **`SeaMcpAuth::new_static`** prennent le sujet de l'utilisateur.
+- **`lymaille`** 0.7.5.
+
+### Ajouts
+
+- **#151** : événement `skill` (recherche, liste, chargement), en direct et dans l'historique avec `?scripts=true`.
+- **#152** : l'historique rend la durée et l'échec de chaque script.
+- Sessions de configuration : outil `rhai_prod_inspect` (inspecter sans exécuter).
+- `SecretResolver::resolve_for(reference, sujet)`, par défaut identique à `resolve`.
+
+### Corrections
+
+- **#153** : connexion OIDC — plus de connexion inactive réutilisée, une reprise sur échec de connexion, cause journalisée, page « Recommencer la connexion ».
+
 ## [0.8.0] — 2026-12-23
 
 Thinking en direct et au rechargement, écriture des mémoires, salons privés et faux homeserver Matrix (issue #150).

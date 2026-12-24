@@ -1798,3 +1798,81 @@ async fn un_module_hote_ne_remplace_pas_un_module_amont() {
         autre => panic!("`Forbidden` attendue, obtenu : {autre:?}"),
     }
 }
+
+// ── Tâche 2026-12-24 (`../secret.sdd`) : le sujet du spectateur passe au résolveur ────────
+
+/// Résolveur qui enregistre les `subject` reçus par `resolve_for` et rend une clé par sujet
+/// (motif du Scenario « le propriétaire de la session atteint le résolveur » de
+/// `../secret.sdd`) ; `resolve` seul échoue — seule la passe qui porte le sujet satisfait le
+/// contrat.
+#[derive(Default)]
+struct ResolveurParSujet {
+    sujets: Mutex<Vec<String>>,
+}
+
+impl ResolveurParSujet {
+    fn sujets(&self) -> Vec<String> {
+        self.sujets.lock().expect("verrou du résolveur par sujet").clone()
+    }
+}
+
+#[::async_trait::async_trait]
+impl SecretResolver for ResolveurParSujet {
+    fn resolve(&self, reference: &str) -> Result<Zeroizing<String>, LymailleError> {
+        Err(LymailleError::SecretUnresolved(reference.to_owned()))
+    }
+
+    async fn resolve_for(&self, _reference: &str, subject: &str) -> Result<Zeroizing<String>, LymailleError> {
+        self.sujets
+            .lock()
+            .expect("verrou du résolveur par sujet")
+            .push(subject.to_owned());
+        Ok(Zeroizing::new(format!("cle-{subject}")))
+    }
+}
+
+/// Tâche 2026-12-24 (`../secret.sdd`) : l'exécuteur de dashboard scripté résout le secret
+/// statique d'un serveur MCP **sous le sujet du spectateur** de l'exécution — le `subject`
+/// passé à `run` atteint le résolveur (`resolve_for`), jamais `resolve` nu.
+#[tokio::test(flavor = "multi_thread")]
+async fn le_script_passe_le_sujet_du_spectateur_au_resolveur() {
+    let db = db_test().await;
+    compte(&db, "alice", false).await;
+    fixtures_role_mcp(&db).await;
+    let resolveur = Arc::new(ResolveurParSujet::default());
+    let deps = ScriptDeps {
+        db: db.clone(),
+        readers: empty_registry(),
+        host_modules: Arc::new(HostModules::new()),
+        secrets: Arc::clone(&resolveur) as Arc<dyn SecretResolver>,
+        clock: Arc::new(SystemClock::new()),
+        host: None,
+        mcp: SpyFactory::new(),
+        upstream: Arc::default(),
+    };
+    let runner = ScriptRunner::new(deps);
+
+    let rendu = runner
+        .run(
+            "G_ops_ok",
+            "alice",
+            "grafana::ping(#{})",
+            &ScriptLimits::default(),
+            None,
+        )
+        .await
+        .expect("le rôle statique monte avec l'authentification résolue sous le sujet");
+    assert_eq!(rendu, json!({"pong": true}));
+    // Le connecteur espion sonde l'auth au listing puis à l'appel : deux résolutions, toutes
+    // deux sous le sujet du spectateur — le contrat est « chaque résolution porte le sujet »,
+    // pas un nombre d'appels (le listing dépend du chemin du script).
+    let sujets = resolveur.sujets();
+    assert!(
+        !sujets.is_empty(),
+        "le sujet du spectateur atteint le résolveur du secret statique"
+    );
+    assert!(
+        sujets.iter().all(|sujet| sujet == "alice"),
+        "chaque résolution porte le sujet du spectateur : {sujets:?}"
+    );
+}

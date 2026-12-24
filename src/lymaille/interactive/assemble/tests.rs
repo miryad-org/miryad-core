@@ -18,6 +18,7 @@ use crate::users::membership::sync_group_memberships;
 use crate::users::resolve_user;
 #[cfg(feature = "workflow")]
 use crate::workflow::subagent_step::{SubagentDeps, SubagentStep};
+use ::lymaille::rhai_pad_definition;
 use ::lymaille::{
     AgentKind, ContextLevel, ModelProfile, ProviderLevel, Redactor, RunEnv, RunStatus, ScriptedProvider,
     ToolsetContext,
@@ -429,6 +430,64 @@ async fn persister_session_avant_amendement(
         .run_turn("bonjour", &CancelHandle::new())
         .await
         .expect("le tour persiste la session d'avant l'amendement");
+}
+
+/// Persiste, sous `caller`, une session `Config` d'avant la tâche du 2026-12-24 : son unique
+/// segment ne porte que les définitions `rhai_pad` et `skill` — `rhai_prod_inspect` n'existait
+/// pas encore pour la nature `Config`. Le tour joué (réponse `premier`) écrit l'état et le segment.
+async fn persister_session_config_avant_inpection(
+    deps: &AssembleDeps,
+    caller: &CallerPrincipal,
+    session: &SessionId,
+) {
+    let resolved = resolve_inference(deps, caller, "cfg")
+        .await
+        .expect("la résolution de l'agent réussit");
+    let limits = ScratchpadLimits::new();
+    let budget = resolved.profile.budget(
+        u64::try_from(::lymaille::DEFAULT_SUMMARY_PROMPT.chars().count()).unwrap_or(u64::MAX),
+        u64::try_from(limits.render_cap_chars()).unwrap_or(u64::MAX),
+    );
+    let moteur = ScratchpadEngine::builder(limits, Presentation::new())
+        .build()
+        .expect("le moteur vide se construit");
+    let segment = SegmentContext::new(
+        resolved.definition.prompt().to_owned(),
+        vec![rhai_pad_definition(), ::lymaille::skill_definition()],
+        ModelSnapshot::new(resolved.profile.model(), resolved.profile.replay()),
+    );
+    let etat = SessionState::new(
+        session.clone(),
+        AgentRef::new(resolved.definition.id(), resolved.definition.fingerprint()),
+        String::new(),
+        BTreeMap::new(),
+        deps.clock.now(),
+    )
+    .with_kind(SessionKind::Config);
+    let provider = DynProvider(resolved.client);
+    let mut ancienne = TurnRunner::new(
+        provider.clone(),
+        DefaultStrategy::new(
+            ProviderSummarizer::new(provider, resolved.profile.clone()),
+            ::lymaille::ReplayMode::None,
+        ),
+        resolved.profile,
+        segment,
+        Scratchpad::new(Arc::new(moteur)),
+        resolved.stores.sessions(),
+        etat,
+        TurnConfig::new(
+            Arc::clone(&deps.clock),
+            Redactor::default(),
+            Arc::clone(&deps.hub) as Arc<dyn EventSink>,
+            CancelHandle::new(),
+            budget,
+        ),
+    );
+    let _premier = ancienne
+        .run_turn("bonjour", &CancelHandle::new())
+        .await
+        .expect("le tour persiste la session Config d'avant l'inpection");
 }
 
 /// Bornes des segments de la session persistée de `subject`.
@@ -3413,6 +3472,79 @@ impl McpConnector for SpyConnector {
     }
 }
 
+/// Fabrique MCP qui note les `call_tool` reçus — fixture du Scenario « inspection des rôles de la
+/// cible » (2026-12-24, `assemble.sdd`) : l'inspection **liste**, elle n'appelle aucun tool de
+/// serveur ; `SpyFactory` ne compte que les connexions, pas les appels.
+#[derive(Default)]
+struct RecordingFactory {
+    calls: Arc<Mutex<Vec<String>>>,
+}
+
+impl RecordingFactory {
+    fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Noms des tools appelés, dans l'ordre.
+    fn calls(&self) -> Vec<String> {
+        self.calls
+            .lock()
+            .expect("verrou de la fabrique enregistreuse")
+            .clone()
+    }
+}
+
+impl McpConnectorFactory for RecordingFactory {
+    fn make(
+        &self,
+        _url: &str,
+        _request_timeout: Duration,
+        _connect_timeout: Duration,
+        _auth: Option<Arc<dyn DynMcpAuth>>,
+    ) -> Arc<dyn DynMcpConnector> {
+        Arc::new(RecordingConnector {
+            calls: Arc::clone(&self.calls),
+        })
+    }
+}
+
+/// Connecteur enregistreur : sans réseau, rend un outil unique et note chaque `call_tool`.
+struct RecordingConnector {
+    calls: Arc<Mutex<Vec<String>>>,
+}
+
+impl McpLister for RecordingConnector {
+    fn list_tools(&self) -> impl Future<Output = Result<Vec<McpTool>, McpError>> + Send {
+        std::future::ready(Ok(vec![McpTool::new(
+            "ping",
+            "le ping",
+            json!({"type": "object"}),
+        )]))
+    }
+}
+
+impl McpConnector for RecordingConnector {
+    fn call_tool(
+        &self,
+        name: &str,
+        _arguments: &serde_json::Value,
+    ) -> impl Future<Output = Result<serde_json::Value, McpError>> + Send {
+        let name = name.to_owned();
+        let calls = Arc::clone(&self.calls);
+        async move {
+            calls
+                .lock()
+                .expect("verrou du connecteur enregistreur")
+                .push(name);
+            Ok(json!({"pong": true}))
+        }
+    }
+
+    fn reconnect(&self) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
+}
+
 /// Réponse finale sans appel d'outil.
 fn final_text(text: &str) -> InferenceResponse {
     InferenceResponse::new(
@@ -4743,6 +4875,23 @@ fn appel_rhai_pad(id: &str, script: &str) -> InferenceResponse {
             vec![ToolCall::new(
                 id.to_owned(),
                 "rhai_pad",
+                json!({ "script": script }),
+            )],
+        ),
+        None,
+    )
+}
+
+/// Réponse du modèle qui appelle l'outil d'inspection `rhai_prod_inspect` avec le script
+/// `script` (argument `script`, `rhai_prod_inspect_definition`).
+fn appel_rhai_prod_inspect(id: &str, script: &str) -> InferenceResponse {
+    InferenceResponse::new(
+        ::lymaille::Message::assistant(
+            String::new(),
+            None,
+            vec![ToolCall::new(
+                id.to_owned(),
+                "rhai_prod_inspect",
                 json!({ "script": script }),
             )],
         ),
@@ -9213,5 +9362,309 @@ async fn le_flux_typed_garde_lordre_du_provider() {
     assert!(
         result.is_ok(),
         "la réponse du provider est retournée sans transformation"
+    );
+}
+
+/// Scenario « la configuration reçoit `rhai_prod_inspect` » (2026-12-24, `lymaille`
+/// `agent-sessions#FR-1`, `AC-6bis`) : la session de nature `Config` annonce `rhai_pad`,
+/// `skill` puis `rhai_prod_inspect` — les définitions de `session_tool_definitions(Config)` — et
+/// l'appel de l'outil répond (sans cible d'inspection, le texte rendu dit comment en ouvrir une,
+/// jamais « unknown tool ») ; la session `Work` n'annonce que `rhai_pad` et `skill`.
+#[tokio::test(flavor = "multi_thread")]
+async fn la_configuration_recoit_rhai_prod_inspect() {
+    let db = db_test().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    put_agent(&db, &alice, &agent("cfg", AgentKind::Config)).await;
+    put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
+
+    // Session Config : trois définitions annoncées, l'appel de l'outil répond.
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        Ok(appel_rhai_prod_inspect("c1", "1 + 1")),
+        Ok(final_text("fin")),
+    ]));
+    let deps = deps_with(db.clone(), Arc::clone(&provider), SpyFactory::new());
+    let session = SessionId::new("s-inspect").expect("identifiant de session de test");
+    inserer_session(&deps, &alice, &session, "", SessionKind::Config).await;
+    let mut assembled = assemble_session(&deps, &alice, SessionKind::Config, "cfg", &session, None, None)
+        .await
+        .expect("lassemblage Config réussit");
+    let _tour = assembled.run_turn("bonjour").await.expect("le tour se joue");
+    let requetes = provider.requests();
+    assert_eq!(
+        noms_d_outils(&requetes[0]),
+        ["rhai_pad", "skill", "rhai_prod_inspect"],
+        "la session Config annonce les trois définitions de session"
+    );
+    let resultats = resultats_d_outil(requetes.last().expect("au moins une requête"));
+    assert!(
+        !resultats.is_empty() && !resultats.iter().any(|resultat| resultat.contains("unknown tool")),
+        "l'appel de rhai_prod_inspect répond, jamais « unknown tool » : {resultats:?}"
+    );
+    assert!(
+        resultats
+            .iter()
+            .any(|resultat| resultat.contains("inspect::open_context")),
+        "sans cible, le texte rendu dit comment en ouvrir une : {resultats:?}"
+    );
+
+    // Session Work : les deux définitions d'avant, inchangées.
+    let provider_work = Arc::new(ScriptedProvider::new(vec![Ok(final_text("fin"))]));
+    let deps_work = deps_with(db.clone(), Arc::clone(&provider_work), SpyFactory::new());
+    let session_work = SessionId::new("s-inspect-work").expect("identifiant de session de test");
+    inserer_session(&deps_work, &alice, &session_work, "", SessionKind::Work).await;
+    let mut assembled_work = assemble_session(
+        &deps_work,
+        &alice,
+        SessionKind::Work,
+        "dev",
+        &session_work,
+        None,
+        None,
+    )
+    .await
+    .expect("l'assemblage Work réussit");
+    let _tour = assembled_work
+        .run_turn("bonjour")
+        .await
+        .expect("le tour Work se joue");
+    let requetes_work = provider_work.requests();
+    assert_eq!(
+        noms_d_outils(&requetes_work[0]),
+        ["rhai_pad", "skill"],
+        "la session Work n'annonce que rhai_pad et skill"
+    );
+}
+
+/// Scenario « inspection des rôles de la cible » (2026-12-24, `assemble.sdd`) : la session
+/// `Config` d'`alice` ne lie aucun rôle ; la cible ouverte `cible` lie `kubectl` au serveur
+/// `prod`, la cible ouverte ensuite `cible_ko` lie `fantome` à un serveur absent. Le script ouvre
+/// la cible puis appelle `modules()` : les tools du serveur de la CIBLE sont listés (listage
+/// seul, aucun tool appelé), le rôle non résolu est signalé par la phrase fixe, et aucune erreur
+/// ne porte de secret ni d'URL.
+#[tokio::test(flavor = "multi_thread")]
+async fn l_inspection_des_roles_de_la_cible() {
+    let db = db_test().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    put_agent(&db, &alice, &agent("cfg", AgentKind::Config)).await;
+    inserer_serveur(&db, "prod", "http://mcp.invalid/prod", "none", json!(["all"])).await;
+    // La session Config ne lie aucun rôle ; les deux cibles, chacune un rôle.
+    inserer_contexte(&db, alice.user_id, "cible", &[], &[("kubectl", "prod")]).await;
+    inserer_contexte(&db, alice.user_id, "cible_ko", &[], &[("fantome", "absent")]).await;
+
+    let recording = RecordingFactory::new();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        Ok(appel_rhai_pad("p1", "inspect::open_context(\"cfg\", \"cible\")")),
+        Ok(appel_rhai_prod_inspect("p2", "modules()")),
+        Ok(appel_rhai_pad(
+            "p3",
+            "inspect::open_context(\"cfg\", \"cible_ko\")",
+        )),
+        Ok(appel_rhai_prod_inspect("p4", "modules()")),
+        Ok(final_text("fin")),
+    ]));
+    let deps = deps_with(
+        db.clone(),
+        Arc::clone(&provider),
+        Arc::clone(&recording) as Arc<dyn McpConnectorFactory>,
+    );
+    let session = SessionId::new("s-cible").expect("identifiant de session de test");
+    inserer_session(&deps, &alice, &session, "", SessionKind::Config).await;
+    let mut assembled = assemble_session(&deps, &alice, SessionKind::Config, "cfg", &session, None, None)
+        .await
+        .expect("l'assemblage Config réussit");
+    let _tour = assembled.run_turn("inspecte").await.expect("le tour se joue");
+
+    let requetes = provider.requests();
+    assert_eq!(
+        requetes.len(),
+        5,
+        "cinq requêtes : deux ouvertures, deux inspections, la finale"
+    );
+    // Phase 1 : le rôle lié par la cible est listé — c'est le rôle de la CIBLE, pas celui de la
+    // session `Config` (qui ne lie aucun rôle).
+    let phase1 = resultats_d_outil(&requetes[2]);
+    assert!(
+        phase1.iter().any(|resultat| resultat.contains("kubectl")),
+        "le rôle de la cible apparaît dans modules() : {phase1:?}"
+    );
+    // Phase 2 : le rôle lié par la cible mais non résolu est signalé par la phrase fixe — jamais
+    // omis en silence, jamais porteur d'un secret ni d'une URL.
+    let phase2 = resultats_d_outil(&requetes[4]);
+    assert!(
+        phase2
+            .iter()
+            .any(|resultat| resultat.contains("mcp role cannot be described: fantome")),
+        "le rôle non résolu est signalé avec la phrase fixe : {phase2:?}"
+    );
+    assert!(
+        !phase2
+            .iter()
+            .any(|resultat| resultat.contains("cle-fixe") || resultat.contains("http://mcp.invalid")),
+        "aucune erreur ne porte de secret ni d'URL : {phase2:?}"
+    );
+    assert!(
+        recording.calls().is_empty(),
+        "aucun tool de serveur n'est appelé : {:?}",
+        recording.calls()
+    );
+}
+
+/// Scenario « une session de configuration persistée gagne l'outil » (2026-12-24,
+/// `assemble.sdd`) : une session `Config` persistée dont le segment n'annonce que `rhai_pad` et
+/// `skill` est rouverte ; la requête annonce `rhai_pad`, `skill` puis `rhai_prod_inspect`, et un
+/// segment `Restore` s'ouvre.
+#[tokio::test(flavor = "multi_thread")]
+async fn une_session_de_configuration_persistee_gagne_l_outil() {
+    let db = db_test().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    put_agent(&db, &alice, &agent("cfg", AgentKind::Config)).await;
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        Ok(final_text("premier")),
+        Ok(final_text("fin")),
+    ]));
+    let deps = deps_with(db.clone(), Arc::clone(&provider), SpyFactory::new());
+    let session = SessionId::new("s-config-persistee").expect("identifiant de session de test");
+    inserer_session(&deps, &alice, &session, "", SessionKind::Config).await;
+
+    persister_session_config_avant_inpection(&deps, &alice, &session).await;
+    assert_eq!(
+        bornes_persistees(&db, &alice.subject, &session).await,
+        [BoundaryKind::Start],
+        "la session d'avant l'inpection n'a qu'un segment"
+    );
+
+    let mut reprise = assemble_session(&deps, &alice, SessionKind::Config, "cfg", &session, None, None)
+        .await
+        .expect("la reprise réussit");
+    let _tour = reprise
+        .run_turn("encore")
+        .await
+        .expect("le tour de reprise se joue");
+    let requetes = provider.requests();
+    assert_eq!(
+        noms_d_outils(&requetes[1]),
+        ["rhai_pad", "skill", "rhai_prod_inspect"],
+        "la reprise annonce les trois définitions de session Config"
+    );
+    assert_eq!(
+        bornes_persistees(&db, &alice.subject, &session).await,
+        [BoundaryKind::Start, BoundaryKind::Restore],
+        "la reprise ouvre un segment Restore"
+    );
+}
+
+// ── Tâche 2026-12-24 (`../secret.sdd`) : le propriétaire de la session atteint le résolveur ──
+
+/// Résolveur du Scenario « le propriétaire de la session atteint le résolveur »
+/// (`../secret.sdd`) : enregistre les `subject` reçus par `resolve_for` et rend une clé
+/// différente par sujet ; `resolve` seul échoue — seule la passe qui porte le sujet satisfait
+/// le Scenario (« un résolveur qui enregistre les `subject` reçus et rend une clé différente
+/// par `subject` »).
+#[derive(Default)]
+struct ResolveurParSujet {
+    sujets: Mutex<Vec<String>>,
+}
+
+impl ResolveurParSujet {
+    fn sujets(&self) -> Vec<String> {
+        self.sujets.lock().expect("verrou du résolveur par sujet").clone()
+    }
+}
+
+#[::async_trait::async_trait]
+impl SecretResolver for ResolveurParSujet {
+    fn resolve(&self, reference: &str) -> Result<Zeroizing<String>, LymailleError> {
+        Err(LymailleError::SecretUnresolved(reference.to_owned()))
+    }
+
+    async fn resolve_for(&self, _reference: &str, subject: &str) -> Result<Zeroizing<String>, LymailleError> {
+        self.sujets
+            .lock()
+            .expect("verrou du résolveur par sujet")
+            .push(subject.to_owned());
+        Ok(Zeroizing::new(format!("cle-{subject}")))
+    }
+}
+
+/// Fabrique d'inférence qui note la clé reçue à chaque construction de client — c'est par
+/// elle que le Scenario vérifie « chaque client d'inférence est construit avec la clé de son
+/// utilisateur ».
+struct FabriqueCle {
+    provider: Arc<ScriptedProvider>,
+    cles: Mutex<Vec<Option<String>>>,
+}
+
+impl FabriqueCle {
+    fn new(provider: Arc<ScriptedProvider>) -> Arc<Self> {
+        Arc::new(Self {
+            provider,
+            cles: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn cles(&self) -> Vec<Option<String>> {
+        self.cles.lock().expect("verrou de la fabrique à clés").clone()
+    }
+}
+
+impl InferenceFactory for FabriqueCle {
+    fn make(&self, _address: String, api_key: Option<String>) -> Arc<dyn DynInference> {
+        self.cles
+            .lock()
+            .expect("verrou de la fabrique à clés")
+            .push(api_key);
+        let provider: Arc<dyn DynInference> = self.provider.clone();
+        provider
+    }
+}
+
+/// Scenario « le propriétaire de la session atteint le résolveur » (`../secret.sdd`, tâche
+/// 2026-12-24) : deux utilisateurs lancent chacun une session sur le même provider ; le
+/// résolveur enregistre les `subject` reçus et rend une clé différente par sujet ; chaque
+/// client d'inférence est construit avec la clé de son utilisateur.
+#[tokio::test(flavor = "multi_thread")]
+async fn le_proprietaire_de_la_session_atteint_le_resolveur() {
+    let db = db_test().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    let bob = compte(&db, "bob", false).await;
+    put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
+    put_agent(&db, &bob, &agent("dev", AgentKind::Work)).await;
+    let resolveur = Arc::new(ResolveurParSujet::default());
+    let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+    let fabrique = FabriqueCle::new(Arc::clone(&provider));
+    let mut deps = deps_with(db, Arc::clone(&provider), SpyFactory::new());
+    deps.secrets = Arc::clone(&resolveur) as Arc<dyn SecretResolver>;
+    deps.inference = Arc::clone(&fabrique) as Arc<dyn InferenceFactory>;
+
+    let session_alice = SessionId::new("s-resolveur-alice").expect("identifiant de session de test");
+    assemble_session(
+        &deps,
+        &alice,
+        SessionKind::Work,
+        "dev",
+        &session_alice,
+        None,
+        None,
+    )
+    .await
+    .expect("la session d'alice s'assemble sur le provider du catalogue");
+    let session_bob = SessionId::new("s-resolveur-bob").expect("identifiant de session de test");
+    assemble_session(&deps, &bob, SessionKind::Work, "dev", &session_bob, None, None)
+        .await
+        .expect("la session de bob s'assemble sur le même provider");
+
+    assert_eq!(
+        resolveur.sujets(),
+        vec!["alice".to_owned(), "bob".to_owned()],
+        "le résolveur reçoit le sujet du propriétaire de chaque session"
+    );
+    assert_eq!(
+        fabrique.cles(),
+        vec![Some("cle-alice".to_owned()), Some("cle-bob".to_owned())],
+        "chaque client d'inférence est construit avec la clé de son utilisateur"
     );
 }

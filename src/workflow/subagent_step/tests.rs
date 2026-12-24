@@ -4502,3 +4502,76 @@ async fn le_flux_typed_du_sous_agent_garde_lordre_du_provider() {
         "la réponse du provider est retournée sans transformation"
     );
 }
+
+// ── Tâche 2026-12-24 (`../../lymaille/secret.sdd`) : le sujet du déclencheur passe au
+//    résolveur de secret ────────────────────────────────────────────────────────────────────
+
+/// Résolveur qui enregistre les `subject` reçus par `resolve_for` et rend une clé par sujet
+/// (motif du Scenario « le propriétaire de la session atteint le résolveur » de
+/// `../../lymaille/secret.sdd`) ; `resolve` seul échoue — seule la passe qui porte le sujet
+/// satisfait le contrat.
+#[derive(Default)]
+struct ResolveurParSujet {
+    sujets: Mutex<Vec<String>>,
+}
+
+impl ResolveurParSujet {
+    fn sujets(&self) -> Vec<String> {
+        self.sujets.lock().expect("verrou du résolveur par sujet").clone()
+    }
+}
+
+#[::async_trait::async_trait]
+impl SecretResolver for ResolveurParSujet {
+    fn resolve(&self, reference: &str) -> Result<Zeroizing<String>, LymailleError> {
+        Err(LymailleError::SecretUnresolved(reference.to_owned()))
+    }
+
+    async fn resolve_for(&self, _reference: &str, subject: &str) -> Result<Zeroizing<String>, LymailleError> {
+        self.sujets
+            .lock()
+            .expect("verrou du résolveur par sujet")
+            .push(subject.to_owned());
+        Ok(Zeroizing::new(format!("cle-{subject}")))
+    }
+}
+
+/// Tâche 2026-12-24 (`../../lymaille/secret.sdd`) : tout appel de résolution fait pour le
+/// compte d'un utilisateur passe le `subject` du propriétaire du run — ici le sous-agent de
+/// workflow résout le secret du provider **sous le sujet du déclencheur** (`resolve_for`,
+/// jamais `resolve` nu).
+#[tokio::test(flavor = "multi_thread")]
+async fn le_secret_du_provider_passe_le_sujet_du_declencheur() {
+    let db = test_db().await;
+    user(&db, "alice", false).await;
+    user(&db, "root", true).await;
+    wire_catalog(&db).await;
+    put_catalog_agent(&db, &sub_agent("G_sub", "tu rends un verdict")).await;
+    let provider = Arc::new(ScriptedProvider::new(vec![Ok(pad_call(SUBMIT_OK))]));
+    let resolveur = Arc::new(ResolveurParSujet::default());
+    let step = SubagentStep::with_inference(
+        SubagentDeps {
+            db: db.clone(),
+            secrets: Arc::clone(&resolveur) as Arc<dyn SecretResolver>,
+            registry: Arc::new(ResourceRegistry::new()),
+            host: None,
+            upstream: Arc::default(),
+            #[cfg(feature = "embedding")]
+            embedding: None,
+        },
+        Arc::new(ScriptFactory(Arc::clone(&provider))),
+    );
+    let run = run_info("t-sujet-secret", "s1", Some("alice"));
+
+    let output = step
+        .run(&run, config("G_sub", "rends ton verdict"), HashMap::new())
+        .await
+        .expect("le sous-agent soumet sa sortie");
+
+    assert_eq!(output, json!({ "verdict": "ok" }));
+    assert_eq!(
+        resolveur.sujets(),
+        vec!["alice".to_owned()],
+        "le sujet du déclencheur atteint le résolveur du secret du provider"
+    );
+}

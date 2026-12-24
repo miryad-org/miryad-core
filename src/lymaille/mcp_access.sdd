@@ -23,12 +23,12 @@ Must:
     absent **ou** non autorisé → la **même** erreur `Forbidden("mcp server unavailable")` (pas d'oracle d'existence) ; autorisé : `allowed_groups`
     contient `all`, ou contient `admin` et `caller.is_admin`, ou le caller est membre d'un des groupes (relu en base ; une `DbErr` → `Store`).
   `pub enum McpAuthMode { None, Static, Forward }` (pur, depuis `auth_mode`).
-  `pub struct SeaMcpAuth` — implémente `McpAuth` : `new_static(resolver: Arc<dyn SecretResolver>, auth_ref: String)` résout la référence **à chaque
+  `pub struct SeaMcpAuth` — implémente `McpAuth` : `new_static(resolver: Arc<dyn SecretResolver>, auth_ref: String, subject: String)` résout la référence (par `resolve_for`, pour ce sujet) **à chaque
     appel de `headers()`** (jeton renouvelé pris en compte) et rend `Authorization: Bearer …` ; une référence introuvable → `McpError` fixe
     (« mcp auth reference unresolved »), sans la valeur ni le nom de la référence. `new_forward(token: Zeroizing<String>)` rend le même en-tête
     avec le jeton fourni. `None` → en-têtes vides. Le secret vit dans un `Zeroizing`, n'entre dans aucune erreur ni trace, et son `Debug`
     est opaque.
-  `pub fn build_auth(model, resolver, interactive_token: Option<Zeroizing<String>>) -> Result<Option<SeaMcpAuth>, LymailleError>` : `Forward` sans jeton
+  `pub fn build_auth(model, resolver, subject, interactive_token: Option<Zeroizing<String>>) -> Result<Option<SeaMcpAuth>, LymailleError>` (`subject` depuis 0.9.0) : `Forward` sans jeton
     interactif (step batch, ou session sans jeton) → `Forbidden("forward auth needs an interactive session")`, **erreur non retryable** côté
     `subagent` (traduite en `StepError` non retryable par ../workflow/subagent_step.sdd).
     Gardes de ligne jamais produite par les hooks (`mcp_server.sdd` les refuse à l'écriture) : `static` sans `auth_ref` → `Config` (fail-closed) ;

@@ -27,6 +27,7 @@ use ::lymaille::SessionState;
 use ::lymaille::SessionStore as _;
 use ::lymaille::SessionSummary;
 use ::lymaille::Timestamp;
+use ::lymaille::ToolOutcome;
 
 use crate::auth::AuthPrincipal;
 use crate::auth::MiryadAuthState;
@@ -705,10 +706,11 @@ fn fin_de_tour_event(session: &str, at: &str, turn: u64, response: String) -> Se
 }
 
 /// Rendu de l'état persisté avec l'option `scripts=true` (issue #144, amendement de
-/// `./routes.sdd`) : le rendu standard — `render_history`, **inchangé** pour le cas sans
-/// option — complété d'un `SessionEventKind::Script` **après** le `ToolCallSummary` de chaque
-/// appel `rhai_pad`. Les arguments des autres outils et le contenu de leurs `ToolResult` ne
-/// sortent jamais.
+/// `./routes.sdd`, tâches #151/#152) : le rendu standard — `render_history`, **inchangé** pour
+/// le cas sans option — complété d'un événement de détail **après** le `ToolCallSummary` de
+/// chaque appel `rhai_pad` (le `Script` relu) et de chaque appel `skill` (l'événement `Skill`
+/// reconstruit). Les arguments des autres outils et le contenu de leurs `ToolResult` ne sortent
+/// jamais.
 fn render_history_scripts(
     state: &SessionState,
     redactor: &Redactor,
@@ -716,37 +718,48 @@ fn render_history_scripts(
 ) -> Vec<SessionEvent> {
     let mut rendered = Vec::new();
     for event in render_history(state, redactor, plafond) {
-        let call_id = rhai_pad_call_id(&event);
-        let script = call_id.map(|call_id| script_event(state, &event, call_id, redactor));
+        let detail = detail_event(state, &event, redactor);
         rendered.push(event);
-        if let Some(script) = script {
-            rendered.push(script);
+        if let Some(detail) = detail {
+            rendered.push(detail);
         }
     }
     rendered
 }
 
-/// L'identifiant d'appel d'un `ToolCallSummary` nommé `rhai_pad` (issue #144) — `None` pour
-/// tout autre outil : l'option ne livre que `rhai_pad` (`Must` de `./routes.sdd`).
-fn rhai_pad_call_id(event: &SessionEvent) -> Option<&str> {
-    match &event.kind {
-        SessionEventKind::ToolCallSummary { tool, call_id, .. } if tool == RHAI_PAD_TOOL => {
-            Some(call_id.as_str())
-        }
-        _ => None,
+/// Nom de l'outil `skill` de `lymaille` 0.7.5 (tâches #151/#152) : la constante amont est
+/// privée, le nom est recopié ici comme `RHAI_PAD_TOOL` l'est pour le pad.
+const SKILL_TOOL: &str = "skill";
+
+/// L'événement de détail relu de l'état persisté pour un `ToolCallSummary` (issue #144,
+/// amendement de `./routes.sdd`, tâches #151/#152) : le `Script` relu d'un appel `rhai_pad`,
+/// l'événement `Skill` reconstruit d'un appel `skill` — `None` pour tout autre outil : l'option
+/// ne livre que ces deux outils (`Must` de `./routes.sdd`).
+fn detail_event(state: &SessionState, summary: &SessionEvent, redactor: &Redactor) -> Option<SessionEvent> {
+    let SessionEventKind::ToolCallSummary { tool, call_id, .. } = &summary.kind else {
+        return None;
+    };
+    if tool == RHAI_PAD_TOOL {
+        Some(script_event(state, summary, call_id, redactor))
+    } else if tool == SKILL_TOOL {
+        Some(skill_event(state, summary, call_id, redactor))
+    } else {
+        None
     }
 }
 
 /// L'événement `Script` relu de l'état persisté pour un appel `rhai_pad` (issue #144,
-/// amendement de `./routes.sdd`) : `script` = l'argument `script` du `ToolCall` (chaîne ;
-/// absent ou non chaîne → `""`), `result` = le `content` du `Message::ToolResult` de même
-/// `call_id` (`""` s'il n'existe pas encore), l'un et l'autre passés au `Redactor` du chemin
-/// d'affichage via `ScriptRecord::new` (plafond de rendu `DEFAULT_RENDER_CAP_CHARS`) puis le
-/// source borné à 16 384 caractères comme le direct (`borne_script`) ; `truncated` et
-/// `script_truncated` en découlent. `agent` est le nom de l'agent de la session, `duration_ms`
-/// vaut `0` (la durée n'est pas conservée dans l'état persisté — limite assumée) et `error`
-/// vaut `None` (l'état ne distingue pas l'échec). L'événement porte l'instant et la session du
-/// résumé qui le précède (la variante `Script` ne porte pas de rang de tour).
+/// amendement de `./routes.sdd`, tâches #151/#152) : `script` = l'argument `script` du
+/// `ToolCall` (chaîne ; absent ou non chaîne → `""`), `result` = le `content` du
+/// `Message::ToolResult` de même `call_id` (`""` s'il n'existe pas encore), l'un et l'autre
+/// passés au `Redactor` du chemin d'affichage via `ScriptRecord::new` (plafond de rendu
+/// `DEFAULT_RENDER_CAP_CHARS`) puis le source borné à 16 384 caractères comme le direct
+/// (`borne_script`) ; `truncated` et `script_truncated` en découlent. `agent` est le nom de
+/// l'agent de la session. `duration_ms` et `error` viennent de l'`outcome` du `ToolResult`
+/// (tâches #151/#152) : la durée de l'appel et son texte d'échec **déjà masqué et borné par
+/// l'amont**, recopié tel quel ; absent (états antérieurs au format qui porte l'`outcome`),
+/// `0` et `None`, comme avant. L'événement porte l'instant et la session du résumé qui le
+/// précède (la variante `Script` ne porte pas de rang de tour).
 fn script_event(
     state: &SessionState,
     summary: &SessionEvent,
@@ -755,6 +768,7 @@ fn script_event(
 ) -> SessionEvent {
     let script = tool_call_script(state, call_id);
     let result = tool_result_content(state, call_id);
+    let outcome = tool_result_outcome(state, call_id);
     // 8 000 tient dans un `usize` sur toute plateforme supportée ; le repli est défensif,
     // jamais atteint (aucun `unwrap` en production).
     let render_cap = usize::try_from(DEFAULT_RENDER_CAP_CHARS).unwrap_or(usize::MAX);
@@ -771,12 +785,135 @@ fn script_event(
             agent: record.agent.clone(),
             script,
             script_truncated,
-            duration_ms: record.duration_ms,
+            duration_ms: outcome.as_ref().map_or(0, ToolOutcome::duration_ms),
             result: record.result.clone(),
             truncated: record.truncated,
-            error: None,
+            error: outcome
+                .as_ref()
+                .and_then(|outcome| outcome.error())
+                .map(str::to_owned),
         },
     }
+}
+
+/// L'événement `Skill` reconstruit de l'état persisté pour un appel `skill` (tâches #151/#152,
+/// amendement de `./routes.sdd`) : la forme dérivée des arguments de l'appel — `search` avec
+/// un `query`, `load` avec un `name`, `list` sinon — ; `result` = le `content` du
+/// `Message::ToolResult` de même `call_id` pour une liste ou une recherche, **rien** pour un
+/// chargement ; `query`, `name` et `document` recopiés des arguments. Les textes passent au
+/// `Redactor` du chemin d'affichage et sont bornés comme un script : `result` par
+/// `ScriptRecord::new` (plafond de rendu `DEFAULT_RENDER_CAP_CHARS`), les arguments par
+/// `borne_script` (16 384 caractères). En échec (`outcome.error` présent), `result` vaut
+/// `None` et `error` porte le texte d'échec **déjà masqué et borné par l'amont**, recopié tel
+/// quel — parité avec l'événement `SkillCall` du direct ; sans `outcome` (états antérieurs),
+/// `duration_ms` et l'absence d'échec sont présumés, comme pour un script. `agent` est le nom
+/// de l'agent de la session ; l'événement porte l'instant et la session du résumé qui le
+/// précède (la variante `Skill` ne porte pas de rang de tour).
+fn skill_event(
+    state: &SessionState,
+    summary: &SessionEvent,
+    call_id: &str,
+    redactor: &Redactor,
+) -> SessionEvent {
+    let arguments = tool_call_arguments(state, call_id);
+    let query = string_argument(&arguments, "query");
+    let name = string_argument(&arguments, "name");
+    let document = string_argument(&arguments, "document");
+    let form = if query.is_some() {
+        "search"
+    } else if name.is_some() {
+        "load"
+    } else {
+        "list"
+    };
+    let outcome = tool_result_outcome(state, call_id);
+    // 8 000 tient dans un `usize` sur toute plateforme supportée ; le repli est défensif,
+    // jamais atteint (aucun `unwrap` en production).
+    let render_cap = usize::try_from(DEFAULT_RENDER_CAP_CHARS).unwrap_or(usize::MAX);
+    // Le `content` du résultat, masqué et borné comme le `result` d'un script : un
+    // `ScriptRecord` vide de source ne sert que de véhicule à cette transformation.
+    let recorded = ScriptRecord::new(
+        redactor,
+        render_cap,
+        ScriptInput::new(
+            state.agent().name(),
+            "",
+            &tool_result_content(state, call_id),
+            Duration::ZERO,
+        ),
+    );
+    // En échec, le texte porté est l'erreur de l'`outcome` (déjà masquée et bornée par
+    // l'amont), jamais le contenu rendu ; un chargement ne rend aucun texte.
+    let error = outcome
+        .as_ref()
+        .and_then(|outcome| outcome.error())
+        .map(str::to_owned);
+    let result = if error.is_some() || form == "load" {
+        None
+    } else {
+        Some(recorded.result.clone())
+    };
+    SessionEvent {
+        session: summary.session.clone(),
+        at: summary.at.clone(),
+        kind: SessionEventKind::Skill {
+            agent: state.agent().name().to_owned(),
+            form: form.to_owned(),
+            query: query.map(|query| bound_argument(redactor, &query)),
+            name: name.map(|name| bound_argument(redactor, &name)),
+            document: document.map(|document| bound_argument(redactor, &document)),
+            result,
+            error,
+        },
+    }
+}
+
+/// Les arguments d'un appel de l'état (tâches #151/#152) : l'objet `arguments` du `ToolCall`
+/// de même `call_id`, objet vide s'il n'existe pas.
+fn tool_call_arguments(state: &SessionState, call_id: &str) -> serde_json::Value {
+    state
+        .history()
+        .messages()
+        .iter()
+        .find_map(|message| match message {
+            Message::Assistant { tool_calls, .. } => tool_calls.iter().find(|call| call.id() == call_id),
+            _ => None,
+        })
+        .map_or_else(serde_json::Value::default, |call| call.arguments().clone())
+}
+
+/// La chaîne d'un argument d'appel (tâches #151/#152) : présente et chaîne seulement, `None`
+/// sinon (argument absent ou non chaîne).
+fn string_argument(arguments: &serde_json::Value, key: &str) -> Option<String> {
+    arguments
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+}
+
+/// Un argument de skill masqué puis borné à 16 384 caractères comme le source d'un script
+/// (tâches #151/#152, `borne_script` de `../interactive/event.rs`).
+fn bound_argument(redactor: &Redactor, argument: &str) -> String {
+    let (bounded, _truncated) = borne_script(&redactor.redact(argument));
+    bounded
+}
+
+/// L'`outcome` du `Message::ToolResult` de même `call_id` (tâches #151/#152) : la durée et le
+/// texte d'échec masqué que la boucle de tour a enregistrés ; `None` s'il n'existe pas encore
+/// (états antérieurs au format qui porte l'`outcome`, appels annulés).
+fn tool_result_outcome(state: &SessionState, call_id: &str) -> Option<ToolOutcome> {
+    state
+        .history()
+        .messages()
+        .iter()
+        .find_map(|message| match message {
+            Message::ToolResult {
+                call_id: result_id,
+                outcome,
+                ..
+            } if result_id == call_id => outcome.clone(),
+            _ => None,
+        })
 }
 
 /// L'argument `script` d'un appel de l'état (issue #144) : chaîne ; absent ou non chaîne →

@@ -435,14 +435,14 @@ mod tests {
     #[test]
     fn un_relay_message_fait_laller_retour_json() {
         let evenements = [
-            RelayBody::Event(SessionEvent {
+            RelayBody::Event(Box::new(SessionEvent {
                 session: "s1".to_owned(),
                 at: "2026-11-15T10:00:00.000Z".to_owned(),
                 kind: SessionEventKind::TextDelta {
                     turn: 3,
                     text: "bonjour".to_owned(),
                 },
-            }),
+            })),
             RelayBody::Cursor(42),
             RelayBody::Missed,
             RelayBody::Cancel,
@@ -479,14 +479,14 @@ mod tests {
         let message = RelayMessage {
             origin: "replique-a".to_owned(),
             session: "s9".to_owned(),
-            body: RelayBody::Event(SessionEvent {
+            body: RelayBody::Event(Box::new(SessionEvent {
                 session: "s9".to_owned(),
                 at: "2026-11-15T10:00:00.000Z".to_owned(),
                 kind: SessionEventKind::TextDelta {
                     turn: 1,
                     text: "x".repeat(9_000),
                 },
-            }),
+            })),
         };
         let charge = encode_payload(&message);
         assert!(
@@ -558,14 +558,14 @@ mod tests {
         RelayMessage {
             origin: "emetteur".to_owned(),
             session: session.to_owned(),
-            body: RelayBody::Event(SessionEvent {
+            body: RelayBody::Event(Box::new(SessionEvent {
                 session: session.to_owned(),
                 at: "2026-11-15T10:00:00.000Z".to_owned(),
                 kind: SessionEventKind::TextDelta {
                     turn: 1,
                     text: texte.to_owned(),
                 },
-            }),
+            })),
         }
     }
 
@@ -646,14 +646,14 @@ mod tests {
         un.publish(RelayMessage {
             origin: "emetteur".to_owned(),
             session: "s9".to_owned(),
-            body: RelayBody::Event(SessionEvent {
+            body: RelayBody::Event(Box::new(SessionEvent {
                 session: "s9".to_owned(),
                 at: "2026-11-15T10:00:00.000Z".to_owned(),
                 kind: SessionEventKind::TextDelta {
                     turn: 1,
                     text: "x".repeat(9_000),
                 },
-            }),
+            })),
         });
         let recus = collect(&mut recu, 1, Duration::from_secs(10)).await;
         assert_eq!(recus.len(), 1, "le message remplacé arrive");

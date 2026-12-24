@@ -158,10 +158,14 @@ fn build_http_client(config: &OidcConfig) -> Result<reqwest::Client, AuthError> 
 
     // Timeouts bornés depuis `OidcConfig` (arbitré 2026-09-27, `config.sdd` `Must`) : plus
     // jamais d'attente réseau non bornée ; `Policy::none` laisse les `3xx` remonter tels quels.
+    // #153 (2026-12-24, `oidc.sdd` `Must`) : aucune connexion inactive conservée — les appels
+    // OIDC sont rares, et une connexion fermée par un intermédiaire entre deux appels ne doit
+    // plus jamais être réutilisée (le pool par défaut, `usize::MAX`, la réutiliserait).
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(config.connect_timeout)
-        .timeout(config.timeout);
+        .timeout(config.timeout)
+        .pool_max_idle_per_host(0);
 
     if let Some(ref ca_pem) = config.ca_cert {
         let cert = reqwest::Certificate::from_pem(ca_pem.as_bytes())
@@ -180,19 +184,59 @@ fn build_http_client(config: &OidcConfig) -> Result<reqwest::Client, AuthError> 
 /// l'erreur de transport existante de l'adaptateur, aucun contenu du corps dans le message.
 pub(crate) const OIDC_MAX_BODY_BYTES: usize = 1_048_576;
 
+/// Délai avant la reprise unique d'une requête OIDC dont la connexion n'a pas pu s'établir
+/// (#153, 2026-12-24, `oidc.sdd`). `std::thread::sleep` et non `tokio::time::sleep` : `tokio` est
+/// une dépendance **optionnelle** de `Cargo.toml` (activée par `workflow`/`matrix`/`lymaille`/
+/// `feeds` seulement), absente du `Depends on` de `oidc.sdd`, et ce fichier doit compiler
+/// inconditionnellement (`--no-default-features`). Le fil du runtime est bloqué 200 ms — acceptable
+/// car la reprise ne se déclenche que sur un échec de connexion, rare par construction.
+const CONNECT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Chaîne complète des causes d'une erreur (#153, 2026-12-24, `oidc.sdd`) : le `Display` de
+/// l'erreur puis celui de chaque `Error::source`, séparés par «  :  ». Réservée à la trace d'un
+/// échec d'échange — la charge utile de l'erreur, elle, reste inchangée. N'emporte que des messages
+/// d'erreur amont : ni code, ni vérificateur, ni jeton, ni secret.
+fn error_cause_chain(err: &dyn std::error::Error) -> String {
+    let mut chain = err.to_string();
+    let mut source = err.source();
+    while let Some(current) = source {
+        chain.push_str(" : ");
+        chain.push_str(&current.to_string());
+        source = current.source();
+    }
+    chain
+}
+
 async fn send_http_request(
     client: &reqwest::Client,
     request: HttpRequest,
 ) -> Result<HttpResponse, BodyError> {
     let (parts, body) = request.into_parts();
-    let mut builder = client.request(
-        reqwest::Method::from_bytes(parts.method.as_str().as_bytes()).unwrap_or(reqwest::Method::GET),
-        parts.uri.to_string(),
-    );
-    for (name, value) in &parts.headers {
-        builder = builder.header(name, value);
-    }
-    let response = builder.body(body).send().await?;
+    let method =
+        reqwest::Method::from_bytes(parts.method.as_str().as_bytes()).unwrap_or(reqwest::Method::GET);
+    let uri = parts.uri.to_string();
+    let header_map = parts.headers.clone();
+
+    // #153 (2026-12-24, `oidc.sdd`) : une requête dont la connexion n'a pas pu s'établir
+    // (`reqwest::Error::is_connect` — la requête n'est jamais partie) est retentée UNE fois après
+    // `CONNECT_RETRY_DELAY`. Aucune autre erreur n'est retentée : une réponse reçue (même une 4xx)
+    // ou une connexion établie puis coupée prouvent que la requête a pu atteindre le fournisseur,
+    // et le code d'autorisation de l'échange est à usage unique.
+    let mut retried = false;
+    let response = loop {
+        let mut builder = client.request(method.clone(), uri.clone());
+        for (name, value) in &header_map {
+            builder = builder.header(name, value);
+        }
+        match builder.body(body.clone()).send().await {
+            Ok(response) => break response,
+            Err(error) if error.is_connect() && !retried => {
+                retried = true;
+                std::thread::sleep(CONNECT_RETRY_DELAY);
+            }
+            Err(error) => return Err(error.into()),
+        }
+    };
 
     let status = response.status();
     let headers = response.headers().clone();
@@ -350,7 +394,13 @@ impl OidcClientTrait for OidcClient {
             .request_async(&exchange_fn)
             .await
             .map_err(|e| {
-                tracing::error!("MRD-AUTH-009: OIDC code exchange failed: {e:#}");
+                // #153 (2026-12-24, `oidc.sdd`) : la trace porte la chaîne complète des causes
+                // (chaque `Error::source`, séparées par «  :  ») ; la charge utile `{e}` reste
+                // inchangée — la cause système demeure côté trace et ne fuit pas dans l'erreur.
+                tracing::error!(
+                    "MRD-AUTH-009: OIDC code exchange failed: {}",
+                    error_cause_chain(&e)
+                );
                 AuthError::Oidc(format!("MRD-AUTH-009: OIDC code exchange failed: {e}"))
             })?;
 

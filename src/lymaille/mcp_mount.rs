@@ -285,7 +285,7 @@ async fn connector_for(
             } else {
                 interactive_token.cloned()
             };
-            let auth = build_auth(&model, Arc::clone(deps.secrets), token)?
+            let auth = build_auth(&model, Arc::clone(deps.secrets), &caller.subject, token)?
                 .map(|sea_auth| Arc::new(sea_auth) as Arc<dyn DynMcpAuth>);
             // Le connecteur porte le jeton interactif seulement en mode `forward` avec ce jeton :
             // un `static` porte le secret résolu, un `none` aucune auth, et un `forward` sans

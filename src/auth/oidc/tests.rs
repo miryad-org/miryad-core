@@ -231,6 +231,10 @@ enum TokenMode {
     /// une réponse de jeton valide au reste, paddée d'un champ inconnu ignoré par oauth2
     /// (aucun `deny_unknown_fields` amont — vérifié dans les sources vendues 5.0.0/4.0.1).
     OversizedBody,
+    /// Lit la requête puis ferme la connexion sans jamais répondre (#153) : la requête est
+    /// bien partie, la réponse jamais reçue — une telle erreur n'est PAS une erreur de
+    /// connexion (`is_connect`) et ne doit jamais être retentée.
+    CloseAfterRead,
 }
 
 /// Plan du mock `IdP` : chemins servis, contenu du document de discovery, JWKS, mode token.
@@ -245,6 +249,14 @@ struct IdPPlan {
     /// Contenu de `id_token_signing_alg_values_supported` (liste JSON sans crochets).
     algs_json: String,
     token_endpoint: bool,
+    /// URL du endpoint de tokens déclarée dans le document (#153) — `None` : `{issuer}/token`.
+    /// `Some` permet de déclarer un endpoint injoignable (port réservé puis relâché, ou
+    /// serveur bindé tardivement) tout en gardant une discovery saine.
+    token_endpoint_url: Option<String>,
+    /// Le serveur garde les connexions ouvertes (`Connection: keep-alive`) au lieu de les
+    /// fermer après chaque réponse — épreuve du pool sans connexion inactive (#153) : sans
+    /// réutilisation, chaque requête ouvre sa propre connexion.
+    keep_alive: bool,
     jwks_json: String,
     token_mode: TokenMode,
 }
@@ -258,6 +270,8 @@ impl Default for IdPPlan {
             jwks_uri: None,
             algs_json: r#""HS256""#.to_string(),
             token_endpoint: true,
+            token_endpoint_url: None,
+            keep_alive: false,
             jwks_json: r#"{"keys":[]}"#.to_string(),
             token_mode: TokenMode::IdToken,
         }
@@ -282,6 +296,12 @@ struct IdPState {
     /// pas l'absence d'une en-tête vide — requis par le `Scenario` « Client public sans secret »
     /// qui affirme l'absence totale d'en-tête (test-only, extension du 2026-09-29).
     token_authorization: Arc<Mutex<Option<String>>>,
+    /// Le serveur garde les connexions ouvertes entre les requêtes (#153, `IdPPlan::keep_alive`).
+    keep_alive: bool,
+    /// Nombre de connexions TCP acceptées (#153) — sous `keep_alive`, une réutilisation de
+    /// connexion se compte une fois, une connexion fraîche plusieurs : c'est l'observable du
+    /// pool sans connexion inactive.
+    connections: Arc<Mutex<usize>>,
 }
 
 struct MockIdP {
@@ -289,17 +309,19 @@ struct MockIdP {
     state: Arc<IdPState>,
 }
 
-fn http_ok(body: &str) -> String {
+fn http_ok(body: &str, keep_alive: bool) -> String {
     format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n{body}",
+        body.len(),
+        if keep_alive { "keep-alive" } else { "close" }
     )
 }
 
-fn http_status(status_line: &str, extra_headers: &str, body: &str) -> String {
+fn http_status(status_line: &str, extra_headers: &str, body: &str, keep_alive: bool) -> String {
     format!(
-        "HTTP/1.1 {status_line}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
+        "HTTP/1.1 {status_line}\r\n{extra_headers}Content-Length: {}\r\nConnection: {}\r\n\r\n{body}",
+        body.len(),
+        if keep_alive { "keep-alive" } else { "close" }
     )
 }
 
@@ -338,8 +360,12 @@ impl MockIdP {
                 plan.jwks_paths.first().cloned().unwrap_or_default()
             )
         });
+        let token_endpoint_url = plan
+            .token_endpoint_url
+            .clone()
+            .unwrap_or_else(|| format!("{issuer}/token"));
         let token_endpoint_field = if plan.token_endpoint {
-            format!(r#","token_endpoint":"{issuer}/token""#)
+            format!(r#","token_endpoint":"{token_endpoint_url}""#)
         } else {
             String::new()
         };
@@ -358,6 +384,8 @@ impl MockIdP {
             requests: Arc::new(Mutex::new(Vec::new())),
             token_body: Arc::new(Mutex::new(String::new())),
             token_authorization: Arc::new(Mutex::new(None)),
+            keep_alive: plan.keep_alive,
+            connections: Arc::new(Mutex::new(0)),
         });
         tokio::spawn(serve_idp(listener, Arc::clone(&state)));
 
@@ -400,6 +428,12 @@ impl MockIdP {
             .clone()
     }
 
+    /// Nombre de connexions TCP acceptées (#153) — observable du pool sans connexion
+    /// inactive sous `IdPPlan::keep_alive`.
+    fn connections(&self) -> usize {
+        *self.state.connections.lock().expect("test mutex is not poisoned")
+    }
+
     fn config(&self, client_id: &str, client_secret: &str) -> OidcConfig {
         Self::config_at(&self.issuer, client_id, client_secret)
     }
@@ -423,6 +457,7 @@ async fn serve_idp(listener: tokio::net::TcpListener, state: Arc<IdPState>) {
         let Ok((stream, _)) = listener.accept().await else {
             continue;
         };
+        *state.connections.lock().expect("test mutex is not poisoned") += 1;
         let state = Arc::clone(&state);
         tokio::spawn(async move {
             handle_idp_connection(stream, state).await;
@@ -440,26 +475,43 @@ enum IdPAnswer {
     Response(String),
     /// Retient le socket sans jamais répondre (`TokenMode::Silent`).
     Hold,
+    /// Ferme la connexion sans jamais répondre (`TokenMode::CloseAfterRead`, #153) : la
+    /// requête a été lue, la réponse n'existe pas.
+    Close,
 }
 
 async fn handle_idp_connection(mut stream: tokio::net::TcpStream, state: Arc<IdPState>) {
     use tokio::io::AsyncWriteExt;
 
-    let Some(request) = read_idp_request(&mut stream).await else {
-        return;
-    };
-    state
-        .requests
-        .lock()
-        .expect("test mutex is not poisoned")
-        .push(request.path.clone());
-    match build_idp_answer(&state, &request) {
-        // Fuite volontaire du socket : `forget` n'exécute pas `Drop`, la connexion reste
-        // ouverte sans réponse — seule façon d'éprouver le `timeout` total côté client.
-        IdPAnswer::Hold => std::mem::forget(stream),
-        IdPAnswer::Response(response) => {
-            let _ = stream.write_all(response.as_bytes()).await;
-            let _ = stream.shutdown().await;
+    // Sous `keep_alive` (#153), la même connexion sert plusieurs requêtes : la boucle relit
+    // jusqu'à la fermeture côté client. Hors `keep_alive`, une requête par connexion, comme
+    // avant — les réponses portent alors `Connection: close`.
+    loop {
+        let Some(request) = read_idp_request(&mut stream).await else {
+            return;
+        };
+        state
+            .requests
+            .lock()
+            .expect("test mutex is not poisoned")
+            .push(request.path.clone());
+        match build_idp_answer(&state, &request) {
+            // Fuite volontaire du socket : `forget` n'exécute pas `Drop`, la connexion reste
+            // ouverte sans réponse — seule façon d'éprouver le `timeout` total côté client.
+            // `return` immédiat : le socket est moved, la boucle ne peut pas le relire.
+            IdPAnswer::Hold => {
+                std::mem::forget(stream);
+                return;
+            }
+            // Requête lue, connexion fermée sans réponse : le `Drop` du socket ferme le fil.
+            IdPAnswer::Close => return,
+            IdPAnswer::Response(response) => {
+                let _ = stream.write_all(response.as_bytes()).await;
+                if !state.keep_alive {
+                    let _ = stream.shutdown().await;
+                    return;
+                }
+            }
         }
     }
 }
@@ -508,14 +560,15 @@ fn header_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {
 }
 
 fn build_idp_answer(state: &IdPState, request: &IdPRequest) -> IdPAnswer {
+    let keep_alive = state.keep_alive;
     if state.doc_paths.contains(&request.path) {
-        return IdPAnswer::Response(http_ok(&state.document));
+        return IdPAnswer::Response(http_ok(&state.document, keep_alive));
     }
     if state.jwks_paths.contains(&request.path) {
-        return IdPAnswer::Response(http_ok(&state.jwks_json));
+        return IdPAnswer::Response(http_ok(&state.jwks_json, keep_alive));
     }
     if request.path != "/token" {
-        return IdPAnswer::Response(http_status("404 Not Found", "", ""));
+        return IdPAnswer::Response(http_status("404 Not Found", "", "", keep_alive));
     }
     *state.token_body.lock().expect("test mutex is not poisoned") = request.body.clone();
     *state
@@ -537,29 +590,38 @@ fn build_idp_answer(state: &IdPState, request: &IdPRequest) -> IdPAnswer {
             };
             if verifier_ok {
                 let id_token = state.id_token.lock().expect("test mutex is not poisoned").clone();
-                IdPAnswer::Response(http_ok(&format!(
-                    r#"{{"access_token":"access-token","token_type":"Bearer","id_token":"{id_token}"}}"#
-                )))
+                IdPAnswer::Response(http_ok(
+                    &format!(
+                        r#"{{"access_token":"access-token","token_type":"Bearer","id_token":"{id_token}"}}"#
+                    ),
+                    keep_alive,
+                ))
             } else {
                 // Rejet d'un fournisseur `PKCE` conforme (`code_verifier` divergent).
                 IdPAnswer::Response(http_status(
                     "400 Bad Request",
                     "Content-Type: application/json\r\n",
                     &oauth_error_body(),
+                    keep_alive,
                 ))
             }
         }
         TokenMode::NoIdToken => IdPAnswer::Response(http_ok(
             r#"{"access_token":"access-token","token_type":"Bearer"}"#,
+            keep_alive,
         )),
         TokenMode::OAuthError => IdPAnswer::Response(http_status(
             "400 Bad Request",
             "Content-Type: application/json\r\n",
             &oauth_error_body(),
+            keep_alive,
         )),
-        TokenMode::Redirect(location) => {
-            IdPAnswer::Response(http_status("302 Found", &format!("Location: {location}\r\n"), ""))
-        }
+        TokenMode::Redirect(location) => IdPAnswer::Response(http_status(
+            "302 Found",
+            &format!("Location: {location}\r\n"),
+            "",
+            keep_alive,
+        )),
         TokenMode::OversizedBody => {
             // Corps de 2 Mio — le double du plafond `OIDC_MAX_BODY_BYTES` (1 Mio) de
             // l'adaptateur de transport (audit-5a). La réponse est valide au reste
@@ -567,11 +629,17 @@ fn build_idp_answer(state: &IdPState, request: &IdPRequest) -> IdPAnswer {
             // plafond, l'échange réussit.
             let padding = "x".repeat(2 * 1024 * 1024);
             let id_token = state.id_token.lock().expect("test mutex is not poisoned").clone();
-            IdPAnswer::Response(http_ok(&format!(
-                r#"{{"access_token":"access-token","token_type":"Bearer","id_token":"{id_token}","padding":"{padding}"}}"#
-            )))
+            IdPAnswer::Response(http_ok(
+                &format!(
+                    r#"{{"access_token":"access-token","token_type":"Bearer","id_token":"{id_token}","padding":"{padding}"}}"#
+                ),
+                keep_alive,
+            ))
         }
         TokenMode::Silent => IdPAnswer::Hold,
+        // #153 : requête lue, connexion fermée sans réponse — jamais une réponse « reçue »,
+        // donc jamais retentée.
+        TokenMode::CloseAfterRead => IdPAnswer::Close,
     }
 }
 
@@ -594,11 +662,94 @@ fn start_honeypot() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
             };
             hits_task.fetch_add(1, Ordering::Relaxed);
             tokio::spawn(async move {
-                let _ = stream.write_all(http_status("200 OK", "", "").as_bytes()).await;
+                let _ = stream
+                    .write_all(http_status("200 OK", "", "", false).as_bytes())
+                    .await;
             });
         }
     });
     (format!("http://127.0.0.1:{port}/jamais-visitee"), hits)
+}
+
+// ---- Harnais « point de jeton injoignable » (#153, 2026-12-24) ----
+
+/// Réserve un port loopback (bind puis relâche) et rend son URL `/token` avec son port :
+/// nada n'écoute sur ce port tant que personne ne le bind — toute connexion y est refusée
+/// (`ECONNREFUSED`, donc `reqwest::Error::is_connect`). Sert aux `Scenario` #153 dont le
+/// endpoint de tokens est injoignable pendant une discovery saine.
+fn reserve_token_url() -> (String, u16) {
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("port de réserve lié");
+    let port = std_listener
+        .local_addr()
+        .expect("port de réserve addresse")
+        .port();
+    drop(std_listener);
+    (format!("http://127.0.0.1:{port}/token"), port)
+}
+
+/// Bind `port` après `delay` de temps réel, puis sert une réponse de jeton valide (le `id_token`
+/// est lu au moment du service dans `id_token`) à chaque requête reçue.
+///
+/// Le serveur vit dans un **fil std indépendant du runtime** : la reprise attendue à 200 ms
+/// bloque le fil du runtime (`std::thread::sleep` côté production), et un serveur tokio aurait
+/// vu son bind différé jusqu'après la reprise — le placement du bind tardif entre la première
+/// tentative (refusée) et la reprise serait devenu une course. Le fil std bind à `delay`
+/// quel que soit l'état du runtime.
+fn spawn_late_token_server(port: u16, delay: std::time::Duration, id_token: Arc<Mutex<String>>) {
+    std::thread::spawn(move || {
+        use std::io::Write as _;
+
+        std::thread::sleep(delay);
+        let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port)) else {
+            return;
+        };
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            // La requête est d'abord lue : fermer le socket avec des octets non lus ferait
+            // partir un RST côté client et gâcherait une réponse par ailleurs valide.
+            if !read_blocking_request(&mut stream) {
+                continue;
+            }
+            let token = id_token.lock().expect("test mutex is not poisoned").clone();
+            let response = http_ok(
+                &format!(r#"{{"access_token":"access-token","token_type":"Bearer","id_token":"{token}"}}"#),
+                false,
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        }
+    });
+}
+
+/// Lecture bloquante d'une requête HTTP/1.1 (head complet + corps `Content-Length`) dans un
+/// fil std — équivalent de [`read_idp_request`] hors runtime tokio. Le corps lu est jeté :
+/// seul le vidage du socket importe ici.
+fn read_blocking_request(stream: &mut std::net::TcpStream) -> bool {
+    use std::io::Read;
+
+    let mut raw: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 4096];
+    let head_end = loop {
+        if let Some(pos) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => return false,
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+        }
+    };
+    let head = String::from_utf8_lossy(&raw[..head_end]).to_string();
+    let content_length: usize = header_value(&head, "content-length")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+    while raw.len() < head_end + content_length {
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+        }
+    }
+    true
 }
 
 /// Construction client + couple `authorization_url` (le verifier et le nonce « valides » que
@@ -2078,5 +2229,231 @@ async fn oversized_oidc_response_is_refused_on_the_existing_transport_path() {
     assert!(
         !payload.contains(&"x".repeat(64)),
         "aucun contenu du corps dans le message : {payload}"
+    );
+}
+
+// ---- #153 (2026-12-24) : robustesse du transport OIDC — les 3 `Scenario` + le `Must` pool ----
+
+/// `Scenario` #153 « la cause d'un échec d'échange est journalisée » : un point de jeton
+/// injoignable (connexion refusée, `ECONNREFUSED`). La trace porte `MRD-AUTH-009` et la cause
+/// système (refus de connexion), ni le code d'autorisation ni le secret ; la charge utile rendue
+/// est inchangée — la cause système n'y entre pas, elle reste côté trace.
+#[tokio::test]
+async fn exchange_failure_trace_logs_system_cause_without_code_or_secret() {
+    let (token_url, _port) = reserve_token_url();
+    let idp = MockIdP::start_with(|_issuer| IdPPlan {
+        token_endpoint_url: Some(token_url),
+        ..IdPPlan::default()
+    });
+    let (client, nonce, verifier) = client_with_pair(&idp, "test-client", "test-secret").await;
+
+    let (guard, captured) = capture_traces();
+    let err = client
+        .exchange_code("code-ne-doit-jamais-fuir", &nonce, &verifier)
+        .await
+        .contract_err("un point de jeton injoignable est refusé");
+    drop(guard);
+
+    // Charge utile inchangée : double préfixe 003+009, et surtout PAS la cause système.
+    let display = err.to_string();
+    assert!(
+        display.starts_with("MRD-AUTH-003: OIDC error: MRD-AUTH-009: OIDC code exchange failed: "),
+        "charge utile inchangée (double préfixe 003+009) : {display}"
+    );
+    assert!(
+        !display.contains("refused") && !display.contains("os error 111"),
+        "la cause système reste hors de la charge utile rendue : {display}"
+    );
+
+    // La trace, elle, porte la cause système — sans le code ni le secret.
+    let traces = captured.lines();
+    let trace = traces
+        .iter()
+        .find(|line| line.contains("MRD-AUTH-009"))
+        .unwrap_or_else(|| panic!("une trace MRD-AUTH-009 accompagne l'échec : {traces:?}"));
+    assert!(
+        trace.contains("refused") || trace.contains("os error 111"),
+        "la trace porte la cause système (refus de connexion) : {trace}"
+    );
+    assert!(
+        !trace.contains("code-ne-doit-jamais-fuir"),
+        "ni le code d'autorisation dans la trace : {trace}"
+    );
+    assert!(
+        !trace.contains("test-secret"),
+        "ni le secret client dans la trace : {trace}"
+    );
+    assert!(
+        !trace.contains(verifier.secret().as_str()),
+        "ni le vérificateur PKCE dans la trace : {trace}"
+    );
+}
+
+/// `Scenario` #153 « connexion non établie retentée une fois » : deux branches.
+/// (a) un point de jeton qui refuse la première connexion puis accepte — le serveur de jeton bind
+///     tardivement (100 ms) entre la première tentative (refusée) et la reprise (200 ms) :
+///     l'échange réussit et le délai de reprise est observable.
+/// (b) un point de jeton toujours injoignable — exactement deux tentatives : la durée totale
+///     reste dans la fenêtre d'une seule reprise (≈ 200 ms), loin de trois tentatives (≈ 400 ms).
+#[tokio::test]
+async fn connect_not_established_is_retried_exactly_once() {
+    // ——— Branche (a) : refus puis acceptation ———
+    let (token_url, port) = reserve_token_url();
+    let idp = MockIdP::start_with(|_issuer| IdPPlan {
+        token_endpoint_url: Some(token_url),
+        ..IdPPlan::default()
+    });
+    let (client, nonce, verifier) = client_with_pair(&idp, "test-client", "test-secret").await;
+    let token = build_signed_token(
+        &ClaimsFixture::default(),
+        &idp.issuer,
+        "test-client",
+        nonce.secret(),
+        "test-secret",
+    );
+    // Le serveur de jeton bind `port` 100 ms après son spawn : la première tentative (immédiate)
+    // le trouve libre (refus), la reprise à 200 ms le trouve occupé (succès). Le fil est std et
+    // indépendant du runtime — la reprise bloque le fil du runtime (`std::thread::sleep`).
+    spawn_late_token_server(
+        port,
+        std::time::Duration::from_millis(100),
+        Arc::new(Mutex::new(token)),
+    );
+
+    let started = std::time::Instant::now();
+    let result = client.exchange_code("the-code", &nonce, &verifier).await;
+    let elapsed = started.elapsed();
+    assert!(
+        result.is_ok(),
+        "la reprise après refus aboutit à un échange réussi"
+    );
+    assert!(
+        elapsed >= std::time::Duration::from_millis(150),
+        "la reprise attend le délai de 200 ms : elapsed = {elapsed:?}"
+    );
+
+    // ——— Branche (b) : toujours injoignable, exactement deux tentatives ———
+    let (dead_url, _dead_port) = reserve_token_url();
+    let idp_dead = MockIdP::start_with(|_issuer| IdPPlan {
+        token_endpoint_url: Some(dead_url),
+        ..IdPPlan::default()
+    });
+    let (client_dead, nonce_dead, verifier_dead) =
+        client_with_pair(&idp_dead, "test-client", "test-secret").await;
+
+    let started = std::time::Instant::now();
+    let err = client_dead
+        .exchange_code("the-code", &nonce_dead, &verifier_dead)
+        .await
+        .contract_err("un point de jeton toujours injoignable est refusé");
+    let elapsed = started.elapsed();
+    assert!(
+        err.to_string()
+            .starts_with("MRD-AUTH-003: OIDC error: MRD-AUTH-009: OIDC code exchange failed: "),
+        "même échec 009 que sans reprise : {err}"
+    );
+    assert!(
+        elapsed >= std::time::Duration::from_millis(150) && elapsed < std::time::Duration::from_millis(380),
+        "exactement deux tentatives (une reprise ≈ 200 ms), ni une (≈ 0 ms) ni trois (≈ 400 ms) : elapsed = {elapsed:?}"
+    );
+}
+
+/// `Scenario` #153 « réponse reçue jamais retentée » : deux branches. Une réponse `400` et une
+/// connexion fermée après lecture de la requête (`CloseAfterRead`) ne sont pas des erreurs de
+/// connexion (`is_connect`) — la requête est bien partie. Dans les deux cas, exactement UNE
+/// requête `/token` : aucune erreur « reçue » n'est retentée (le code d'autorisation est à usage
+/// unique). Verrou de non-régression : ce test passe déjà avant le correctif (aucune reprise
+/// n'existe encore) et doit rester vert une fois la reprise sur `is_connect` introduite.
+#[tokio::test]
+async fn received_response_is_never_retried() {
+    // ——— Branche 400 : réponse d'erreur du endpoint de tokens ———
+    let idp = MockIdP::start(IdPPlan {
+        token_mode: TokenMode::OAuthError,
+        ..IdPPlan::default()
+    });
+    let (client, nonce, verifier) = client_with_pair(&idp, "test-client", "test-secret").await;
+    let err = client
+        .exchange_code("the-code", &nonce, &verifier)
+        .await
+        .contract_err("une 400 du endpoint de tokens est refusée");
+    assert!(
+        err.to_string()
+            .starts_with("MRD-AUTH-003: OIDC error: MRD-AUTH-009: OIDC code exchange failed: "),
+        "même échec 009 : {err}"
+    );
+    let token_hits = idp
+        .requests()
+        .iter()
+        .filter(|path| path.as_str() == "/token")
+        .count();
+    assert_eq!(
+        token_hits, 1,
+        "une réponse 400 n'est jamais retentée : {token_hits} requête(s) /token"
+    );
+
+    // ——— Branche fermeture après lecture : requête partie, réponse jamais reçue ———
+    let idp_close = MockIdP::start(IdPPlan {
+        token_mode: TokenMode::CloseAfterRead,
+        ..IdPPlan::default()
+    });
+    let (client_close, nonce_close, verifier_close) =
+        client_with_pair(&idp_close, "test-client", "test-secret").await;
+    let err = client_close
+        .exchange_code("the-code", &nonce_close, &verifier_close)
+        .await
+        .contract_err("une connexion fermée après lecture est refusée");
+    assert!(
+        err.to_string()
+            .starts_with("MRD-AUTH-003: OIDC error: MRD-AUTH-009: OIDC code exchange failed: "),
+        "même échec 009 : {err}"
+    );
+    let token_hits = idp_close
+        .requests()
+        .iter()
+        .filter(|path| path.as_str() == "/token")
+        .count();
+    assert_eq!(
+        token_hits, 1,
+        "une fermeture après lecture (connexion établie puis coupée) n'est pas une erreur de connexion, donc jamais retentée : {token_hits} requête(s) /token"
+    );
+}
+
+/// `Must` #153 (verrou d'un `Must`, pas d'un `Scenario`) : « le client HTTP ne conserve aucune
+/// connexion inactive (`pool_max_idle_per_host` à 0) ». Épreuve : un `IdP` en `keep-alive` sert
+/// découverte et échange ; sans conservation de connexion inactive, chaque requête ouvre sa propre
+/// connexion TCP (`connections == requêtes`). Avec le pool par défaut (`usize::MAX` inactives
+/// conservées, vérifié reqwest 0.12 `client.rs`), la connexion de découverte serait réutilisée et
+/// `connections < requêtes` — test rouge avant le correctif.
+#[tokio::test]
+async fn no_idle_connection_is_kept_by_the_http_client() {
+    let idp = MockIdP::start(IdPPlan {
+        keep_alive: true,
+        ..IdPPlan::default()
+    });
+    let (client, nonce, verifier) = client_with_pair(&idp, "test-client", "test-secret").await;
+    let token = build_signed_token(
+        &ClaimsFixture::default(),
+        &idp.issuer,
+        "test-client",
+        nonce.secret(),
+        "test-secret",
+    );
+    idp.set_id_token(token);
+
+    let result = client.exchange_code("the-code", &nonce, &verifier).await;
+    assert!(
+        result.is_ok(),
+        "l'échange doit réussir pour compter les connexions"
+    );
+
+    let requests = idp.requests().len();
+    let connections = idp.connections();
+    assert!(
+        requests >= 2,
+        "au moins deux requêtes (découverte + échange) pour éprouver la réutilisation : {requests}"
+    );
+    assert_eq!(
+        connections, requests,
+        "aucune connexion inactive conservée : chaque requête ouvre sa propre connexion TCP"
     );
 }

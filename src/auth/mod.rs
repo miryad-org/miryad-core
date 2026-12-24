@@ -154,10 +154,21 @@ async fn handler_callback(
         return Err(AuthError::CsrfMismatch);
     }
 
-    let login_result = auth
+    let login_result = match auth
         .oidc_client
         .exchange_code(&params.code, &nonce, &pkce_verifier)
-        .await?;
+        .await
+    {
+        Ok(result) => result,
+        // #153 (2026-12-24, `mod.sdd` Scenario « page de reprise ») : un échec d'échange OIDC
+        // rend une page de reprise HTML (502) au lieu du 502 texte de ./error.rs, et le cookie
+        // pending est purgé. Les autres erreurs du callback et la table d'`IntoResponse` de
+        // ./error.rs sont inchangées.
+        Err(AuthError::Oidc(payload)) => {
+            return exchange_failure_response(&payload, auth.secure_cookies);
+        }
+        Err(other) => return Err(other),
+    };
     let identity = login_result.identity;
 
     // Synchronisation des comptes et des appartenances de groupes : n'existe que sous `db`
@@ -194,6 +205,53 @@ async fn handler_logout(State(auth): State<MiryadAuthState>) -> Result<impl Into
         .header("Location", auth.post_logout_redirect.as_str())
         .header(SET_COOKIE, crate::auth::cookie::clear_cookie(auth.secure_cookies))
         .body(axum::body::Body::empty())
+        .map_err(|e| AuthError::Oidc(e.to_string()))
+}
+
+/// Extrait les codes `MRD-AUTH-<nnn>` d'une charge utile d'erreur OIDC (#153, 2026-12-24,
+/// `mod.sdd` Scenario « page de reprise ») — sans le message du fournisseur. Découpage par
+/// `split_once` + `take_while` (aucune indexation) : chaque occurrence de `MRD-AUTH-` suivie de
+/// chiffres rend un code ; le reste de la charge utile (message amont) est écarté.
+fn extract_auth_codes(payload: &str) -> String {
+    let mut codes: Vec<String> = Vec::new();
+    let mut rest = payload;
+    while let Some((_, after)) = rest.split_once("MRD-AUTH-") {
+        let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+        if !digits.is_empty() {
+            codes.push(format!("MRD-AUTH-{digits}"));
+        }
+        rest = after;
+    }
+    codes.join(", ")
+}
+
+/// Page de reprise rendue sur échec d'échange OIDC au callback (#153, 2026-12-24, `mod.sdd`
+/// Scenario « page de reprise ») : `502` HTML disant que la connexion a échoué, portant les codes
+/// `MRD-AUTH-*` (sans le message du fournisseur) et le lien « Recommencer la connexion » vers la
+/// route de login. Le cookie pending est purgé aux mêmes attributs que la purge du succès
+/// (`Secure` conditionnel). Les autres erreurs du callback passent par la table d'`IntoResponse`
+/// de ./error.rs, inchangée.
+fn exchange_failure_response(payload: &str, secure_cookies: bool) -> Result<Response, AuthError> {
+    let codes = extract_auth_codes(payload);
+    let body = format!(
+        r#"<!DOCTYPE html>
+<html lang="fr">
+<head><meta charset="utf-8"><title>Connexion échouée</title></head>
+<body>
+<h1>La connexion a échoué</h1>
+<p>La connexion a échoué pendant l'étape de connexion au fournisseur. Codes de diagnostic : {codes}.</p>
+<p><a href="/auth/login">Recommencer la connexion</a></p>
+</body>
+</html>"#
+    );
+    let secure_attr = if secure_cookies { "; Secure" } else { "" };
+    let clear_pending =
+        format!("{PENDING_COOKIE_NAME}=; HttpOnly{secure_attr}; SameSite=Lax; Path=/; Max-Age=0");
+    Response::builder()
+        .status(StatusCode::BAD_GATEWAY)
+        .header("Content-Type", "text/html; charset=utf-8")
+        .header(SET_COOKIE, clear_pending)
+        .body(axum::body::Body::from(body))
         .map_err(|e| AuthError::Oidc(e.to_string()))
 }
 
@@ -1053,5 +1111,127 @@ mod tests {
         let got = served(Request::builder().uri("/auth/login"), make_app()).await;
         assert_eq!(got.status, StatusCode::FOUND);
         assert_eq!(got.location(), "https://issuer.example.com/authorize");
+    }
+
+    // ——— #153 (2026-12-24) : page de reprise sur échec d'échange au callback ———
+
+    /// Double d'échec d'échange : `exchange_code` rend toujours `AuthError::Oidc` — la page de
+    /// reprise #153. Les deux autres méthodes du trait ne sont jamais atteintes par le callback.
+    struct FailingOidcClient;
+
+    #[async_trait::async_trait]
+    impl OidcClientTrait for FailingOidcClient {
+        fn authorization_url(
+            &self,
+        ) -> (
+            openidconnect::url::Url,
+            openidconnect::CsrfToken,
+            openidconnect::Nonce,
+            openidconnect::PkceCodeVerifier,
+        ) {
+            unreachable!("le callback n'appelle jamais authorization_url")
+        }
+
+        async fn exchange_code(
+            &self,
+            _code: &str,
+            _expected_nonce: &openidconnect::Nonce,
+            _pkce_verifier: &openidconnect::PkceCodeVerifier,
+        ) -> Result<OidcLoginResult, AuthError> {
+            Err(AuthError::Oidc(
+                "MRD-AUTH-009: OIDC code exchange failed: message-disif-du-fournisseur".to_string(),
+            ))
+        }
+
+        fn verify_bearer(&self, _jwt: &str) -> Result<OidcIdentity, AuthError> {
+            unreachable!("le callback n'appelle jamais verify_bearer")
+        }
+    }
+
+    /// `Scenario` #153 « échec d'échange au callback, page de reprise » : un callback valide dont
+    /// l'échange échoue en `AuthError::Oidc` rend une `502` HTML — la page dit que la connexion a
+    /// échoué, porte les codes `MRD-AUTH-*` sans le message du fournisseur, propose le lien
+    /// « Recommencer la connexion » vers la route de login, et le cookie pending est purgé. Les
+    /// autres erreurs du callback et la table d'`IntoResponse` de ./error.rs sont inchangées.
+    #[tokio::test]
+    async fn callback_exchange_failure_renders_recovery_page() {
+        let state = MiryadAuthState {
+            oidc_client: Arc::new(FailingOidcClient),
+            cookie_key: ::cookie::Key::from(&[0u8; 64]),
+            post_login_redirect: "/login-done".to_string(),
+            post_logout_redirect: "/".to_string(),
+            #[cfg(feature = "db")]
+            db: unprepared_db(),
+            secure_cookies: false,
+            #[cfg(feature = "db")]
+            token_pepper: String::new(),
+        };
+        let app = app_on(state);
+        let header = pending_header("csrf-ok:nonce-ok:verifier-ok", &::cookie::Key::from(&[0u8; 64]));
+
+        let got = served(
+            Request::builder()
+                .uri("/auth/callback?code=valide&state=csrf-ok")
+                .header("Cookie", header),
+            app,
+        )
+        .await;
+
+        assert_eq!(got.status, StatusCode::BAD_GATEWAY, "échec d'échange : 502");
+        let content_type = got
+            .headers
+            .get("Content-Type")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            content_type.starts_with("text/html"),
+            "Content-Type HTML : {content_type:?}"
+        );
+        assert!(
+            got.body.contains("La connexion a échoué"),
+            "la page dit que la connexion a échoué : {}",
+            got.body
+        );
+        assert!(
+            got.body.contains("MRD-AUTH-009"),
+            "la page porte les codes MRD-AUTH-* : {}",
+            got.body
+        );
+        assert!(
+            !got.body.contains("message-disif-du-fournisseur"),
+            "le message du fournisseur n'apparaît pas : {}",
+            got.body
+        );
+        assert!(
+            got.body.contains("Recommencer la connexion"),
+            "la page propose la reprise : {}",
+            got.body
+        );
+        assert!(
+            got.body.contains(r#"href="/auth/login""#),
+            "le lien « Recommencer la connexion » vise la route de login : {}",
+            got.body
+        );
+
+        // Le cookie pending est purgé — seul `Set-Cookie` émis, aucun cookie de session.
+        let cookies = got.set_cookies();
+        assert_eq!(
+            cookies.len(),
+            1,
+            "un seul `Set-Cookie` (la purge du pending) : {cookies:?}"
+        );
+        let purge = &cookies[0];
+        assert!(
+            purge.starts_with(&format!("{PENDING_COOKIE_NAME}=;")),
+            "la purge vise le cookie pending : {purge}"
+        );
+        assert!(
+            purge.contains("Max-Age=0"),
+            "la purge expire le pending : {purge}"
+        );
+        assert!(
+            !purge.contains(SESSION_COOKIE_NAME),
+            "aucun cookie de session n'est posé sur le chemin d'échec : {purge}"
+        );
     }
 }

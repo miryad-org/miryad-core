@@ -532,7 +532,7 @@ impl Inner {
         };
         let body = match serde_json::to_vec(&**event) {
             Ok(shape) if shape.len() > RELAY_EVENT_MAX => RelayBody::Missed,
-            Ok(_shape) => RelayBody::Event((**event).clone()),
+            Ok(_shape) => RelayBody::Event(Box::new((**event).clone())),
             Err(_error) => {
                 tracing::warn!("lymaille hub: event not relayed (serialization failed)");
                 return;
@@ -662,7 +662,7 @@ impl Inner {
         }
         match &message.body {
             RelayBody::Event(event) => {
-                self.deliver(&message.session, Frame::Event(Arc::new(event.clone()), None));
+                self.deliver(&message.session, Frame::Event(Arc::new((**event).clone()), None));
             }
             RelayBody::Missed => {
                 if message.session == ALL_SESSIONS {
@@ -933,8 +933,10 @@ pub struct RelayMessage {
 /// Corps d'un message de relais.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum RelayBody {
-    /// Un événement à diffuser localement (sans audit ni re-relais).
-    Event(SessionEvent),
+    /// Un événement à diffuser localement (sans audit ni re-relais). Boxé : la variante amont
+    /// `Skill` fait dépasser le seuil de `large_enum_variant` (tâche 0.9.0 de ./hub.sdd) ; la forme
+    /// JSON est inchangée (serde traite `Box<T>` comme `T`).
+    Event(Box<SessionEvent>),
     /// Curseur du journal (lot 3 — sans journal, ignoré).
     Cursor(u64),
     /// Des événements ont pu être manqués pour cette session (`session = "*"` : toutes).

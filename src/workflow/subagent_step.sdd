@@ -65,7 +65,7 @@ Must:
       (sinon « agent is not a sub-agent ») et son `output_schema` présent (sinon « sub-agent has no output schema »).
     5. (amendement 2026-11-22, DEC-32) la définition ne porte plus de modules : l'ancien `check_grants(caller, definition.modules, …)` disparaît ; le droit se contrôle à l'étape 7 sur les dépendances des toolsets (`raw_admin_only_modules()` : source unique, ../lymaille/identity.sdd).
     6. Profil : `profiles().resolve_profile(<profil de la définition>, None)` ; **définition sans profil explicite** (amendement du 2026-11-13, issue #75) : profil = `LymailleHost::default_profile()` (même règle que ../lymaille/interactive/assemble.sdd) ; absence, `Ok(None)` ou panne → `StepError` **non retryable** (« no default profile configured ») ; provider : `providers().get_provider(<nom du profil>)` ; absents ou
-      taille de contexte inconnue → non retryable. Secret : `secrets.resolve(provider.auth)` si `auth` est défini (`SecretUnresolved` non
+      taille de contexte inconnue → non retryable. Secret : `secrets.resolve_for(provider.auth, sujet du run)` si `auth` est défini (`SecretUnresolved` non
       retryable) ; client d'inférence : `RigProvider::new(&RigConfig::new(address, api_key))` (`[?]`). Le secret est enregistré auprès du
       `Redactor` de la session (`[?]`) et n'en sort jamais.
     7. Toolsets (amendement DEC-27 : les rôles MCP de ces toolsets sont résolus par `resolve_role(deps.host, db, caller, <contexte>, <rôle>, <serveur lié>)` de ../lymaille/mcp_access.sdd sous le principal du

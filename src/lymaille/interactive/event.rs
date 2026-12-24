@@ -319,6 +319,35 @@ pub enum SessionEventKind {
         #[ts(type = "number")]
         after: u64,
     },
+    /// Un appel de l'outil `skill` (`EventKind::SkillCall`, `lymaille` 0.7.5, tâche #151) : la
+    /// forme réellement exécutée (`list`, `search` ou `load`), ses arguments et son résultat —
+    /// le texte rendu d'une liste ou d'une recherche, **rien** pour un chargement, ou le texte
+    /// d'une erreur. Tous les textes sont déjà masqués et bornés par `lymaille`, comme ceux
+    /// d'un `ScriptRecord`. Identique en direct (miroir de l'événement amont) et à la relecture
+    /// d'historique (`../http/routes.sdd`, qui y reconstruit l'agent).
+    Skill {
+        /// Agent qui a exécuté l'appel : **vide** pour un événement en direct (la variante
+        /// amont ne porte pas d'agent), nom de l'agent de la session à la relecture.
+        agent: String,
+        /// Forme réellement exécutée : `list`, `search` ou `load`.
+        form: String,
+        /// Texte de la recherche d'une forme `search`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+        /// Nom du skill d'une forme `load`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        /// Nom du document annexé d'une forme `load`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        document: Option<String>,
+        /// Texte rendu d'un appel `list` ou `search`. Absent pour un `load` et pour un appel
+        /// en échec.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<String>,
+        /// Texte de l'erreur d'un appel en échec.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
     /// Événement amont non reflété (`MemoryChanged`, `TargetOpened` et toute variante future) :
     /// le nom de variante tel que `lymaille` le sérialise, aucun contenu.
     Other {
@@ -471,10 +500,11 @@ where
     Ok(path)
 }
 
-/// Variante amont vers sa variante typée : les 21 variantes reflétées champ à champ (la moitié
-/// « détails » — script, MCP, inférence, dépassement, réponse, bail, run interrompu — est mappée
-/// par [`kind_of_suite`], scindée pour la limite de lignes du harnais), toute autre variante
-/// (connue ou future) en `Other { name }` — conversion infaillible, `Must` de ./event.sdd.
+/// Variante amont vers sa variante typée : les 22 variantes reflétées champ à champ (la moitié
+/// « détails » — script, MCP, inférence, dépassement, réponse, bail, run interrompu, skill —
+/// est mappée par [`kind_of_suite`], scindée pour la limite de lignes du harnais), toute autre
+/// variante (connue ou future) en `Other { name }` — conversion infaillible, `Must` de
+/// ./event.sdd.
 fn kind_of(kind: &EventKind) -> SessionEventKind {
     match kind {
         EventKind::TurnStarted { turn } => SessionEventKind::TurnStarted { turn: turn.get() },
@@ -563,8 +593,8 @@ fn kind_of(kind: &EventKind) -> SessionEventKind {
 /// du harnais (`clippy::too_many_lines`, pedantic en `deny` — convention de ce fichier, aucun
 /// `#[allow]`) : le résumé du record de script, l'appel MCP, la reconnexion MCP, le rejouage
 /// d'inférence, le dépassement de délai, la réponse coupée, la réponse vide, la perte du bail de
-/// tour, le run interrompu et le repli [`Other`](SessionEventKind::Other). Conversion
-/// infaillible, `Must` de ./event.sdd.
+/// tour, le run interrompu, l'appel de skill et le repli [`Other`](SessionEventKind::Other).
+/// Conversion infaillible, `Must` de ./event.sdd.
 fn kind_of_suite(kind: &EventKind) -> SessionEventKind {
     match kind {
         // Résumé du record de script : agent, durée, résultat déjà tronqué, troncature et
@@ -626,6 +656,27 @@ fn kind_of_suite(kind: &EventKind) -> SessionEventKind {
         EventKind::RunInterrupted { run, session } => SessionEventKind::RunInterrupted {
             run: run.as_str().to_owned(),
             session: session.as_str().to_owned(),
+        },
+        // Appel de l'outil `skill` (lymaille 0.7.5, tâche #151) : forme, arguments et
+        // résultat recopiés tels quels — déjà masqués et bornés par l'amont, comme ceux d'un
+        // script. La variante amont ne porte pas d'agent : valeur neutre en direct ; la
+        // relecture d'historique (`../http/routes.sdd`) reconstruit l'événement avec le nom
+        // de l'agent de la session.
+        EventKind::SkillCall {
+            form,
+            query,
+            name,
+            document,
+            result,
+            error,
+        } => SessionEventKind::Skill {
+            agent: String::new(),
+            form: form.clone(),
+            query: query.clone(),
+            name: name.clone(),
+            document: document.clone(),
+            result: result.clone(),
+            error: error.clone(),
         },
         other => SessionEventKind::Other {
             name: other_name(other),
@@ -2168,6 +2219,162 @@ pub(crate) mod tests {
             );
         }
         assert!(!kinds.contains("bigint"), "jamais de bigint : {kinds}");
+        std::fs::remove_dir_all(&dir).expect("le répertoire de test se nettoie");
+    }
+
+    /// Tâche #151 (2026-12-24, `lymaille` 0.7.5) : `EventKind::SkillCall` se miroite en la
+    /// variante typée `Skill` — `type` vaut `skill`, `agent` une valeur neutre (la variante
+    /// amont ne porte pas d'agent), les cinq optionnels absents sont omis du JSON ; jamais
+    /// `Other`. Le JSON se relit dans la même variante (identité direct / relecture).
+    #[test]
+    fn un_skill_call_search_est_miroite_sous_skill() {
+        let upstream = event(
+            "s1",
+            EventKind::SkillCall {
+                form: "search".to_owned(),
+                query: Some("sauvegarde".to_owned()),
+                name: None,
+                document: None,
+                result: Some("skills: deploy, backup".to_owned()),
+                error: None,
+            },
+        );
+        let mirrored = SessionEvent::from(&upstream);
+        assert!(
+            !matches!(mirrored.kind, SessionEventKind::Other { .. }),
+            "`SkillCall` est une variante typée, pas un `Other` : {:?}",
+            mirrored.kind
+        );
+        let value = serde_json::to_value(&mirrored).expect("un miroir sérialise");
+        assert_eq!(
+            value["kind"],
+            json!({
+                "type": "skill",
+                "agent": "",
+                "form": "search",
+                "query": "sauvegarde",
+                "result": "skills: deploy, backup"
+            }),
+            "le JSON du miroir est exactement celui du `SkillCall` amont : {value}"
+        );
+        let relu: SessionEventKind =
+            serde_json::from_value(value["kind"].clone()).expect("le JSON du skill se relit");
+        assert_eq!(relu, mirrored.kind, "la relecture rend la même variante");
+    }
+
+    /// Tâche #151 (2026-12-24, `lymaille` 0.7.5) : un `SkillCall` en échec porte `error` et
+    /// pas de `result` — les champs présents (`form`, `name`, `document`) sont recopiés, les
+    /// optionnels absents (`query`, `result`, et ici `error` présent) suivent la sérialisation
+    /// amont (`skip_serializing_if`).
+    #[test]
+    fn un_skill_call_en_echec_porte_une_erreur_sans_resultat() {
+        let upstream = event(
+            "s1",
+            EventKind::SkillCall {
+                form: "load".to_owned(),
+                query: None,
+                name: Some("deploy".to_owned()),
+                document: Some("runbook".to_owned()),
+                result: None,
+                error: Some("échec de chargement".to_owned()),
+            },
+        );
+        let mirrored = SessionEvent::from(&upstream);
+        assert!(
+            !matches!(mirrored.kind, SessionEventKind::Other { .. }),
+            "`SkillCall` est une variante typée, pas un `Other` : {:?}",
+            mirrored.kind
+        );
+        let value = serde_json::to_value(&mirrored).expect("un miroir sérialise");
+        assert_eq!(
+            value["kind"],
+            json!({
+                "type": "skill",
+                "agent": "",
+                "form": "load",
+                "name": "deploy",
+                "document": "runbook",
+                "error": "échec de chargement"
+            }),
+            "le JSON du miroir porte l'erreur sans résultat : {value}"
+        );
+    }
+
+    /// Tâche #151 (2026-12-24, `lymaille` 0.7.5) : un `SkillCall` de forme `list` sans aucun
+    /// optionnel ne sérialise que `type`, `agent` et `form` — les cinq optionnels absents sont
+    /// omis du JSON.
+    #[test]
+    fn un_skill_call_list_ne_porte_que_sa_forme_quand_tout_est_absent() {
+        let upstream = event(
+            "s1",
+            EventKind::SkillCall {
+                form: "list".to_owned(),
+                query: None,
+                name: None,
+                document: None,
+                result: None,
+                error: None,
+            },
+        );
+        let mirrored = SessionEvent::from(&upstream);
+        assert!(
+            !matches!(mirrored.kind, SessionEventKind::Other { .. }),
+            "`SkillCall` est une variante typée, pas un `Other` : {:?}",
+            mirrored.kind
+        );
+        let value = serde_json::to_value(&mirrored).expect("un miroir sérialise");
+        assert_eq!(
+            value["kind"],
+            json!({"type": "skill", "agent": "", "form": "list"}),
+            "les cinq optionnels absents sont omis du JSON : {value}"
+        );
+    }
+
+    /// Tâche #151 (2026-12-24, `lymaille` 0.7.5) : `KNOWN_EVENT_TYPES`
+    /// (`../http/routes/fix.rs`) porte le nom `skill` — tout type rendu par la route
+    /// d'historique reste un type connu.
+    #[test]
+    fn le_type_skill_figure_dans_la_liste_des_types_connus() {
+        let connus = crate::lymaille::http::routes::fix::KNOWN_EVENT_TYPES;
+        assert!(
+            connus.contains(&"skill"),
+            "`skill` figure dans `KNOWN_EVENT_TYPES` : {connus:?}"
+        );
+    }
+
+    /// Tâche #151 (2026-12-24, `lymaille` 0.7.5) : `SessionEventKind.ts` porte la variante
+    /// `skill` et ses champs (`form`, `query`, `name`, `document`, `result`, `error`) ; la
+    /// liste rendue d'`export_typescript` ne compte aucun fichier de plus
+    /// (`EXPECTED_EXPORTS` inchangée : la variante vit dans l'enum déjà exporté).
+    #[test]
+    fn lexport_type_couvre_la_variante_skill() {
+        let dir = scratch_dir("export-skill");
+        let written = export_typescript(&dir).expect("l'export réussit dans un répertoire créé");
+        let expected: Vec<std::path::PathBuf> = EXPECTED_EXPORTS.iter().map(|name| dir.join(name)).collect();
+        assert_eq!(
+            written, expected,
+            "la liste rendue n'a aucun fichier de plus que la liste attendue"
+        );
+        let kinds =
+            std::fs::read_to_string(dir.join("SessionEventKind.ts")).expect("SessionEventKind.ts est écrit");
+        assert!(
+            kinds.contains("\"type\": \"skill\""),
+            "la variante `skill` figure dans l'export : {kinds}"
+        );
+        for champ in [
+            "agent: string",
+            "form: string",
+            "query?: string | null",
+            "name?: string | null",
+            "document?: string | null",
+            "result?: string | null",
+            "error?: string | null",
+        ] {
+            assert!(
+                kinds.contains(champ),
+                "le champ `{champ}` de la variante `skill` est typé dans l'export : {kinds}"
+            );
+        }
         std::fs::remove_dir_all(&dir).expect("le répertoire de test se nettoie");
     }
 }

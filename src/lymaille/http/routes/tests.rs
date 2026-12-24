@@ -858,6 +858,308 @@ async fn l_option_ne_livre_que_rhai_pad_et_refuse_une_valeur_invalide() {
     );
 }
 
+// ── Tâches #151/#152 (2026-12-24, `lymaille` 0.7.5) : `outcome` du `Script` relu et
+//    événements `Skill` reconstruits ─────────────────────────────────────────
+
+/// Fixture des tâches #151/#152 : un tour portant trois appels `skill` — une liste
+/// (arguments vides), un chargement (`name`) et une recherche (`query`) — chacun suivi de son
+/// `Message::ToolResult` portant un `outcome` (durée, sans erreur). Les contenus portent un
+/// secret connu du `Redactor` pour l'assertion d'expurgation.
+fn session_skill() -> ::lymaille::SessionState {
+    state_history_fixture(
+        "s-skill",
+        json!([
+            { "role": "user", "content": "bonjour" },
+            {
+                "role": "assistant",
+                "content": "",
+                "reasoning": null,
+                "tool_calls": [
+                    { "id": "call-l", "name": "skill", "arguments": {} },
+                    { "id": "call-c", "name": "skill", "arguments": { "name": "deploy" } },
+                    { "id": "call-r", "name": "skill", "arguments": { "query": "sauvegarde" } }
+                ]
+            },
+            {
+                "role": "tool_result",
+                "call_id": "call-l",
+                "tool": "skill",
+                "content": "skills: deploy SECRET-CONNU-DU-REDACTEUR",
+                "original_chars": null,
+                "outcome": { "duration_ms": 12 }
+            },
+            {
+                "role": "tool_result",
+                "call_id": "call-c",
+                "tool": "skill",
+                "content": "corps du skill SECRET-CONNU-DU-REDACTEUR",
+                "original_chars": null,
+                "outcome": { "duration_ms": 5 }
+            },
+            {
+                "role": "tool_result",
+                "call_id": "call-r",
+                "tool": "skill",
+                "content": "deploy SECRET-CONNU-DU-REDACTEUR",
+                "original_chars": null,
+                "outcome": { "duration_ms": 7 }
+            },
+            { "role": "assistant", "content": "reponse", "reasoning": null, "tool_calls": [] }
+        ]),
+    )
+}
+
+/// Le rendu exact attendu de la fixture `session_skill` avec `?scripts=true` et un `Redactor`
+/// portant le secret déclaré : chaque appel `skill` est suivi de l'événement `Skill` reconstruit
+/// — `result` pour la liste et la recherche, **rien** pour le chargement — masqué ; `agent` est
+/// celui de la session.
+fn skill_rendu_attendu() -> serde_json::Value {
+    json!([
+        {
+            "session": "s-skill",
+            "at": state_at_rfc3339(),
+            "kind": { "type": "user_message", "turn": 1, "text": "bonjour" }
+        },
+        {
+            "session": "s-skill",
+            "at": state_at_rfc3339(),
+            "kind": {
+                "type": "tool_call_summary",
+                "turn": 1,
+                "tool": "skill",
+                "call_id": "call-l",
+                "has_result": true
+            }
+        },
+        {
+            "session": "s-skill",
+            "at": state_at_rfc3339(),
+            "kind": {
+                "type": "skill",
+                "agent": "dev",
+                "form": "list",
+                "result": "skills: deploy *redacted secret*"
+            }
+        },
+        {
+            "session": "s-skill",
+            "at": state_at_rfc3339(),
+            "kind": {
+                "type": "tool_call_summary",
+                "turn": 1,
+                "tool": "skill",
+                "call_id": "call-c",
+                "has_result": true
+            }
+        },
+        {
+            "session": "s-skill",
+            "at": state_at_rfc3339(),
+            "kind": {
+                "type": "skill",
+                "agent": "dev",
+                "form": "load",
+                "name": "deploy"
+            }
+        },
+        {
+            "session": "s-skill",
+            "at": state_at_rfc3339(),
+            "kind": {
+                "type": "tool_call_summary",
+                "turn": 1,
+                "tool": "skill",
+                "call_id": "call-r",
+                "has_result": true
+            }
+        },
+        {
+            "session": "s-skill",
+            "at": state_at_rfc3339(),
+            "kind": {
+                "type": "skill",
+                "agent": "dev",
+                "form": "search",
+                "query": "sauvegarde",
+                "result": "deploy *redacted secret*"
+            }
+        },
+        {
+            "session": "s-skill",
+            "at": state_at_rfc3339(),
+            "kind": {
+                "type": "turn_ended",
+                "turn": 1,
+                "outcome": "valid",
+                "response": "reponse"
+            }
+        }
+    ])
+}
+
+/// Tâches #151/#152 (2026-12-24) : avec `?scripts=true`, chaque appel `skill` persisté est
+/// suivi d'un événement `Skill` reconstruit des arguments de l'appel et de son résultat —
+/// `result` pour une liste ou une recherche, **rien** pour un chargement — masqué et borné
+/// comme un script ; `agent` est celui de la session. Au niveau HTTP, la session persistée
+/// (avec ses `outcome`) sert les mêmes événements via `GET …/history?scripts=true`.
+#[tokio::test(flavor = "multi_thread")]
+async fn l_option_scripts_true_rend_un_skill_apres_chaque_appel_skill() {
+    let state = session_skill();
+    let mut redactor = ::lymaille::Redactor::new();
+    redactor
+        .add_secret("SECRET-CONNU-DU-REDACTEUR")
+        .expect("le secret de fixture est assez long");
+    let rendu = super::render_history_scripts(&state, &redactor, effective_default());
+    let json = serde_json::to_value(rendu).expect("le rendu sérialise");
+    assert_eq!(
+        json,
+        skill_rendu_attendu(),
+        "chaque appel skill est suivi du skill relu, expurgé ; un chargement ne rend aucun résultat"
+    );
+
+    let (db, _hub, manager) = setup().await;
+    persister_chez_alice(&db, &state).await;
+    let alice = token_for(&db, "alice").await;
+    let (status, body) = serve_json(
+        app(manager, db),
+        get_json(
+            "/api/v1/lymaille/conversations/s-skill/history?scripts=true",
+            &alice,
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "l'historique avec l'option se relit : {body}"
+    );
+    let events = body["events"].as_array().expect("evenements en tableau");
+    let types: Vec<&str> = events
+        .iter()
+        .map(|event| event["kind"]["type"].as_str().expect("kind.type present"))
+        .collect();
+    assert_eq!(
+        types,
+        vec![
+            "user_message",
+            "tool_call_summary",
+            "skill",
+            "tool_call_summary",
+            "skill",
+            "tool_call_summary",
+            "skill",
+            "turn_ended"
+        ],
+        "l'option rend un skill apres chaque appel skill, outcome compris : {events:?}"
+    );
+}
+
+/// Tâches #151/#152 (2026-12-24) : le `Script` relu porte `duration_ms` et `error` tirés de
+/// l'`outcome` du `Message::ToolResult` ; absent (états antérieurs), il reste `0` et `None`,
+/// comme avant. Un échec porte l'erreur masquée de l'`outcome`.
+#[test]
+fn le_script_relu_porte_la_duree_et_l_erreur_de_l_outcome() {
+    let state = state_history_fixture(
+        "s-outcome",
+        json!([
+            { "role": "user", "content": "bonjour" },
+            {
+                "role": "assistant",
+                "content": "",
+                "reasoning": null,
+                "tool_calls": [
+                    { "id": "call-ok", "name": "rhai_pad", "arguments": { "script": "1 + 1" } },
+                    { "id": "call-ko", "name": "rhai_pad", "arguments": { "script": "boom()" } }
+                ]
+            },
+            {
+                "role": "tool_result",
+                "call_id": "call-ok",
+                "tool": "rhai_pad",
+                "content": "2",
+                "original_chars": null,
+                "outcome": { "duration_ms": 42 }
+            },
+            {
+                "role": "tool_result",
+                "call_id": "call-ko",
+                "tool": "rhai_pad",
+                "content": "runtime error: boom",
+                "original_chars": null,
+                "outcome": { "duration_ms": 7, "error": "runtime error: boom" }
+            },
+            { "role": "assistant", "content": "reponse", "reasoning": null, "tool_calls": [] }
+        ]),
+    );
+    let rendu = super::render_history_scripts(&state, &::lymaille::Redactor::new(), effective_default());
+    let json = serde_json::to_value(rendu).expect("le rendu sérialise");
+    let evenements = json.as_array().expect("un tableau d'événements");
+    let scripts: Vec<&serde_json::Value> = evenements
+        .iter()
+        .filter(|event| event["kind"]["type"] == json!("script"))
+        .collect();
+    assert_eq!(
+        scripts.len(),
+        2,
+        "les deux appels rhai_pad rendent un script : {json}"
+    );
+    assert_eq!(
+        scripts[0]["kind"]["duration_ms"],
+        json!(42),
+        "la durée vient de l'outcome : {}",
+        scripts[0]
+    );
+    assert!(
+        scripts[0]["kind"]["error"].is_null(),
+        "sans erreur dans l'outcome, `error` reste null : {}",
+        scripts[0]
+    );
+    assert_eq!(
+        scripts[1]["kind"]["duration_ms"],
+        json!(7),
+        "la durée vient de l'outcome : {}",
+        scripts[1]
+    );
+    assert_eq!(
+        scripts[1]["kind"]["error"],
+        json!("runtime error: boom"),
+        "l'erreur vient de l'outcome : {}",
+        scripts[1]
+    );
+}
+
+/// Tâches #151/#152 (2026-12-24) : sans l'option, le rendu reste strictement celui d'avant —
+/// la même fixture `skill` ne rend aucun événement `skill` (les trois appels restent de
+/// simples `tool_call_summary`). Le chemin sans option est `history_events`, qui ferme
+/// `render_history` sur un redacteur sans secret : le rendu mapping est le chemin lui-même.
+#[test]
+fn sans_l_option_aucun_skill_n_est_rendu() {
+    let state = session_skill();
+    let json = serde_json::to_value(super::render_history(
+        &state,
+        &::lymaille::Redactor::new(),
+        effective_default(),
+    ))
+    .expect("le rendu sérialise");
+    let types: Vec<&str> = json
+        .as_array()
+        .expect("un tableau d'événements")
+        .iter()
+        .map(|event| event["kind"]["type"].as_str().expect("kind.type present"))
+        .collect();
+    assert_eq!(
+        types,
+        vec![
+            "user_message",
+            "tool_call_summary",
+            "tool_call_summary",
+            "tool_call_summary",
+            "turn_ended"
+        ],
+        "sans l'option, aucun skill n'est rendu : {types:?}"
+    );
+}
+
 /// Scenario « l'historique rend le raisonnement avant la réponse » (tâche « Raisonnement
 /// dans l'historique », 2026-12-23) : un message d'assistant persisté portant un raisonnement
 /// et un texte rend, au niveau du mapping, un `reasoning_delta` du même tour **avant** le

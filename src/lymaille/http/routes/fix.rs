@@ -85,6 +85,7 @@ pub const KNOWN_EVENT_TYPES: &[&str] = &[
     "turn_stats",
     "context_usage",
     "context_compacted",
+    "skill",
     "other",
     "host",
 ];
