@@ -4346,7 +4346,7 @@ dependencies = [
  "cookie",
  "feed-rs",
  "futures",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "hex",
  "hmac 0.13.0",
  "http",
