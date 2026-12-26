@@ -240,6 +240,27 @@ impl MatrixClient {
         if own.is_empty() {
             return Err(MatrixError::NotLoggedIn);
         }
+        // Amendement 2026-12-26 (issue #155) : après les tâches d'initialisation E2EE, le
+        // premier tour de la boucle avertit si les clés privées de cross-signing ne sont pas
+        // toutes présentes (code `MRD-MATRIX-019`, sans clé ni jeton) ; aucun échec de bootstrap
+        // n'est bloquant, le client reste utilisable.
+        self.inner
+            .client
+            .encryption()
+            .wait_for_e2ee_initialization_tasks()
+            .await;
+        let cross_signing_complete = self
+            .inner
+            .client
+            .encryption()
+            .cross_signing_status()
+            .await
+            .is_some_and(|status| status.is_complete());
+        if !cross_signing_complete {
+            tracing::warn!(
+                "MRD-MATRIX-019 : clés privées de cross-signing absentes ou incomplètes : le bot ne peut pas signer son appareil (vérification croisée indisponible)"
+            );
+        }
         let attempt = AtomicU32::new(0);
         loop {
             // Amendement 2026-12-14 (issue #131) : le signal de clés à usage unique déjà

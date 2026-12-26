@@ -223,7 +223,7 @@ Must not:
     privées dans le store scellé, la publie et signe l'appareil du bot. Une identité déjà publiée n'est JAMAIS remplacée. Idempotent aux redémarrages.
     Aucun échec n'est bloquant : serveur qui exige une authentification interactive, réseau, identité existante dont le store n'a pas les clés — le client
     reste utilisable. Après les tâches d'initialisation (`wait_for_e2ee_initialization_tasks`), ./sync.rs, au premier tour de sa boucle, journalise
-    `tracing::warn!` avec le code `MRD-MATRIX-017` si les clés privées de cross-signing ne sont pas toutes présentes (sans clé ni jeton).
+    `tracing::warn!` avec le code `MRD-MATRIX-019` si les clés privées de cross-signing ne sont pas toutes présentes (sans clé ni jeton).
 
 Depends on:
   ./config.rs, ./error.rs, ./session.rs, ./device_code.rs, ./store/mod.rs, ./sync.rs (type `MatrixMessage`),
