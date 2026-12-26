@@ -248,6 +248,33 @@ mod tests {
         std::fs::remove_dir_all(&dir).expect("le répertoire de test se nettoie");
     }
 
+    /// Amendement 2026-12-26 (issue #156, ./export.sdd) : `RunRequest.ts` écrit la forme à plat
+    /// `{ dashboard: number, widget: string, [param: string]: string | number }` — l'intersection
+    /// produite par `flatten` (`{ … } & { … }`) refuse tout littéral sous `tsc --strict`.
+    #[cfg(feature = "lymaille")]
+    #[test]
+    fn scenario_run_request_ecrit_sa_forme_a_plat() {
+        let dir = scratch_dir("run-request-forme");
+        let written = export_typescript(&dir).expect("l'export réussit");
+        let path = dir.join("RunRequest.ts");
+        assert!(
+            written.contains(&path) && path.is_file(),
+            "RunRequest.ts est écrit : {written:?}"
+        );
+        let text = std::fs::read_to_string(&path).expect("RunRequest.ts se relit");
+        assert!(
+            text.contains(
+                "export type RunRequest = { dashboard: number, widget: string, [param: string]: string | number };"
+            ),
+            "RunRequest est écrit en forme à plat, pas en intersection : {text}"
+        );
+        assert!(
+            !text.contains("refresh") && !text.contains('&'),
+            "ni `refresh` ni intersection dans la forme publiée : {text}"
+        );
+        std::fs::remove_dir_all(&dir).expect("le répertoire de test se nettoie");
+    }
+
     /// Scenario « un répertoire impossible rend une erreur typée » : `dir` est un fichier
     /// ordinaire, `ExportFailed` (`026`), sans chemin hors de `dir` dans le message.
     #[test]

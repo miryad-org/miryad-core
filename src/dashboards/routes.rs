@@ -141,8 +141,12 @@ async fn resolve_handler(
 /// widget visés, la demande de rafraîchissement du cache, puis les paramètres de la requête.
 /// Aucun script, aucun contexte, aucun écran ni aucune identité n'entre par la requête
 /// (`Must not`) : un champ inattendu atterrit dans `params`, jamais sur le fil de l'exécution.
+/// L'export TypeScript (./export.sdd, issue #156) écrit la forme à plat
+/// `{ dashboard: number, widget: string, [param: string]: string | number }` : l'intersection
+/// produite par `flatten` refuse tout littéral sous `tsc --strict`.
 #[cfg(feature = "lymaille")]
 #[derive(Clone, Debug, Deserialize, TS)]
+#[ts(type = "{ dashboard: number, widget: string, [param: string]: string | number }")]
 pub struct RunRequest {
     /// Identifiant du tableau de bord visé — la ligne est relue bornée à l'appelant.
     pub dashboard: i32,
