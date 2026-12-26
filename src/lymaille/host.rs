@@ -151,6 +151,28 @@ pub trait LymailleHost: Send + Sync {
     ) -> Result<Option<String>, HostError> {
         Ok(None)
     }
+
+    /// Dit si CE principal (`caller`) peut ouvrir une session de l'agent `agent` sur le
+    /// contexte `context` alors que `allowed_agents` du type ne le nomme pas (amendement du
+    /// 2026-12-26, agents personnels — ./host.sdd) : un agent choisi par l'utilisateur à la
+    /// place de l'agent du catalogue. Elle n'élargit ni la nature ni la visibilité de l'agent :
+    /// les autres contrôles de l'ouverture restent (./interactive/manager.sdd, le
+    /// consommateur). Défaut : `Ok(false)` — aucun agent accordé, le refus actuel de
+    /// l'ouverture.
+    ///
+    /// # Errors
+    ///
+    /// `HostError` si la résolution d'hôte échoue — erreur sans contenu, cf.
+    /// [`LymailleHost::resolve_mcp`] ; le consommateur en fait un échec fermé (le refus
+    /// actuel), sans texte de l'hôte.
+    async fn allows_agent(
+        &self,
+        _context: &str,
+        _agent: &str,
+        _caller: &CallerPrincipal,
+    ) -> Result<bool, HostError> {
+        Ok(false)
+    }
 }
 
 /// Requête de [`LymailleHost::resolve_mcp`] : l'identifiant du contexte de la session et le rôle
@@ -702,5 +724,64 @@ mod tests {
         let erreur = HostError;
         assert_eq!(format!("{erreur}"), "host resolution failed");
         assert_eq!(format!("{erreur:?}"), "HostError");
+    }
+
+    /// `Scenario` « l'hôte n'ajoute aucun agent par défaut » (amendement du 2026-12-26,
+    /// ./host.sdd) : un hôte qui n'implémente pas `allows_agent` rend `Ok(false)` — aucun agent
+    /// personnel accordé par défaut ; la méthode est bien une méthode à défaut du trait.
+    #[tokio::test]
+    async fn un_hote_n_ajoute_aucun_agent_par_defaut() {
+        struct EmptyHost;
+        #[async_trait]
+        impl LymailleHost for EmptyHost {}
+
+        let host: SharedHost = Arc::new(EmptyHost);
+        let accorde = host
+            .allows_agent("c1", "perso", &caller())
+            .await
+            .expect("le défaut de allows_agent ne peut pas échouer");
+        assert!(!accorde, "aucun agent accordé par défaut");
+    }
+
+    /// `Scenario` de la tâche « Amendement 2026-12-26 » (moitié « hôte qui accorde ») : l'hôte
+    /// qui implémente `allows_agent` dit si CE principal peut ouvrir une session de cet agent
+    /// sur ce contexte — l'accord traverse pour l'appelant et le contexte désignés, `false`
+    /// ailleurs.
+    #[tokio::test]
+    async fn un_hote_accorde_un_agent_personnel() {
+        struct HoteAccorde;
+        #[async_trait]
+        impl LymailleHost for HoteAccorde {
+            async fn allows_agent(
+                &self,
+                context: &str,
+                agent: &str,
+                caller: &CallerPrincipal,
+            ) -> Result<bool, HostError> {
+                Ok(context == "c1" && agent == "perso" && caller.subject == "alice")
+            }
+        }
+
+        let host: SharedHost = Arc::new(HoteAccorde);
+        let alice = CallerPrincipal {
+            user_id: 1,
+            subject: "alice".to_string(),
+            is_admin: false,
+        };
+        let accorde = host
+            .allows_agent("c1", "perso", &alice)
+            .await
+            .expect("l'hôte répond sans panne");
+        assert!(accorde, "l'hôte accorde l'agent personnel à alice");
+        let refuse = host
+            .allows_agent("c1", "autre", &alice)
+            .await
+            .expect("l'hôte répond sans panne");
+        assert!(!refuse, "un autre agent n'est pas accordé");
+        let ailleurs = host
+            .allows_agent("c2", "perso", &alice)
+            .await
+            .expect("l'hôte répond sans panne");
+        assert!(!ailleurs, "un autre contexte n'est pas accordé");
     }
 }
