@@ -6,9 +6,10 @@
 //! `add_embedding_columns` pose les sept colonnes de la crate, la fonction plpgsql de péremption
 //! et le déclencheur `BEFORE UPDATE` sur les colonnes sources ; `drop_embedding_columns` les
 //! défait, dans l'ordre inverse, sans jamais toucher à l'extension `vector`. Le rattrapage
-//! (Amendement 2026-12-26, `FR-10`) ajoute `vector_available` — l'extension est-elle installée
-//! ou créable par le rôle courant ? — et `ensure_embedding_columns`, idempotent : pose les
-//! colonnes si `vector` est disponible, rend `false` proprement sinon.
+//! (Amendement 2026-12-26, `FR-10`) ajoute `vector_available` — l'extension est-elle installée,
+//! proposée par le serveur (`pg_available_extensions`) et créable par le rôle courant ? — et
+//! `ensure_embedding_columns`, idempotent : pose les colonnes si `vector` est disponible, rend
+//! `false` proprement sinon.
 //!
 //! Les types et fonctions de `pgvector` ne sont pas qualifiés : le schéma de l'extension doit
 //! être dans le `search_path` de la connexion appelante, et la création de `vector` par
@@ -200,17 +201,19 @@ pub async fn drop_embedding_columns<C: ConnectionTrait>(db: &C, table: &str) -> 
 // ── Rattrapage (Amendement 2026-12-26, `FR-10`) ────────────────────────────────────────
 
 /// L'extension `vector` est-elle disponible (`./migration.sdd`, `Exposes`) : vraie si elle
-/// est installée, ou créée à l'instant parce que le rôle courant est super-utilisateur ;
-/// fausse sinon — **sans qu'aucune instruction en échec ne soit laissée derrière** : un rôle
-/// ordinaire ne tente aucune création, seul un super-utilisateur émet `CREATE EXTENSION`, si
-/// bien que la transaction de l'appelant reste utilisable.
+/// est installée, ou créée à l'instant parce que le serveur la propose
+/// (`pg_available_extensions`) et que le rôle courant est super-utilisateur ; fausse sinon —
+/// **sans qu'aucune instruction en échec ne soit laissée derrière** : une extension que le
+/// serveur ne propose pas rend `false` sans `CREATE EXTENSION`, quel que soit le rôle ; un
+/// rôle ordinaire ne tente aucune création, seul un super-utilisateur émet
+/// `CREATE EXTENSION`, si bien que la transaction de l'appelant reste utilisable.
 ///
 /// # Errors
 ///
 /// [`DbErr::Custom`] portant `MRD-EMBEDDING-004` si la base n'est pas PostgreSQL (sans
-/// requête) ou si une sonde du catalogue échoue. Si le rôle est super-utilisateur et que
-/// `CREATE EXTENSION` échoue malgré tout (extension absente du serveur), le `DbErr` de la
-/// base est propagé.
+/// requête) ou si une sonde du catalogue échoue. Si le serveur propose `vector`, que le rôle
+/// est super-utilisateur et que `CREATE EXTENSION` échoue malgré tout, le `DbErr` de la base
+/// est propagé.
 pub async fn vector_available<C: ConnectionTrait>(db: &C) -> Result<bool, DbErr> {
     // Base non PostgreSQL : 004, sans requête (`Must`).
     if db.get_database_backend() != DbBackend::Postgres {
@@ -228,7 +231,21 @@ pub async fn vector_available<C: ConnectionTrait>(db: &C) -> Result<bool, DbErr>
     if installee {
         return Ok(true);
     }
-    // 2. Seul un super-utilisateur peut créer `vector` (`DEC-2`) : pour tout autre rôle,
+    // 2. Le serveur la propose-t-il ? Une extension que le serveur ne propose pas ne sera
+    // créée par personne, quel que soit le rôle (`Exposes`, Amendement 2026-12-26) : `false`
+    // propre, sans `CREATE EXTENSION` ni sonde de rôle.
+    let proposee = db
+        .query_one_raw(Statement::from_string(
+            db.get_database_backend(),
+            "SELECT 1 FROM pg_available_extensions WHERE name = 'vector'".to_owned(),
+        ))
+        .await
+        .map_err(|_| custom(&EmbeddingError::ExtensionUnavailable))?
+        .is_some();
+    if !proposee {
+        return Ok(false);
+    }
+    // 3. Seul un super-utilisateur peut créer `vector` (`DEC-2`) : pour tout autre rôle,
     // aucune instruction qui pourrait échouer n'est émise — le `false` propre préserve la
     // transaction de l'appelant.
     let superuser = db
@@ -242,16 +259,17 @@ pub async fn vector_available<C: ConnectionTrait>(db: &C) -> Result<bool, DbErr>
     if !superuser {
         return Ok(false);
     }
-    // 3. Super-utilisateur : création à l'instant.
+    // 4. Super-utilisateur : création à l'instant.
     db.execute_unprepared("CREATE EXTENSION IF NOT EXISTS vector")
         .await?;
     Ok(true)
 }
 
 /// Rattrapage idempotent (`./migration.sdd`, `Exposes`, Amendement 2026-12-26, `FR-10`) :
-/// rend `false` si `vector` est indisponible — non installée et non créable par le rôle
-/// courant, ou installée hors du `search_path` — sans rien poser ; sinon pose les sept
-/// colonnes, la fonction et le déclencheur si la table ne les a pas encore, et rend `true`.
+/// rend `false` si `vector` est indisponible — non installée, non proposée par le serveur ou
+/// non créable par le rôle courant, ou installée hors du `search_path` — sans rien poser ;
+/// sinon pose les sept colonnes, la fonction et le déclencheur si la table ne les a pas encore,
+/// et rend `true`.
 /// Le second appel ne refait rien : `add_embedding_columns` n'est pas idempotent, la sonde
 /// des colonnes l'empêche.
 ///
@@ -343,9 +361,13 @@ pub(crate) async fn colonnes_crate_posees<C: ConnectionTrait>(db: &C, table: &st
 mod tests {
     use super::add_embedding_columns;
     use super::drop_embedding_columns;
+    use super::vector_available;
     use sea_orm::DbBackend;
     use sea_orm::DbErr;
     use sea_orm::MockDatabase;
+    use sea_orm::Transaction;
+    use sea_orm::sea_query::Value;
+    use std::collections::BTreeMap;
 
     /// Scenario « un nom invalide n'atteint pas la base » : les deux helpers, appelés sur un
     /// `MockDatabase` PostgreSQL sans attente avec une table hostile, une colonne hostile puis
@@ -412,6 +434,54 @@ mod tests {
         db.close()
             .await
             .expect("la fermeture de la connexion SQLite réussit");
+    }
+
+    /// Scenario « extension absente du serveur » (Amendement 2026-12-26, validation 0.10.0,
+    /// B2) : un PostgreSQL où `vector` n'est ni installée (`pg_extension`) ni listée par
+    /// `pg_available_extensions`. Le `Given` cite le rôle super-utilisateur — celui qui émet
+    /// `CREATE EXTENSION` — mais sur une extension que le serveur ne propose, `false` vaut
+    /// quel que soit le rôle : la sonde de disponibilité passe avant toute sonde de rôle et
+    /// avant toute création. Le journal prouve les **deux sondes** (`pg_extension` puis
+    /// `pg_available_extensions`) et l'absence de `CREATE EXTENSION` comme de `pg_roles`.
+    #[tokio::test]
+    async fn scenario_extension_absente_du_serveur() {
+        // Deux résultats vides : `vector` absente de `pg_extension` et de
+        // `pg_available_extensions`.
+        let vides: Vec<Vec<BTreeMap<String, Value>>> = vec![Vec::new(), Vec::new()];
+        let db = MockDatabase::new(DbBackend::Postgres)
+            .append_query_results(vides)
+            .into_connection();
+        match vector_available(&db).await {
+            Ok(false) => {}
+            other => panic!("Ok(false) attendu pour une extension absente du serveur, rendu : {other:?}"),
+        }
+        let enonces: Vec<String> = db
+            .into_transaction_log()
+            .iter()
+            .flat_map(Transaction::statements)
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            enonces.len(),
+            2,
+            "deux sondes seulement, journal vérifié : {enonces:?}"
+        );
+        assert!(
+            enonces[0].contains("FROM pg_extension"),
+            "première sonde : pg_extension : {enonces:?}"
+        );
+        assert!(
+            enonces[1].contains("FROM pg_available_extensions") && enonces[1].contains("name = 'vector'"),
+            "seconde sonde : pg_available_extensions sur `vector` : {enonces:?}"
+        );
+        assert!(
+            !enonces.iter().any(|sql| sql.contains("CREATE EXTENSION")),
+            "aucun CREATE EXTENSION ne part : {enonces:?}"
+        );
+        assert!(
+            !enonces.iter().any(|sql| sql.contains("pg_roles")),
+            "le rôle n'est même pas sondé, la disponibilité précède : {enonces:?}"
+        );
     }
 
     /// Tests exigeant PostgreSQL : convention de `./test_support.sdd`, chaque test son propre
