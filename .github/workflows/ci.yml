@@ -245,6 +245,7 @@ jobs:
           --health-retries 12
     env:
       MIRYAD_TEST_PG_URL: postgres://miryad:miryad@localhost:5432/miryad
+      MIRYAD_TEST_PG_NOVECTOR_URL: postgres://novector:novector@localhost:5432/miryad_novector
     steps:
       - uses: actions/checkout@v7
 
@@ -260,6 +261,13 @@ jobs:
         # amendement 2026-11-29).
         shell: bash
         run: psql "$MIRYAD_TEST_PG_URL" -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION IF NOT EXISTS vector'
+
+      - name: Créer la base sans vector, propriété d'un rôle ordinaire
+        # Le rattrapage sans pgvector (embedding FR-10) exige un rôle qui ne peut pas créer l'extension.
+        shell: bash
+        run: |
+          psql "$MIRYAD_TEST_PG_URL" -v ON_ERROR_STOP=1 -c "CREATE ROLE novector LOGIN PASSWORD 'novector'"
+          psql "$MIRYAD_TEST_PG_URL" -v ON_ERROR_STOP=1 -c "CREATE DATABASE miryad_novector OWNER novector TEMPLATE template0"
 
       - name: "Tests PostgreSQL sur le banc (liste dans e2e/pg-tests.sh)"
         # Aucun test exigeant Restate, podman ou un homeserver Matrix n'y est sélectionné.

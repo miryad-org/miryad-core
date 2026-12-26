@@ -3,6 +3,22 @@
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/). L'API reste
 instable avant `1.0` : un changement de version mineure peut être cassant.
 
+## [0.10.0] — 2026-12-26
+
+Embedding sans `pgvector` et modèle remplaçable à chaud, cross-signing du bot Matrix, agents personnels, routes de tableaux de bord.
+
+### Ruptures
+
+- **`embedding_reconcile_binding`** ne prend plus le service et rend toujours une liaison : le step est déclaré même sans fournisseur.
+- **`DashboardsError`** gagne `ScreenRefused` (`MRD-DASHBOARDS-030`) et `ContextRefused` (`031`).
+
+### Ajouts
+
+- **Embedding** : une base sans l'extension `vector` migre et démarre ; `ensure_vector_schema` pose les colonnes une fois l'extension installée ; `EmbeddingService::set_provider` et `pending`.
+- **#155** : le bot crée son identité de cross-signing et signe son appareil, sans jamais remplacer une identité existante (`MRD-MATRIX-019` si ses clés manquent).
+- **#156** : `dashboard_routes` et `dashboard_widget_routes`, montées par l'hôte ; `WidgetService::execute_in`.
+- `LymailleHost::allows_agent` : l'hôte peut accorder un agent personnel à l'ouverture d'une session.
+
 ## [0.9.0] — 2026-12-24
 
 Skills visibles, inspection en session de configuration, jeton d'inférence par utilisateur, connexion OIDC plus robuste.
