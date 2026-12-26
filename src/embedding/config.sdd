@@ -26,7 +26,7 @@ Must:
   `with_provider` : `model_id` non vide et de 256 octets au plus, sinon `InvalidConfig("model_id")` ; `dimensions` dans `1..=16_000`, sinon `InvalidConfig("dimensions")`.
   `with_limits` : `batch_size` dans `1..=1_000`, `max_batches_per_run` dans `1..=1_000`, `lease_secs` dans `60..=86_400`, `retry_base_secs` au moins 1, `retry_max_secs` au moins égal à la base, `query_timeout_secs` dans `1..=300` ; sinon `InvalidConfig` nommant le champ.
   Une table déjà enregistrée : `InvalidDeclaration("table_registered")`.
-  Documenter pour l'hôte : sans fournisseur la crate est inerte (recherche dégradée, aucune tâche) ; un service se construit entièrement avant d'être cloné vers les surfaces ; la base est celle où les migrations ont posé les colonnes.
+  Documenter pour l'hôte : sans fournisseur la crate est inerte (recherche dégradée ; la tâche de fond est déclarée et ne fait rien, ./step.sdd) ; un service se construit entièrement avant d'être cloné vers les surfaces ; la base est celle où les migrations ont posé les colonnes.
   `Debug` : tables, identifiant du modèle ou absence de fournisseur, bornes ; ni base ni fournisseur.
 
 Must not:

@@ -8,9 +8,11 @@
 //!
 //! - enregistrer le step dans le `StepRegistry` de l'application :
 //!   `registry.register(EmbeddingReconcileStep::new(service))?` — kind `"embedding_reconcile"` ;
-//! - déclarer la liaison éventuelle par `TriggersConfig::with_internal(embedding_reconcile_binding(
-//!   &service, 300)?)` : sans fournisseur le constructeur rend `None` et l'hôte ne pose rien ;
-//!   avec, son DAG d'un step `reconcile` est lancé à chaque tir, toujours sous le sujet réservé ;
+//! - déclarer la liaison par `TriggersConfig::with_internal(embedding_reconcile_binding(300)?)` :
+//!   son DAG d'un step `reconcile` est lancé à chaque tir, toujours sous le sujet réservé. La
+//!   liaison est déclarée au montage **même sans fournisseur** (amendement 2026-12-26, DSD
+//!   `FR-11`) : sans fournisseur, un run ne fait aucune requête de réservation et réussit ; un
+//!   `set_provider` ultérieur suffit — le step lit le fournisseur courant à chaque run ;
 //! - un run dure au plus `max_batches_per_run` lots par table : c'est à l'hôte de dimensionner
 //!   ses timeouts de run en conséquence.
 //!
@@ -98,21 +100,18 @@ impl MiryadWorkflowStep for EmbeddingReconcileStep {
     }
 }
 
-/// Construit la liaison interne `embedding-reconcile` (`./step.sdd`, `Exposes`) : `Ok(None)` sans
-/// fournisseur — la crate est inerte ; sinon un réveil tous les `interval_secs` secondes sur un
-/// DAG d'un step `reconcile` du kind [`KIND`], sans dépendance, `config` objet vide, sans
-/// condition. À poser sur la configuration des déclencheurs par `TriggersConfig::with_internal`
-/// (`../triggers/config.sdd`).
+/// Construit la liaison interne `embedding-reconcile` (`./step.sdd`, `Exposes`) : un réveil tous
+/// les `interval_secs` secondes sur un DAG d'un step `reconcile` du kind [`KIND`], sans
+/// dépendance, `config` objet vide, sans condition. Déclarée au montage **même sans fournisseur**
+/// (amendement 2026-12-26, DSD `FR-11`) : sans fournisseur, un run ne fait aucune requête de
+/// réservation et réussit, et un `set_provider` ultérieur suffit. À poser sur la configuration des
+/// déclencheurs par `TriggersConfig::with_internal` (`../triggers/config.sdd`).
 ///
 /// # Errors
 ///
 /// [`TriggersError::InvalidRegistration`] (`MRD-TRIGGERS-006`) si `interval_secs` sort des bornes
-/// contractuelles `MIN_INTERVAL_SECS`..=`MAX_INTERVAL_SECS` (`../triggers/model.sdd`) — vérifié
-/// **même sans fournisseur**.
-pub fn embedding_reconcile_binding(
-    service: &EmbeddingService,
-    interval_secs: i64,
-) -> Result<Option<InternalBinding>, TriggersError> {
+/// contractuelles `MIN_INTERVAL_SECS`..=`MAX_INTERVAL_SECS` (`../triggers/model.sdd`).
+pub fn embedding_reconcile_binding(interval_secs: i64) -> Result<InternalBinding, TriggersError> {
     let dag = DagSteps(vec![StepDefinition {
         id: "reconcile".to_string(),
         depends_on: Vec::new(),
@@ -123,14 +122,7 @@ pub fn embedding_reconcile_binding(
         exports: BTreeMap::new(),
         on_failure: OnFailure::default(),
     }]);
-    // L'intervalle est validé **même sans fournisseur** (`./step.sdd`, `Must`) : le
-    // constructeur d'`InternalBinding` vérifie nom et bornes avant toute décision.
-    let liaison = InternalBinding::new(LIAISON, interval_secs, dag)?;
-    if service.has_provider() {
-        Ok(Some(liaison))
-    } else {
-        Ok(None)
-    }
+    InternalBinding::new(LIAISON, interval_secs, dag)
 }
 
 #[cfg(test)]
@@ -261,14 +253,20 @@ mod tests {
 
     // ── Scenario « le step rend le rapport » ──────────────────────────────────────────
 
-    /// Service sans fournisseur, run de `trigger` `SYSTEM_SUBJECT` : le résultat JSON porte
-    /// les six compteurs du rapport, tous à zéro (`reconcile` sans fournisseur ne query
-    /// jamais — ../reconcile.sdd, `Must`).
+    /// Service sans fournisseur mais avec une cible enregistrée, run de `trigger`
+    /// `SYSTEM_SUBJECT` : le résultat JSON porte les six compteurs du rapport, tous à zéro, et
+    /// **aucune requête de réservation** n'atteint la base (amendement 2026-12-26, `FR-11` :
+    /// sans fournisseur, une exécution ne fait aucune requête et réussit — `reconcile` sans
+    /// fournisseur ne query jamais, ../reconcile.sdd, `Must`).
     #[tokio::test]
     async fn scenario_le_step_rend_le_rapport() {
-        let step = EmbeddingReconcileStep::new(
-            EmbeddingService::new(base_pg()).expect("la base PostgreSQL fictive se monte"),
-        );
+        let db = base_pg();
+        let temoin = db.clone();
+        let service = EmbeddingService::new(db)
+            .expect("la base PostgreSQL fictive se monte")
+            .register::<notes::Entity>()
+            .expect("la table s'enregistre");
+        let step = EmbeddingReconcileStep::new(service);
         let run = run_info(Some(SYSTEM_SUBJECT));
         let sortie = step
             .run(&run, serde_json::json!({}), HashMap::new())
@@ -281,6 +279,10 @@ mod tests {
                 "le JSON porte le compteur {cle} à zéro : {sortie}"
             );
         }
+        assert!(
+            temoin.into_transaction_log().is_empty(),
+            "sans fournisseur, aucune requête de réservation : le journal doit être vide"
+        );
     }
 
     // ── Scenario « une panne de base se retente sans détail » ─────────────────────────
@@ -317,31 +319,16 @@ mod tests {
         );
     }
 
-    // ── Scenario « la liaison suit le fournisseur » ───────────────────────────────────
+    // ── Scenario « la liaison est déclarée même sans fournisseur » ─────────────────────
 
-    /// Sans fournisseur à 300 s : `None`. Avec fournisseur à 300 s : la liaison
-    /// `embedding-reconcile`, DAG d'un step `reconcile` de kind `embedding_reconcile`, sans
-    /// dépendance, `config` objet vide, sans condition. À 5 s, **dans les deux cas** :
-    /// sous `MIN_INTERVAL_SECS` (10), `InvalidRegistration` — l'intervalle est validé même
-    /// sans fournisseur.
+    /// Amendement 2026-12-26 (`FR-11`) : la liaison est déclarée au montage **même sans
+    /// fournisseur** — le constructeur ne consulte aucun service ; un `set_provider` ultérieur
+    /// suffit. Son DAG est un step `reconcile` de kind `embedding_reconcile`, sans dépendance,
+    /// `config` objet vide, sans condition. À 5 s : sous `MIN_INTERVAL_SECS` (10),
+    /// `InvalidRegistration`.
     #[test]
-    fn scenario_la_liaison_suit_le_fournisseur() {
-        let sans = EmbeddingService::new(base_pg()).expect("la base PostgreSQL fictive se monte");
-        let avec = sans
-            .clone()
-            .with_provider(Arc::new(ScriptedProvider::nouveau("m1", 4)))
-            .expect("le fournisseur se monte");
-
-        assert!(
-            embedding_reconcile_binding(&sans, 300)
-                .expect("300 s est dans les bornes de l'intervalle")
-                .is_none(),
-            "sans fournisseur, aucune liaison n'est produite"
-        );
-
-        let liaison = embedding_reconcile_binding(&avec, 300)
-            .expect("300 s est dans les bornes de l'intervalle")
-            .expect("avec fournisseur, la liaison est rendue");
+    fn scenario_la_liaison_est_declaree_meme_sans_fournisseur() {
+        let liaison = embedding_reconcile_binding(300).expect("300 s est dans les bornes de l'intervalle");
         assert_eq!(liaison.name(), "embedding-reconcile", "le nom de la liaison");
         assert_eq!(liaison.interval_secs(), 300);
         let DagSteps(steps) = liaison.dag();
@@ -357,12 +344,10 @@ mod tests {
         );
         assert!(etape.when.is_none(), "sans condition");
 
-        for (service, etiquette) in [(&sans, "sans fournisseur"), (&avec, "avec fournisseur")] {
-            let refus = embedding_reconcile_binding(service, 5);
-            assert!(
-                matches!(refus, Err(TriggersError::InvalidRegistration)),
-                "5 s est sous la borne inférieure (10 s) {etiquette} : {refus:?}"
-            );
-        }
+        let refus = embedding_reconcile_binding(5);
+        assert!(
+            matches!(refus, Err(TriggersError::InvalidRegistration)),
+            "5 s est sous la borne inférieure (10 s) : {refus:?}"
+        );
     }
 }

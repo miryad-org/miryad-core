@@ -32,7 +32,7 @@ Permettre à toute ressource `MiryadResource` de déclarer un champ texte vector
     - **Source:** user instruction, 2026-11-24 (colonne sur la table, gérée par la crate) ; user instruction, 2026-11-29 (déclencheur, recherche exacte)
     - **Verified by:** `AC-2`, `AC-10`
 
-- **FR-3 - MUST:** La crate expose son propre port d'embedding, utilisable en objet dynamique, que l'application fournit au **montage** (comme `UpstreamModules`, `miryad-core/lymaille#DEC-34`), jamais par une méthode de `LymailleHost`. Quand `lymaille` est activée, la crate offre un adaptateur depuis `lymaille::Embedder` (`DEC-5`). Sans fournisseur, la feature est inerte : la recherche répond par la dégradation de `FR-6`, aucune tâche de fond ne démarre.
+- **FR-3 - MUST:** La crate expose son propre port d'embedding, utilisable en objet dynamique, que l'application fournit au **montage** (comme `UpstreamModules`, `miryad-core/lymaille#DEC-34`), jamais par une méthode de `LymailleHost`. Quand `lymaille` est activée, la crate offre un adaptateur depuis `lymaille::Embedder` (`DEC-5`). Sans fournisseur, la feature est inerte : la recherche répond par la dégradation de `FR-6`, la tâche de fond est déclarée mais ne fait rien (`FR-11`).
     - **Source:** user instruction, 2026-11-24 (fourniture au montage) ; user instruction, 2026-11-29 (port propre et adaptateur)
     - **Verified by:** `AC-3`
 
@@ -182,7 +182,7 @@ Permettre à toute ressource `MiryadResource` de déclarer un champ texte vector
 
 - **AC-1:** Une ressource sans déclaration d'embedding ne reçoit ni colonne ni tâche ; une ressource déclarée voit son texte lu par la méthode du trait.
 - **AC-2:** Le helper de migration ajoute colonnes et déclencheur sur une table existante, sans index vectoriel, et la chaîne `down` les retire (contre un PostgreSQL + `pgvector` réel).
-- **AC-3:** Sans `Embedder` fourni, aucune tâche ne démarre et la recherche répond avec `degraded` ; avec un `Embedder`, la tâche démarre.
+- **AC-3:** Sans `Embedder` fourni, la tâche ne réserve rien et la recherche répond avec `degraded` ; avec un `Embedder`, la tâche vectorise.
 - **AC-4:** Une écriture réussit avec un `Embedder` en erreur ; la ligne reçoit son vecteur après rétablissement, sans intervention.
 - **AC-5:** Le changement de modèle ou de dimension du fournisseur réindexe toutes les lignes sans migration ; pendant la réindexation la recherche ne compare que des vecteurs du modèle courant ; deux réplicas ne réservent jamais la même ligne simultanément.
 - **AC-6:** Un utilisateur ne retrouve jamais par recherche sémantique une ligne qu'il ne peut pas lire ; REST, MCP et le module des agents rendent le même résultat ; un fournisseur en erreur donne une réponse `degraded`.
