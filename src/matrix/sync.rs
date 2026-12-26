@@ -12,6 +12,7 @@ use std::time::Duration;
 use matrix_sdk::config::{SyncSettings, SyncToken};
 use matrix_sdk::deserialized_responses::EncryptionInfo;
 use matrix_sdk::event_handler::EventHandlerDropGuard;
+use matrix_sdk::ruma::api::client::keys::get_keys;
 use matrix_sdk::ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent;
 use matrix_sdk::ruma::events::room::member::{MembershipState, StrippedRoomMemberEvent};
 use matrix_sdk::ruma::events::room::message::{
@@ -261,6 +262,11 @@ impl MatrixClient {
                 "MRD-MATRIX-019 : clés privées de cross-signing absentes ou incomplètes : le bot ne peut pas signer son appareil (vérification croisée indisponible)"
             );
         }
+        // Amendement 2026-12-26 (validation 0.10.0, B4) : envoi raté — le store garde l'identité
+        // avant sa publication et `matrix-sdk` ne la renvoie plus ; si les clés privées sont
+        // complètes et que le serveur ne connaît aucune clé maîtresse du compte, republier
+        // l'identité locale. L'helper revérifie la complétude : aucun appel dans le cas contraire.
+        self.republish_failed_cross_signing_upload().await;
         let attempt = AtomicU32::new(0);
         loop {
             // Amendement 2026-12-14 (issue #131) : le signal de clés à usage unique déjà
@@ -288,6 +294,47 @@ impl MatrixClient {
             let _handlers = self.register_handlers(&handler, &own);
             // Étape 4 : boucle. Rend Ok(()) seulement quand le bail est perdu.
             self.sync_while_leased(&attempt).await?;
+        }
+    }
+
+    /// Amendement 2026-12-26 (validation 0.10.0, B4) : republication d'un envoi raté. Le store
+    /// garde l'identité de cross-signing avant sa publication et `matrix-sdk` ne la renvoie plus —
+    /// son « si besoin » (`bootstrap_cross_signing_if_needed`, joué à la restauration par
+    /// `auto_enable_cross_signing`) regarde le store local, où l'identité est déjà présente. Après
+    /// les tâches d'initialisation, si les clés privées sont complètes et que `keys/query` sur son
+    /// propre compte répond **sans** clé maîtresse, `bootstrap_cross_signing(None)` republie
+    /// l'identité locale (`keys/device_signing/upload` puis `keys/signatures/upload`). Jamais si le
+    /// serveur connaît une clé maîtresse ni si la requête échoue ; aucun échec n'est bloquant, le
+    /// client reste utilisable.
+    pub(crate) async fn republish_failed_cross_signing_upload(&self) {
+        let client = &self.inner.client;
+        let complete = client
+            .encryption()
+            .cross_signing_status()
+            .await
+            .is_some_and(|status| status.is_complete());
+        if !complete {
+            return;
+        }
+        let Some(user_id) = client.user_id() else {
+            return;
+        };
+        // `keys/query` sur son propre compte (liste de devices vide : tous les appareils) ; une
+        // panne de la requête ne déclenche jamais la republication.
+        let mut request = get_keys::v3::Request::new();
+        request.device_keys.insert(user_id.to_owned(), Vec::new());
+        let response = match client.send(request).await {
+            Ok(response) => response,
+            Err(err) => {
+                tracing::warn!(error = %err, "keys/query en échec : republication du cross-signing sautée");
+                return;
+            }
+        };
+        if !response.master_keys.is_empty() {
+            return;
+        }
+        if let Err(err) = client.encryption().bootstrap_cross_signing(None).await {
+            tracing::warn!(error = %err, "republication du cross-signing en échec : le client reste utilisable");
         }
     }
 

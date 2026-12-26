@@ -120,6 +120,11 @@ struct FakeState {
     /// Armé par [`FakeHomeserver::fail_device_signing_upload`] : `keys/device_signing/upload`
     /// répond `401` (authentification interactive).
     fail_device_signing: bool,
+    /// Armé par [`FakeHomeserver::fail_first_device_signing_upload`] : le **premier**
+    /// `keys/device_signing/upload` répond `401` (authentification interactive), l'armement est
+    /// consommé par ce premier envoi ; les envois suivants sont acceptés (amendement 2026-12-26,
+    /// validation 0.10.0, B4).
+    fail_first_device_signing: bool,
     next_room: u64,
     next_event: u64,
 }
@@ -315,6 +320,15 @@ impl FakeHomeserver {
     /// refus.
     pub fn fail_device_signing_upload(&self) {
         self.lock().fail_device_signing = true;
+    }
+
+    /// Armme le refus du **premier** `keys/device_signing/upload` seulement : il répond `401`
+    /// (authentification interactive), l'armement est consommé par ce premier envoi ; les envois
+    /// suivants sont acceptés — « un serveur qui refuse le premier envoi, puis les accepte »
+    /// (amendement 2026-12-26, validation 0.10.0, B4). L'endpoint est enregistré avant le refus,
+    /// comme [`FakeHomeserver::fail_device_signing_upload`].
+    pub fn fail_first_device_signing_upload(&self) {
+        self.lock().fail_first_device_signing = true;
     }
 
     /// Salons servis par le faux, dans l'ordre de création.
@@ -516,10 +530,14 @@ fn route(request: &RawRequest, state: &Arc<Mutex<FakeState>>) -> (u16, &'static 
 /// `POST /keys/device_signing/upload` : enregistre l'endpoint et retient l'identité reçue — le
 /// faux la « publie » et `keys/query` la rend ensuite au compte (amendement 2026-12-26, issue
 /// #155). Armé par [`FakeHomeserver::fail_device_signing_upload`], répond `401` (authentification
-/// interactive).
+/// interactive) ; l'armement `fail_first_device_signing` ne refuse que le premier envoi
+/// (amendement 2026-12-26, validation 0.10.0, B4).
 fn device_signing_upload(state: &mut FakeState, body: &[u8]) -> (u16, &'static str, String) {
     state.key_uploads.push("keys/device_signing/upload".to_owned());
-    if state.fail_device_signing {
+    // Refus : armement persistant, ou armement du premier envoi seulement — consommé par ce
+    // envoi (`std::mem::replace` ; le court-circuit de `||` préserve l'armement persistant).
+    let refuse = state.fail_device_signing || std::mem::replace(&mut state.fail_first_device_signing, false);
+    if refuse {
         return (
             401,
             "Unauthorized",

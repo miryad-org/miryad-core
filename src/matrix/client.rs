@@ -2874,4 +2874,58 @@ mod tests {
             .expect("un envoi réussit");
         assert_eq!(hs.sent().len(), 1, "le message est reçu par le faux");
     }
+
+    // Scenario: un envoi raté est retenté au démarrage suivant (validation 0.10.0,
+    // B4) — un serveur qui refuse le premier `keys/device_signing/upload` (401),
+    // puis les accepte. Le store garde l'identité avant sa publication et le SDK ne
+    // la renvoie plus (son « si besoin » regarde le store local, où l'identité est
+    // déjà présente) : au démarrage suivant, la republication de ./sync.rs interroge
+    // `keys/query` sur son propre compte et, sans clé maîtresse, republie l'identité
+    // locale — `keys/device_signing/upload` puis `keys/signatures/upload`.
+    #[tokio::test]
+    async fn failed_upload_is_republished_on_next_start() {
+        let hs = testing::FakeHomeserver::start()
+            .await
+            .expect("le faux homeserver écoute sur un port local libre");
+        hs.fail_first_device_signing_upload();
+        let db = fresh_db().await;
+        let config = MatrixConfig::new(hs.base_url(), "passphrase-155", "pod-155");
+        // Premier démarrage : l'identité de cross-signing est créée et gardée
+        // dans le store, puis son téléversement est refusé (401) — aucune signature
+        // d'appareil ne l'ensuit, le serveur ne connaît aucune identité.
+        let first = MatrixClient::import_session(db.clone(), config.clone(), hs.session())
+            .await
+            .expect("premier import_session contre le faux homeserver");
+        wait_e2ee_init(&first).await;
+        assert_eq!(
+            hs.key_uploads(),
+            ["keys/device_signing/upload".to_owned()],
+            "seul le téléversement refusé, aucune signature d'appareil : {:?}",
+            hs.key_uploads()
+        );
+        drop(first);
+        // Second démarrage sur le même store : le SDK ne retente pas l'envoi raté
+        // lui-même ; la republication de ./sync.rs republie l'identité locale.
+        let second = MatrixClient::import_session(db, config, hs.session())
+            .await
+            .expect("second import_session sur le même store");
+        wait_e2ee_init(&second).await;
+        assert_eq!(
+            hs.key_uploads(),
+            ["keys/device_signing/upload".to_owned()],
+            "le SDK ne retente pas l'envoi raté lui-même : {:?}",
+            hs.key_uploads()
+        );
+        second.republish_failed_cross_signing_upload().await;
+        assert_eq!(
+            hs.key_uploads(),
+            [
+                "keys/device_signing/upload".to_owned(),
+                "keys/device_signing/upload".to_owned(),
+                "keys/signatures/upload".to_owned(),
+            ],
+            "la republication renvoie l'identité locale, puis les signatures de l'appareil : {:?}",
+            hs.key_uploads()
+        );
+    }
 }
