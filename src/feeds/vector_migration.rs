@@ -5,15 +5,18 @@
 //!
 //! Sur base **non PostgreSQL**, `up` et `down` ne font rien et réussissent : la liste centrale
 //! reste applicable à une base SQLite (tests de la crate, DSD `embedding` `OI-4`). Sur
-//! PostgreSQL, `up` pose les sept colonnes et le déclencheur sur `title`, `summary` et `content`,
-//! `down` les défait ; une extension `vector` indisponible fait échouer `up` par
-//! `MRD-EMBEDDING-004` (`../embedding/migration.rs`).
+//! PostgreSQL, `up` pose les sept colonnes et le déclencheur sur `title`, `summary` et `content`
+//! par `ensure_embedding_columns` (Amendement 2026-12-26, `FR-10`) : une extension `vector`
+//! indisponible ne fait pas échouer `up` — la migration est enregistrée sans colonnes, et
+//! `ensure_vector_schema` de `/src/migration/mod.rs` les pose plus tard ; `down` ne retire les
+//! colonnes que si elles existent.
 //!
 //! L'enregistrement dans la liste centrale de `/src/migration/mod.rs` est la case V3.
 
 use sea_orm::ConnectionTrait;
 use sea_orm::DbBackend;
 use sea_orm::DbErr;
+use sea_orm::Statement;
 use sea_orm_migration::prelude::*;
 
 /// Nom de migration `SeaORM` (`./vector_migration.sdd` `Must`), explicite : le
@@ -41,28 +44,55 @@ impl MigrationName for Migration {
 impl MigrationTrait for Migration {
     /// Sur base non PostgreSQL, ne fait rien et réussit (`Must`) : la liste centrale reste
     /// applicable à une base SQLite. Sur PostgreSQL, rend la table vectorisable par le helper
-    /// d'`embedding`, sur les trois colonnes sources littérales du contrat (DSD `DEC-12`).
+    /// `ensure_embedding_columns` d'`embedding` (Amendement 2026-12-26, `FR-10`), sur les trois
+    /// colonnes sources littérales du contrat (DSD `DEC-12`) : une extension indisponible ne
+    /// fait pas échouer `up` — la migration est enregistrée sans colonnes, et
+    /// `ensure_vector_schema` de `/src/migration/mod.rs` les pose plus tard.
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         if manager.get_connection().get_database_backend() != DbBackend::Postgres {
             return Ok(());
         }
-        crate::embedding::migration::add_embedding_columns(
+        crate::embedding::migration::ensure_embedding_columns(
             manager.get_connection(),
             "miryad_feeds_entries",
             &["title", "summary", "content"],
         )
         .await
+        .map(|_| ())
     }
 
     /// Symétrique d'`up` : ne fait rien et réussit hors PostgreSQL ; sur PostgreSQL, défait
-    /// déclencheur, fonction et les sept colonnes (`../embedding/migration.rs`).
+    /// déclencheur, fonction et les sept colonnes (`../embedding/migration.rs`) — mais seulement
+    /// si les colonnes existent (Amendement 2026-12-26, `FR-10`) : `up` a pu être enregistré
+    /// sans colonnes quand l'extension était indisponible.
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        if manager.get_connection().get_database_backend() != DbBackend::Postgres {
+        let db = manager.get_connection();
+        if db.get_database_backend() != DbBackend::Postgres {
             return Ok(());
         }
-        crate::embedding::migration::drop_embedding_columns(manager.get_connection(), "miryad_feeds_entries")
-            .await
+        if !colonnes_embedding_posees(db).await? {
+            return Ok(());
+        }
+        crate::embedding::migration::drop_embedding_columns(db, "miryad_feeds_entries").await
     }
+}
+
+/// Les sept colonnes de la crate sont-elles déjà posées sur `miryad_feeds_entries` ? Sonde SQL
+/// brute du catalogue (`pg_attribute`, table résolue par le `search_path` courant) —
+/// `SchemaManager::has_column` n'est pas utilisable en build consommateur : la feature
+/// `sqlx-postgres` de `sea-orm-migration` n'est activée que par les dev-dependencies de cette
+/// crate (commentaire de `Cargo.toml`).
+async fn colonnes_embedding_posees<C: ConnectionTrait>(db: &C) -> Result<bool, DbErr> {
+    let row = db
+        .query_one_raw(Statement::from_string(
+            db.get_database_backend(),
+            "SELECT 1 AS presente FROM pg_attribute \
+             WHERE attrelid = to_regclass('miryad_feeds_entries') AND attname = 'embedding' \
+               AND NOT attisdropped"
+                .to_owned(),
+        ))
+        .await?;
+    Ok(row.is_some())
 }
 
 #[cfg(test)]
@@ -178,7 +208,9 @@ mod tests {
     /// `MIRYAD_TEST_PG_URL=… cargo test --all-features -- --ignored banc_pg`.
     mod banc_pg {
         use crate::embedding::test_support::pg_db;
+        use sea_orm::ConnectOptions;
         use sea_orm::ConnectionTrait;
+        use sea_orm::Database;
         use sea_orm::DatabaseConnection;
         use sea_orm::Statement;
         use sea_orm_migration::prelude::*;
@@ -331,6 +363,109 @@ mod tests {
                 "les sept colonnes sont parties"
             );
             assert!(!declencheur_present(&db).await, "le déclencheur est parti");
+        }
+
+        /// Versions inscrites au tracking dédié (`seaql_migrations_miryad_core`), en ordre
+        /// croissant — la sonde du `up` du migrateur central sur la base sans extension.
+        async fn versions_tracking(db: &DatabaseConnection) -> Vec<String> {
+            let rows = db
+                .query_all_raw(Statement::from_string(
+                    db.get_database_backend(),
+                    "SELECT version FROM seaql_migrations_miryad_core ORDER BY version ASC".to_owned(),
+                ))
+                .await
+                .expect("la sonde du tracking dédié réussit");
+            rows.iter()
+                .map(|row| {
+                    row.try_get::<String>("", "version")
+                        .expect("version est une chaîne")
+                })
+                .collect()
+        }
+
+        /// Connexion au banc SANS l'extension `vector` (`MIRYAD_TEST_PG_NOVECTOR_URL`), schéma
+        /// jetable, `search_path` « &lt;schéma&gt;,public » (patron de `etape_sans_extension` de
+        /// `../../embedding/migration.rs`). Prémise vérifiée : l'extension `vector` n'y est pas
+        /// installée. Aucun message d'échec ne contient d'URL (elles portent un mot de passe) :
+        /// l'URL sans extension prolonge l'URL du banc (même hôte, `miryad_novector` contre
+        /// `miryad`) — on remplace la plus longue d'abord, puis la plus courte, pour qu'aucun
+        /// fragment de mot de passe ne survive.
+        async fn base_sans_extension() -> DatabaseConnection {
+            let novector_url = std::env::var("MIRYAD_TEST_PG_NOVECTOR_URL")
+                .expect("MIRYAD_TEST_PG_NOVECTOR_URL posée pour ce test");
+            let scrub = {
+                let novector = novector_url.clone();
+                let banc =
+                    std::env::var("MIRYAD_TEST_PG_URL").expect("MIRYAD_TEST_PG_URL posée pour ce test");
+                move |text: &str| {
+                    text.replace(novector.as_str(), "<url>")
+                        .replace(banc.as_str(), "<url>")
+                }
+            };
+            let boot = Database::connect(novector_url.as_str())
+                .await
+                .unwrap_or_else(|err| {
+                    panic!("connexion d'amorçage impossible : {}", scrub(&err.to_string()))
+                });
+            let schema = crate::test_pg::fresh_schema(&boot)
+                .await
+                .unwrap_or_else(|err| panic!("création du schéma impossible : {}", scrub(&err.to_string())));
+            boot.close().await.unwrap_or_else(|err| {
+                panic!("fermeture de l'amorçage impossible : {}", scrub(&err.to_string()))
+            });
+            let mut opts = ConnectOptions::new(novector_url);
+            opts.set_schema_search_path(format!("{schema},public"));
+            let db = Database::connect(opts).await.unwrap_or_else(|err| {
+                panic!(
+                    "pool sur la base sans extension impossible : {}",
+                    scrub(&err.to_string())
+                )
+            });
+            // Prémise : cette base ne porte pas l'extension `vector`.
+            let extension = db
+                .query_one_raw(Statement::from_string(
+                    db.get_database_backend(),
+                    "SELECT extname FROM pg_extension WHERE extname = 'vector'".to_owned(),
+                ))
+                .await
+                .expect("la sonde pg_extension réussit");
+            assert!(
+                extension.is_none(),
+                "la base MIRYAD_TEST_PG_NOVECTOR_URL ne doit pas porter l'extension vector"
+            );
+            db
+        }
+
+        /// Scenario (Amendement 2026-12-26, `FR-10`) — base du banc SANS `vector`, rôle
+        /// ordinaire : le migrateur central réussit, la migration de vectorisation est
+        /// enregistrée au tracking dédié sans qu'aucune colonne de la crate ne soit posée, et
+        /// son `down` ne retire rien.
+        #[tokio::test]
+        #[ignore = "exige PostgreSQL (MIRYAD_TEST_PG_URL et MIRYAD_TEST_PG_NOVECTOR_URL)"]
+        async fn le_migrateur_central_reussit_sur_une_base_sans_vector() {
+            let db = base_sans_extension().await;
+            crate::migration::Migrator::up(&db, None)
+                .await
+                .expect("le migrateur central réussit sur une base sans l'extension vector");
+            assert!(
+                versions_tracking(&db)
+                    .await
+                    .contains(&"m20261130_000001_add_feed_entry_embedding".to_string()),
+                "la migration de vectorisation est enregistrée au tracking dédié"
+            );
+            assert!(
+                colonnes_crate(&db).await.is_empty(),
+                "aucune colonne de la crate n'est posée sans l'extension"
+            );
+            let manager = SchemaManager::new(&db);
+            super::super::Migration
+                .down(&manager)
+                .await
+                .expect("down réussit sur une base sans l'extension vector");
+            assert!(
+                colonnes_crate(&db).await.is_empty(),
+                "le down ne retire rien : aucune colonne n'apparaît ni ne disparaît"
+            );
         }
     }
 }

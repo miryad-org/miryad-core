@@ -145,6 +145,52 @@ impl sea_orm_migration::MigratorTrait for Migrator {
     }
 }
 
+/// Rattrapage du schéma vectoriel (`./mod.sdd`, Amendement 2026-12-26, DSD
+/// `miryad-core/embedding` `FR-10`) : appelle `ensure_embedding_columns` pour chaque table
+/// vectorisée de la crate selon les features actives — `miryad_feeds_entries` sous `feeds`,
+/// `miryad_lymaille_memories` sous `lymaille` — et rend `true` quand tout est posé, `false`
+/// quand l'extension `vector` est indisponible (non installée et non créable par le rôle
+/// courant). Idempotente : un second appel ne refait rien. L'hôte l'appelle après
+/// `Migrator::up` — et l'appelle aussi pour ses propres tables.
+///
+/// Base non PostgreSQL : `false` sans requête — les migrations vectorielles sont des no-op hors
+/// PostgreSQL et la recherche exige PostgreSQL ; l'hôte démarre dégradé (`FR-10`).
+///
+/// # Errors
+///
+/// [`sea_orm::DbErr`] propagé par les sondes du catalogue et par la pose déléguée à
+/// [`crate::embedding::migration::ensure_embedding_columns`] (`../embedding/migration.rs`).
+// Amendement 2026-12-26 (`FR-10`, ./mod.sdd) : signature `async` imposée par le contrat ; le lint ne vise que le graphe `embedding` seul, sans table vectorisée à assurer.
+#[cfg(feature = "embedding")]
+#[allow(clippy::unused_async)]
+pub async fn ensure_vector_schema<C: sea_orm::ConnectionTrait>(db: &C) -> Result<bool, sea_orm::DbErr> {
+    // Hors PostgreSQL : false sans requête — la recherche exige PostgreSQL, l'hôte démarre
+    // dégradé (`FR-10`) ; les migrations vectorielles sont des no-op hors PostgreSQL.
+    if db.get_database_backend() != sea_orm::DbBackend::Postgres {
+        return Ok(false);
+    }
+    // Les deux jeux de colonnes sont sondés et posés indépendamment : `false` quand l'un au
+    // moins manque (extension indisponible), `true` quand tout est posé. Les gardes de feature
+    // rendent `true` la table absente du graphe — un graphe sans table vectorisée n'a rien à
+    // assurer.
+    #[cfg(feature = "feeds")]
+    let entries = crate::embedding::migration::ensure_embedding_columns(
+        db,
+        "miryad_feeds_entries",
+        &["title", "summary", "content"],
+    )
+    .await?;
+    #[cfg(not(feature = "feeds"))]
+    let entries = true;
+    #[cfg(feature = "lymaille")]
+    let memories =
+        crate::embedding::migration::ensure_embedding_columns(db, "miryad_lymaille_memories", &["memory"])
+            .await?;
+    #[cfg(not(feature = "lymaille"))]
+    let memories = true;
+    Ok(entries && memories)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1515,5 +1561,286 @@ mod tests {
         Migrator::up(&db, None)
             .await
             .expect("miryad-core migrator remains idempotent alongside an app migrator");
+    }
+
+    /// Scenario (Amendement 2026-12-26, `FR-10`, volet hors PostgreSQL) : `ensure_vector_schema`
+    /// sur une base SQLite rend `false` — la recherche exige PostgreSQL, l'hôte démarre
+    /// dégradé ; aucune requête n'est émise, la base est inchangée.
+    #[cfg(feature = "embedding")]
+    #[tokio::test]
+    async fn ensure_vector_schema_sur_sqlite_rend_faux() {
+        let db = fresh_db().await;
+        assert!(
+            !ensure_vector_schema(&db)
+                .await
+                .expect("ensure_vector_schema réussit hors PostgreSQL"),
+            "false sur une base non PostgreSQL : la recherche exige PostgreSQL"
+        );
+    }
+
+    /// Tests exigeant PostgreSQL (amendement 2026-12-26, `FR-10`) : convention des bancs des
+    /// modules vectoriels, chaque test son propre schéma, filtre `banc_pg`, `#[ignore]` sans
+    /// banc. Bancs : `MIRYAD_TEST_PG_URL` (base portant l'extension `vector`) et
+    /// `MIRYAD_TEST_PG_NOVECTOR_URL` (base sans, rôle ordinaire).
+    #[cfg(all(feature = "embedding", feature = "feeds", feature = "lymaille"))]
+    mod banc_pg {
+        use crate::embedding::migration::drop_embedding_columns;
+        use crate::embedding::test_support::pg_db;
+        use sea_orm::ConnectOptions;
+        use sea_orm::ConnectionTrait;
+        use sea_orm::Database;
+        use sea_orm::DatabaseConnection;
+        use sea_orm::Statement;
+        use sea_orm_migration::MigratorTrait as _;
+
+        /// Table des entrées de flux (`../feeds/vector_migration.rs`).
+        const ENTRIES_TABLE: &str = "miryad_feeds_entries";
+        /// Table des Memory (`../lymaille/store/vector_migration.rs`).
+        const MEMORIES_TABLE: &str = "miryad_lymaille_memories";
+
+        /// Combien des sept colonnes de la crate sont posées sur `table` (table résolue par le
+        /// `search_path` courant, sonde `pg_attribute` — patron des sondes de
+        /// `../../embedding/migration.rs`).
+        async fn colonnes_crate(db: &DatabaseConnection, table: &str) -> i64 {
+            let row = db
+                .query_one_raw(Statement::from_string(
+                    db.get_database_backend(),
+                    format!(
+                        "SELECT count(*) AS presentes FROM pg_attribute \
+                         WHERE attrelid = to_regclass('{table}') \
+                           AND attname IN ('embedding', 'embedding_model', 'embedded_at', \
+                                           'embedding_revision', 'embedding_stale', 'embedding_attempts', \
+                                           'embedding_claimed_until') \
+                           AND NOT attisdropped"
+                    ),
+                ))
+                .await
+                .expect("la sonde pg_attribute réussit")
+                .expect("la sonde rend une ligne");
+            row.try_get::<i64>("", "presentes")
+                .expect("presentes est un entier")
+        }
+
+        /// Le déclencheur `miryad_embedding_<table>` existe-t-il sur la table du schéma courant ?
+        /// (filtre `current_schema()`, patron des bancs de `../../embedding/migration.rs`).
+        async fn declencheur_present(db: &DatabaseConnection, table: &str) -> bool {
+            db.query_one_raw(Statement::from_string(
+                db.get_database_backend(),
+                format!(
+                    "SELECT tg.tgname FROM pg_trigger tg \
+                     JOIN pg_class c ON c.oid = tg.tgrelid \
+                     JOIN pg_namespace n ON n.oid = c.relnamespace \
+                     WHERE n.nspname = current_schema() AND tg.tgname = 'miryad_embedding_{table}' \
+                     AND NOT tg.tgisinternal"
+                ),
+            ))
+            .await
+            .expect("la sonde pg_trigger réussit")
+            .is_some()
+        }
+
+        /// Connexion au banc SANS l'extension `vector` (`MIRYAD_TEST_PG_NOVECTOR_URL`), schéma
+        /// jetable, `search_path` « &lt;schéma&gt;,public » (patron de `etape_sans_extension` de
+        /// `../../embedding/migration.rs`). Prémise vérifiée : l'extension `vector` n'y est pas
+        /// installée. Aucun message d'échec ne contient d'URL (elles portent un mot de passe) :
+        /// l'URL sans extension prolonge l'URL du banc (même hôte, `miryad_novector` contre
+        /// `miryad`) — on remplace la plus longue d'abord, puis la plus courte, pour qu'aucun
+        /// fragment de mot de passe ne survive.
+        async fn base_sans_extension() -> DatabaseConnection {
+            let novector_url = std::env::var("MIRYAD_TEST_PG_NOVECTOR_URL")
+                .expect("MIRYAD_TEST_PG_NOVECTOR_URL posée pour ce test");
+            let scrub = {
+                let novector = novector_url.clone();
+                let banc =
+                    std::env::var("MIRYAD_TEST_PG_URL").expect("MIRYAD_TEST_PG_URL posée pour ce test");
+                move |text: &str| {
+                    text.replace(novector.as_str(), "<url>")
+                        .replace(banc.as_str(), "<url>")
+                }
+            };
+            let boot = Database::connect(novector_url.as_str())
+                .await
+                .unwrap_or_else(|err| {
+                    panic!("connexion d'amorçage impossible : {}", scrub(&err.to_string()))
+                });
+            let schema = crate::test_pg::fresh_schema(&boot)
+                .await
+                .unwrap_or_else(|err| panic!("création du schéma impossible : {}", scrub(&err.to_string())));
+            boot.close().await.unwrap_or_else(|err| {
+                panic!("fermeture de l'amorçage impossible : {}", scrub(&err.to_string()))
+            });
+            let mut opts = ConnectOptions::new(novector_url);
+            opts.set_schema_search_path(format!("{schema},public"));
+            let db = Database::connect(opts).await.unwrap_or_else(|err| {
+                panic!(
+                    "pool sur la base sans extension impossible : {}",
+                    scrub(&err.to_string())
+                )
+            });
+            // Prémise : cette base ne porte pas l'extension `vector`.
+            let extension = db
+                .query_one_raw(Statement::from_string(
+                    db.get_database_backend(),
+                    "SELECT extname FROM pg_extension WHERE extname = 'vector'".to_owned(),
+                ))
+                .await
+                .expect("la sonde pg_extension réussit");
+            assert!(
+                extension.is_none(),
+                "la base MIRYAD_TEST_PG_NOVECTOR_URL ne doit pas porter l'extension vector"
+            );
+            db
+        }
+
+        /// Une entrée de flux posée après le `up` complet (pas de clé étrangère sur `feed_id` :
+        /// aucune ligne `miryad_feeds` n'est nécessaire, patron des bancs de
+        /// `../../feeds/vector_migration.rs`).
+        async fn inserer_entree(db: &DatabaseConnection) {
+            db.execute_unprepared(&format!(
+                "INSERT INTO {ENTRIES_TABLE} (feed_id, identity, fetched_at, title, summary, content, author) \
+                 VALUES (1, 'urn:uuid:v2-banc', '2026-11-30T00:00:00Z', 'Titre', '<p>Résumé</p>', '<p>Contenu</p>', 'Auteure')"
+            ))
+            .await
+            .expect("l'entrée se pose");
+        }
+
+        /// Le titre de l'entrée, sans les colonnes de suivi (base sans extension).
+        async fn entree_sans_suivi(db: &DatabaseConnection) -> String {
+            let row = db
+                .query_one_raw(Statement::from_string(
+                    db.get_database_backend(),
+                    format!("SELECT title FROM {ENTRIES_TABLE} WHERE feed_id = 1"),
+                ))
+                .await
+                .expect("la sonde du titre réussit")
+                .expect("l'entrée existe");
+            row.try_get::<String>("", "title").expect("title est une chaîne")
+        }
+
+        /// `(titre, embedding_stale, embedding_revision)` de l'entrée (colonnes posées).
+        async fn entree_avec_suivi(db: &DatabaseConnection) -> (String, bool, i64) {
+            let row = db
+                .query_one_raw(Statement::from_string(
+                    db.get_database_backend(),
+                    format!(
+                        "SELECT title, embedding_stale, embedding_revision \
+                         FROM {ENTRIES_TABLE} WHERE feed_id = 1"
+                    ),
+                ))
+                .await
+                .expect("la sonde de l'entrée réussit")
+                .expect("l'entrée existe");
+            (
+                row.try_get::<String>("", "title").expect("title est une chaîne"),
+                row.try_get::<bool>("", "embedding_stale")
+                    .expect("embedding_stale est un booléen"),
+                row.try_get::<i64>("", "embedding_revision")
+                    .expect("embedding_revision est un entier"),
+            )
+        }
+
+        /// Scenario (Amendement 2026-12-26, `FR-10`) — base du banc SANS `vector` : le
+        /// migrateur central réussit, la ligne préexistante est posée, `ensure_vector_schema`
+        /// rend `false` et ne pose aucune colonne sur les deux tables vectorisées.
+        #[tokio::test]
+        #[ignore = "exige PostgreSQL (MIRYAD_TEST_PG_URL et MIRYAD_TEST_PG_NOVECTOR_URL)"]
+        async fn sans_extension_ensure_vector_schema_ne_pose_rien() {
+            let db = base_sans_extension().await;
+            super::super::Migrator::up(&db, None)
+                .await
+                .expect("le migrateur central réussit sur une base sans l'extension vector");
+            inserer_entree(&db).await;
+            assert!(
+                !super::super::ensure_vector_schema(&db)
+                    .await
+                    .expect("ensure_vector_schema réussit sans l'extension"),
+                "false : l'extension vector est indisponible"
+            );
+            assert_eq!(
+                colonnes_crate(&db, ENTRIES_TABLE).await,
+                0,
+                "aucune colonne de la crate sur les entrées de flux"
+            );
+            assert_eq!(
+                colonnes_crate(&db, MEMORIES_TABLE).await,
+                0,
+                "aucune colonne de la crate sur les Memory"
+            );
+            assert_eq!(
+                entree_sans_suivi(&db).await,
+                "Titre",
+                "la ligne préexistante est intacte"
+            );
+        }
+
+        /// Scenario (Amendement 2026-12-26, `FR-10`) — base du banc AVEC `vector`, colonnes
+        /// retirées après coup (l'extension installée plus tard, `FR-10`) :
+        /// `ensure_vector_schema` pose les deux jeux de sept colonnes et les deux déclencheurs,
+        /// la ligne préexistante est intacte aux défauts serveur, et un second appel est
+        /// idempotent.
+        #[tokio::test]
+        #[ignore = "exige PostgreSQL (MIRYAD_TEST_PG_URL)"]
+        async fn avec_extension_ensure_vector_schema_pose_les_colonnes_manquantes() {
+            let db = pg_db().await;
+            super::super::Migrator::up(&db, None)
+                .await
+                .expect("le migrateur central réussit sur le banc");
+            inserer_entree(&db).await;
+            // `FR-10` : l'extension a été installée après le `up` initial — on retire les
+            // colonnes posées pour reproduire l'état « colonnes manquantes ».
+            drop_embedding_columns(&db, ENTRIES_TABLE)
+                .await
+                .expect("le retrait des colonnes des entrées réussit");
+            drop_embedding_columns(&db, MEMORIES_TABLE)
+                .await
+                .expect("le retrait des colonnes des Memory réussit");
+
+            assert!(
+                super::super::ensure_vector_schema(&db)
+                    .await
+                    .expect("ensure_vector_schema réussit avec l'extension"),
+                "true : l'extension vector est disponible"
+            );
+            assert_eq!(
+                colonnes_crate(&db, ENTRIES_TABLE).await,
+                7,
+                "les sept colonnes de la crate sont posées sur les entrées de flux"
+            );
+            assert_eq!(
+                colonnes_crate(&db, MEMORIES_TABLE).await,
+                7,
+                "les sept colonnes de la crate sont posées sur les Memory"
+            );
+            assert!(
+                declencheur_present(&db, ENTRIES_TABLE).await,
+                "le déclencheur des entrées de flux est posé"
+            );
+            assert!(
+                declencheur_present(&db, MEMORIES_TABLE).await,
+                "le déclencheur des Memory est posé"
+            );
+            let (titre, stale, revision) = entree_avec_suivi(&db).await;
+            assert_eq!(titre, "Titre", "la ligne préexistante est intacte");
+            assert!(stale, "la ligne est périmée aux défauts serveur");
+            assert_eq!(revision, 0, "la révision de départ est 0");
+
+            // Idempotence : un second appel ne refait rien.
+            assert!(
+                super::super::ensure_vector_schema(&db)
+                    .await
+                    .expect("le second appel réussit"),
+                "true au second appel"
+            );
+            assert_eq!(
+                colonnes_crate(&db, ENTRIES_TABLE).await,
+                7,
+                "les colonnes des entrées de flux sont toujours là"
+            );
+            assert_eq!(
+                colonnes_crate(&db, MEMORIES_TABLE).await,
+                7,
+                "les colonnes des Memory sont toujours là"
+            );
+        }
     }
 }
