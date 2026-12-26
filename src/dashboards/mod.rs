@@ -42,6 +42,10 @@ pub use registry::{
 };
 pub use resolve::{delete_by_screen, reset, resolve};
 pub use routes::{DashboardRouteHost, RouteRefusal, dashboard_routes};
+// ./mod.sdd `Must` (amendement 2026-12-26, #156) : la route d'exécution et ses types ne
+// sortent que sous le croisement `dashboards,lymaille`.
+#[cfg(feature = "lymaille")]
+pub use routes::{RunError, RunRequest, RunResponse, dashboard_widget_routes};
 pub use validate::{validate_definition, validate_ephemeral, validate_screen};
 
 #[cfg(test)]
@@ -133,5 +137,23 @@ mod tests {
     fn service_scripte_resout_sous_le_croisement() {
         fn witness(_: Option<crate::dashboards::scripted::WidgetService>) {}
         witness(None);
+    }
+
+    /// Amendement 2026-12-26 (#156, `./mod.sdd`) : la route d'exécution et ses types
+    /// (`RunRequest`, `RunResponse`, `RunError`) existent sous le croisement — compilation
+    /// seule, rien n'est instancié ni appelé.
+    #[cfg(feature = "lymaille")]
+    #[test]
+    fn routes_execution_resoutent_sous_le_croisement() {
+        fn witness(
+            _: Option<crate::dashboards::RunRequest>,
+            _: Option<crate::dashboards::RunResponse>,
+            _: Option<crate::dashboards::RunError>,
+        ) {
+        }
+        witness(None, None, None);
+        // La route est générique sur l'état, instanciée sur `MiryadAuthState` (type, jamais
+        // montée), comme `dashboard_routes` ci-dessus.
+        std::hint::black_box(crate::dashboards::dashboard_widget_routes::<crate::auth::MiryadAuthState>);
     }
 }
