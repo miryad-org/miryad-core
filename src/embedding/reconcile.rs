@@ -25,6 +25,7 @@ use crate::embedding::config::EmbeddingLimits;
 use crate::embedding::config::EmbeddingService;
 use crate::embedding::error::EmbeddingError;
 use crate::embedding::error::EmbeddingFailure;
+use crate::embedding::migration::colonnes_crate_posees;
 use crate::embedding::provider::Embedding;
 use crate::embedding::provider::EmbeddingProvider;
 use crate::embedding::provider::ProviderError;
@@ -84,6 +85,11 @@ struct Reservation {
 /// essais croissants puis clé croissante, et rend clé, révision et essais. Les valeurs de la
 /// portée sont liées ; les noms de colonnes sont statiques (fixés par le code appelant).
 /// `maintenant` et l'échéance du bail viennent de l'horloge, relus à chaque lot.
+///
+/// Amendement 2026-12-26 (`FR-10`) : si la réservation échoue, la sonde
+/// [`colonnes_crate_posees`] (`./migration.sdd`) a lieu **après** l'échec — une cible dont la
+/// table n'a pas les colonnes vectorielles (base sans `vector`) est sautée sans erreur
+/// (réservation vide, tracée en `tracing::debug!`) ; colonnes posées, l'erreur d'origine remonte.
 async fn reserver(
     decor: &Decor<'_>,
     cible: &dyn Target,
@@ -125,10 +131,27 @@ async fn reserver(
          RETURNING {cle}::bigint AS cle, \"embedding_revision\" AS revision, \
          \"embedding_attempts\" AS tentatives"
     );
-    let lignes = decor
+    let lignes = match decor
         .db
         .query_all_raw(Statement::from_sql_and_values(DbBackend::Postgres, sql, valeurs))
-        .await?;
+        .await
+    {
+        Ok(lignes) => lignes,
+        // Amendement 2026-12-26 (`FR-10`) : la sonde des colonnes de la crate n'a lieu
+        // qu'APRÈS l'échec de la réservation. Colonnes absentes (base sans `vector`) : la
+        // cible est sautée sans erreur — réservation vide, tracée en `tracing::debug!` ;
+        // un échec de la sonde elle-même remonte. Colonnes posées : l'erreur d'origine remonte.
+        Err(erreur) => {
+            if !colonnes_crate_posees(decor.db, cible.table()).await? {
+                tracing::debug!(
+                    table = cible.table(),
+                    "embedding cible sautee : colonnes vectorielles absentes"
+                );
+                return Ok(Vec::new());
+            }
+            return Err(erreur);
+        }
+    };
     let mut reservations = Vec::with_capacity(lignes.len());
     for ligne in &lignes {
         reservations.push(Reservation {
@@ -1463,6 +1486,99 @@ mod tests {
                 envoyes,
                 vec!["quatre".to_owned(), "trois".to_owned()],
                 "seuls les textes des deux lignes reservees partent au fournisseur"
+            );
+        }
+
+        /// Connexion au banc SANS l'extension `vector` (`MIRYAD_TEST_PG_NOVECTOR_URL`), schéma
+        /// jetable, `search_path` « <schéma>,public » (patron de `base_sans_extension` de
+        /// `../../feeds/vector_migration.rs`). Prémise vérifiée : l'extension `vector` n'y est
+        /// pas installée. Aucun message d'échec ne contient d'URL (elles portent un mot de
+        /// passe) : on remplace la plus longue d'abord, puis la plus courte, pour qu'aucun
+        /// fragment de mot de passe ne survive.
+        async fn base_sans_extension() -> DatabaseConnection {
+            let novector_url = std::env::var("MIRYAD_TEST_PG_NOVECTOR_URL")
+                .expect("MIRYAD_TEST_PG_NOVECTOR_URL posée pour ce test");
+            let scrub = {
+                let novector = novector_url.clone();
+                let banc =
+                    std::env::var("MIRYAD_TEST_PG_URL").expect("MIRYAD_TEST_PG_URL posée pour ce test");
+                move |text: &str| {
+                    text.replace(novector.as_str(), "<url>")
+                        .replace(banc.as_str(), "<url>")
+                }
+            };
+            let boot = Database::connect(novector_url.as_str())
+                .await
+                .unwrap_or_else(|err| {
+                    panic!("connexion d'amorçage impossible : {}", scrub(&err.to_string()))
+                });
+            let schema = crate::test_pg::fresh_schema(&boot)
+                .await
+                .unwrap_or_else(|err| panic!("création du schéma impossible : {}", scrub(&err.to_string())));
+            boot.close().await.unwrap_or_else(|err| {
+                panic!("fermeture de l'amorçage impossible : {}", scrub(&err.to_string()))
+            });
+            let mut opts = ConnectOptions::new(novector_url);
+            opts.set_schema_search_path(format!("{schema},public"));
+            let db = Database::connect(opts).await.unwrap_or_else(|err| {
+                panic!(
+                    "pool sur la base sans extension impossible : {}",
+                    scrub(&err.to_string())
+                )
+            });
+            // Prémise du scénario : cette base ne porte pas l'extension `vector`.
+            let extension = db
+                .query_one_raw(Statement::from_string(
+                    db.get_database_backend(),
+                    "SELECT extname FROM pg_extension WHERE extname = 'vector'".to_owned(),
+                ))
+                .await
+                .expect("la sonde pg_extension réussit");
+            assert!(
+                extension.is_none(),
+                "la base MIRYAD_TEST_PG_NOVECTOR_URL ne doit pas porter l'extension vector"
+            );
+            db
+        }
+
+        /// Scenario « sans colonnes vectorielles rien à réconcilier » (Amendement 2026-12-26,
+        /// `FR-10`) : sur la base sans l'extension `vector`, une table posée SANS les colonnes
+        /// de la crate et des lignes à traiter, un fournisseur présent — `reconcile` puis
+        /// `reconcile_scope` rendent un rapport nul en `Ok` (la cible est sautée après l'échec
+        /// de la réservation, la sonde des colonnes rendant absent) et aucun appel au
+        /// fournisseur n'a lieu.
+        #[tokio::test]
+        #[ignore = "exige PostgreSQL (MIRYAD_TEST_PG_URL et MIRYAD_TEST_PG_NOVECTOR_URL)"]
+        async fn scenario_sans_colonnes_vectorielles_rien_a_reconcilier() {
+            let db = base_sans_extension().await;
+            db.execute_unprepared(
+                "CREATE TABLE reconcile_notes (id integer PRIMARY KEY, title text NOT NULL, owner text NOT NULL DEFAULT 'a')",
+            )
+            .await
+            .expect("la table reconcile_notes se pose");
+            db.execute_unprepared(
+                "INSERT INTO reconcile_notes (id, title) VALUES (1, 'texte un'), (2, 'texte deux')",
+            )
+            .await
+            .expect("les lignes se posent");
+            let fournisseur = Arc::new(ScriptedProvider::nouveau("m1", 3));
+            let service = service_sur(&db, Arc::clone(&fournisseur), EmbeddingLimits::default());
+
+            let rapport = reconcile(&service)
+                .await
+                .expect("sans colonnes vectorielles, la cible est sautee : rapport nul en Ok");
+            assert_eq!(rapport, ReconcileReport::default(), "rapport nul");
+
+            let portee = [("owner", "a".to_owned())];
+            let rapport = reconcile_scope(&service, "reconcile_notes", &portee, 2)
+                .await
+                .expect("sans colonnes vectorielles, la portee rend un rapport nul en Ok");
+            assert_eq!(rapport, ReconcileReport::default(), "rapport nul");
+
+            assert!(
+                fournisseur.appels().is_empty(),
+                "aucun appel au fournisseur : {:?}",
+                fournisseur.appels()
             );
         }
 
