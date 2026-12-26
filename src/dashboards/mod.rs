@@ -1,6 +1,7 @@
 //! Backend de tableaux de bord (feature `dashboards`) — registre de widgets, définitions
-//! déclaratives, résolution et export TypeScript. Backend seul : aucun rendu, aucune route —
-//! la route de résolution et celle d'exécution sont à l'hôte (DSD `miryad-core/dashboards#DEC-4`).
+//! déclaratives, résolution et export TypeScript. Backend seul : aucun rendu. Les routes
+//! optionnelles de résolution et d'exécution (`routes`) sont montées par l'hôte (DSD
+//! `miryad-core/dashboards#DEC-4`, amende `DEC-7`).
 //!
 //! Déclarations de modules en ordre alphabétique ; ré-exports plats en ordre alphabétique du module
 //! d'origine, selon `./mod.sdd`.
@@ -18,6 +19,7 @@ pub mod output;
 pub(crate) mod owner_migration;
 pub mod registry;
 pub mod resolve;
+pub mod routes;
 #[cfg(feature = "lymaille")]
 pub mod scripted;
 pub mod validate;
@@ -39,6 +41,7 @@ pub use registry::{
     ContextCheck, GENERIC_TYPES, RegisteredType, TimeseriesLimits, TypeCheck, WidgetRegistry, WidgetTypeDef,
 };
 pub use resolve::{delete_by_screen, reset, resolve};
+pub use routes::{DashboardRouteHost, RouteRefusal, dashboard_routes};
 pub use validate::{validate_definition, validate_ephemeral, validate_screen};
 
 #[cfg(test)]
@@ -88,6 +91,11 @@ mod tests {
             _: Option<crate::dashboards::TimeseriesLimits>,
         ) {
         }
+        fn witness_routes(
+            _: Option<&dyn crate::dashboards::DashboardRouteHost>,
+            _: Option<crate::dashboards::RouteRefusal>,
+        ) {
+        }
         // Les trois fonctions de résolution sont génériques sur la connexion : instanciées sur
         // `sea_orm::DatabaseConnection` (type, jamais de connexion ouverte), jamais appelées.
         fn witness_resolve<C: sea_orm::ConnectionTrait>() {
@@ -100,6 +108,7 @@ mod tests {
         witness_model_view(None, None, None, None, None);
         witness_config(None, None, None, None);
         witness_registry(None, None, None, None, None, None);
+        witness_routes(None, None);
         witness_resolve::<sea_orm::DatabaseConnection>();
         // Constantes et fonctions en position de valeur, référencées sans être appelées.
         std::hint::black_box(crate::dashboards::DASHBOARD_GRID_COLUMNS);
@@ -110,6 +119,9 @@ mod tests {
         std::hint::black_box(crate::dashboards::validate_screen);
         std::hint::black_box(crate::dashboards::validate_output);
         std::hint::black_box(crate::dashboards::export_typescript);
+        // Les routes optionnelles de résolution (`./routes.sdd`, issue #156) : le routeur est
+        // générique sur l'état, instancié sur `MiryadAuthState` (type, jamais monté).
+        std::hint::black_box(crate::dashboards::dashboard_routes::<crate::auth::MiryadAuthState>);
         // Le ré-export `pub(crate)` consommé par `/src/migration/mod.rs`.
         std::hint::black_box(crate::dashboards::migrations);
     }
