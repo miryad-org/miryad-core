@@ -386,7 +386,7 @@ where
     // qu'une erreur : trois catégories fixes, jamais la requête ni le vecteur.
     let vecteur: Result<Vec<f64>, &'static str> = match tokio::time::timeout(
         Duration::from_secs(service.limits().query_timeout_secs),
-        embed_checked(fournisseur, std::slice::from_ref(&params.query)),
+        embed_checked(&*fournisseur, std::slice::from_ref(&params.query)),
     )
     .await
     {

@@ -496,7 +496,7 @@ pub(crate) async fn reconcile_with(
         modele: &modele,
         dimensions: provider.dimensions(),
         limites: &limites,
-        provider,
+        provider: &*provider,
     };
     let limite = i64::try_from(limites.batch_size).unwrap_or(0); // borne 1..=1_000 (./config.sdd)
     let mut rapport = ReconcileReport::default();
@@ -568,7 +568,7 @@ pub(crate) async fn reconcile_scope(
         modele: &modele,
         dimensions: provider.dimensions(),
         limites: &limites,
-        provider,
+        provider: &*provider,
     };
     let maintenant = chrono::Utc::now();
     let limite = i64::try_from(max_rows).unwrap_or(i64::MAX);
