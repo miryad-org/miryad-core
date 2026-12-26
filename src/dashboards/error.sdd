@@ -44,7 +44,11 @@ Must not:
 Raises:
   Aucune : ce fichier ne rend que des valeurs d'erreur.
 
+  **Amendement 2026-12-26 (#156)** : `ScreenRefused` → `MRD-DASHBOARDS-030`, message fixe `screen refused` ; `ContextRefused` → `MRD-DASHBOARDS-031`,
+    message fixe `widget context refused`.
+
 Tasks:
+  [ ] #156 les deux variantes, avec ./routes.sdd.
   [x] Tests d'abord (un par `Scenario`), puis ./error.rs.
     Validé 2026-11-24 (implementer + validator GO : 4 tests nommés un par `Scenario`, batterie ciblée `dashboards`/défaut/`--all-features` et `fmt` verts).
     Ratifié 2026-11-26 (développeur principal) : Wording des 28 messages fixes : la spec contracte la forme `"MRD-DASHBOARDS-NNN: <message fixe>"` mais ne fige pas les textes ; choix provisoire : anglais minimal aligné sur `workflow`/`lymaille` (le préfixe `"script failed: "` est de fait verrouillé par le test du Scenario « un message est borné »). Options : figer les 28 textes dans `Exposes`, ou assumer le wording actuel. Recommandation : assumer, le contrat observable est le code + la borne + l'absence de contenu.
