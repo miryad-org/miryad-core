@@ -222,7 +222,7 @@ Must not:
     (le reste par défaut) : à la restauration, si le serveur ne connaît AUCUNE identité de cross-signing pour le compte, `matrix-sdk` la crée, garde ses clés
     privées dans le store scellé, la publie et signe l'appareil du bot. Une identité déjà publiée n'est JAMAIS remplacée. Idempotent aux redémarrages.
     Aucun échec n'est bloquant : serveur qui exige une authentification interactive, réseau, identité existante dont le store n'a pas les clés — le client
-    reste utilisable. Après les tâches d'initialisation (`wait_for_e2ee_initialization_tasks`), ./sync.rs, au premier tour de sa boucle, journalise
+    reste utilisable. **Envoi raté** (validation 0.10.0, B4) : le store garde l'identité avant sa publication, et le SDK ne la renvoie plus. Après les tâches d'initialisation, si les clés privées sont complètes et que `keys/query` sur son propre compte répond SANS clé maîtresse, ./sync.rs appelle `bootstrap_cross_signing(None)`, qui republie l'identité locale. Jamais si le serveur publie une clé maîtresse ni si la requête échoue. Après les tâches d'initialisation (`wait_for_e2ee_initialization_tasks`), ./sync.rs, au premier tour de sa boucle, journalise
     `tracing::warn!` avec le code `MRD-MATRIX-019` si les clés privées de cross-signing ne sont pas toutes présentes (sans clé ni jeton).
 
 Depends on:
@@ -240,6 +240,7 @@ Handles:
 
 Tasks:
   [ ] Amendement 2026-12-26 (issue #155) : tests d'abord (les trois `Scenario` de cross-signing, faux serveur ./testing.rs étendu), puis le réglage de chiffrement et l'avertissement.
+  [ ] Amendement 2026-12-26 (validation 0.10.0, B4) : test d'abord (`Scenario` « un envoi raté est retenté au démarrage suivant »), puis la republication.
   [x] Tâche A (découpage du 2026-10-18) : `MessageKind`, `SessionImport` (+ `Debug`), `build_content`, `MatrixClient`/`Inner`
     (champs requis par ./sync.sdd : drapeau atomique « sync démarré »), `connect`, `import_session`, tâche de
     persistance des rotations, `user_id` — tests unitaires d'abord (Scenario `build_content`, `SessionImport`,
@@ -519,3 +520,8 @@ Scenario: refus du serveur
   Given un serveur qui répond 401 (authentification interactive) à `keys/device_signing/upload`
   When le client démarre
   Then il reste utilisable : un envoi réussit
+
+Scenario: un envoi raté est retenté au démarrage suivant
+  Given un serveur qui refuse le premier `keys/device_signing/upload` (401), puis les accepte
+  When le client démarre, s'arrête, puis redémarre sur le même store
+  Then le second démarrage envoie `keys/device_signing/upload` puis `keys/signatures/upload`

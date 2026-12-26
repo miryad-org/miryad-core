@@ -17,7 +17,7 @@ chmod 700 "$WORK"
 [ "$(stat -c %a "$WORK")" = 700 ] || { echo "$WORK doit être en mode 700" >&2; exit 1; }
 mkdir -p "$WORK/mas" "$WORK/palpo"
 rand() { openssl rand -hex 32; }
-PG_PASSWORD=$(rand); MATRIX_SECRET=$(rand)
+PG_PASSWORD=$(rand); MATRIX_SECRET=$(rand); NOVECTOR_PASSWORD=$(rand)
 
 printf '%s' "$(rand)" > "$WORK/mas/encryption"
 printf '%s' "$MATRIX_SECRET" > "$WORK/mas/matrix_secret"
@@ -77,6 +77,9 @@ $ENGINE exec miryad-e2e-pg pg_isready -h 127.0.0.1 -p $PG_PORT -U miryad -d miry
 sleep 2
 $ENGINE exec miryad-e2e-pg psql -h 127.0.0.1 -p $PG_PORT -U miryad -d miryad -qc "CREATE EXTENSION IF NOT EXISTS vector"
 for db in palpo mas; do $ENGINE exec miryad-e2e-pg psql -h 127.0.0.1 -p $PG_PORT -U miryad -d miryad -qc "CREATE DATABASE $db"; done
+# Base sans `vector`, rôle ordinaire : bancs du rattrapage (`embedding` FR-10), comme le job `banc-pg` de la CI.
+$ENGINE exec miryad-e2e-pg psql -h 127.0.0.1 -p $PG_PORT -U miryad -d miryad -qc "CREATE ROLE novector LOGIN PASSWORD '$NOVECTOR_PASSWORD'"
+$ENGINE exec miryad-e2e-pg psql -h 127.0.0.1 -p $PG_PORT -U miryad -d miryad -qc "CREATE DATABASE miryad_novector OWNER novector TEMPLATE template0"
 
 $ENGINE run -d --name miryad-e2e-mas --network host -v "$WORK/mas:/etc/mas/encryption_dir:ro" -e MAS_CONFIG=/etc/mas/encryption_dir/config.yaml $MAS_IMAGE server >/dev/null
 for i in $(seq 60); do curl -fs "http://127.0.0.1:$MAS_HEALTH_PORT/health" >/dev/null && break; sleep 1; done
@@ -112,6 +115,7 @@ mas manage register-user --yes --password "$PWD_PASSWORD" --ignore-password-comp
   echo "export MIRYAD_MATRIX_PASSWORD_USER='$PWD_USER'"
   echo "export MIRYAD_MATRIX_PASSWORD='$PWD_PASSWORD'"
   echo "export MIRYAD_TEST_PG_URL=postgres://miryad:$PG_PASSWORD@127.0.0.1:$PG_PORT/miryad"
+  echo "export MIRYAD_TEST_PG_NOVECTOR_URL=postgres://novector:$NOVECTOR_PASSWORD@127.0.0.1:$PG_PORT/miryad_novector"
 } > "$WORK/env"
 chmod 600 "$WORK/env"
 echo "banc prêt : salon $ROOM"

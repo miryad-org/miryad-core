@@ -58,7 +58,7 @@ Scenario: utilisateur inconnu et droits retirés
   Then `UnknownUser` puis `InsufficientRights`
 
   **Amendement 2026-12-26 (issue #155)** : le faux enregistre les envois `keys/device_signing/upload` et `keys/signatures/upload` (`key_uploads`), rend
-    par `keys/query` les identités publiées (et l'appareil du bot), et peut refuser `device_signing/upload` par un 401 (`fail_device_signing_upload`).
+    par `keys/query` les identités publiées (`device_keys` vide), et peut refuser `device_signing/upload` par un 401 (`fail_device_signing_upload`).
 
 Tasks:
   [x] Issue #150 : tests d'abord (les deux Scenarios, dans ../../tests/matrix_fake.rs, feature `matrix-test`), puis ./testing.rs, la feature et le CHANGELOG. Après ./client.sdd. — Validé 2026-12-23 (validator Sonnet PASS : cinq profils, hack, tree, lint).

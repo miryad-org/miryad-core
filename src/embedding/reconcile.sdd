@@ -38,6 +38,8 @@ Must:
   Un `DbErr` à l'écriture d'une ligne : tenter d'espacer cette ligne (échec de cette tentative tracé et ignoré), puis rendre l'erreur d'origine. Tout autre `DbErr` remonte tel quel ; les réservations expirent d'elles-mêmes.
   Tracer au plus la table, l'identifiant, les compteurs et une catégorie fixe.
 
+  Une cible dont la table n'a pas les colonnes vectorielles (base sans `vector`, `FR-10`) est sautée sans erreur, tracée en `tracing::debug!` ; la sonde n'a lieu qu'APRÈS l'échec de la réservation. Vaut aussi pour `reconcile_scope`.
+
 Must not:
   Tenir un verrou ou une transaction pendant un appel au fournisseur. Écrire un vecteur sur une ligne dont la révision a changé. Effacer un vecteur pour un échec. Boucler ou dormir au-delà des bornes. Tracer un texte ou un vecteur.
 
@@ -48,6 +50,7 @@ Depends on:
   ./config.sdd, ./target.sdd, ./provider.sdd, ./error.sdd, @sea_orm, @chrono, @serde, @tracing.
 
 Tasks:
+  [ ] Amendement 2026-12-26 (validation 0.10.0, B1) : test d'abord (`Scenario` « sans colonnes vectorielles rien à réconcilier »), puis la correction.
   [x] Lot 3, case E9 : réservation, succès, texte vide, révision et concurrence — tests d'abord (`Scenario` 1 à 6), puis ./reconcile.rs ; déclarer `pub mod reconcile;` dans ./mod.rs. Dans cette case, tout échec du fournisseur peut encore remonter sans espacement.
     Validé 2026-11-29 (synthèse validator PASS : réservation UNE seule instruction @UPDATE…@IN(@SELECT…@FOR @UPDATE @SKIP @LOCKED) @RETURNING au @source, aucune @transaction du fichier, @clock() relu à chaque lot, bail depuis la réservation ; @écritures conditionnées @clé+@révision, @superseded sans autre effet ; texte vide → @NULL+suivi sans @fournisseur ; un seul @embed_checked par lot ; @needs_work_sql écriture @unique avec offset de paramètres ; @backoff_secs formule exacte (morsure due à @E10) ; traces @table/@clé/@compteurs/@catégorie seulement ; six @tests fidèles — @S1 @journal @vide, @S5 @multiset exact des vingt textes sur @deux @connexions ; @banc rejoué par le @validator @11 @passed rc @0 ; batterie ciblée rc @0).
     [?] @Échec du @fournisseur en @E9 : @EmbeddingFailure n'a pas de variante @Provider et le @Raises ne nomme que @Db — repli provisoire @Err(@Invalid(@ExtensionUnavailable)) tracé catégorie fixe, sans espacement ni repli, commentaire `[?]` dans le code. Le @validator conditionne @E10 : la branche doit disparaître (@espacement, repli unitaire, @Ok(@rapport) sur @Unavailable, @Must l.35) ; sinon écart à la clôture @E10. Choix provisoire : ce repli, la tâche dit « peut encore remonter ».
@@ -148,3 +151,8 @@ Scenario: la réconciliation d'une portée ne touche qu'elle
   Given une cible de test et des lignes à traiter dans deux portées, trois dans la première
   When `reconcile_scope` est appelée sur la première avec `max_rows` 2
   Then deux lignes de la première sont vectorisées, la troisième et celles de l'autre portée restent à traiter
+
+Scenario: sans colonnes vectorielles rien à réconcilier
+  Given la base sans extension `vector`, une cible enregistrée avec des lignes, un fournisseur présent
+  When `reconcile` puis `reconcile_scope` s'exécutent
+  Then rapport nul en `Ok`, aucun appel au fournisseur

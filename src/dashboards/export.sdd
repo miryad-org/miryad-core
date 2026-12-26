@@ -31,6 +31,7 @@ Depends on:
   ./model.sdd, ./error.sdd, @ts_rs, @std::fs ; ./scripted/service.sdd sous `lymaille`.
 
 Tasks:
+  [ ] Amendement 2026-12-26 (issue #156) : `RunRequest`, `RunResponse`, `RunError` (./routes.sdd) sont exportés. `RunRequest` s'écrit `{ dashboard: number, widget: string, [param: string]: string | number }` : l'intersection produite par `flatten` refuse tout littéral sous `tsc --strict`.
   [x] Tests d'abord (un par `Scenario`, répertoire temporaire), puis ./export.rs.
     Validé 2026-11-25 (synthèse validateur au vert : les cinq Then réellement assertés, générateur ts-rs officiel, liste publiée
     conforme aux types `TS` des autres specs du module, aucune fuite de chemin, batteries ciblées vertes). Détail du cycle :
