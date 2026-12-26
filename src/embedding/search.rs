@@ -34,6 +34,7 @@ use crate::auth::principal::AuthPrincipal;
 use crate::embedding::config::EmbeddingService;
 use crate::embedding::error::EmbeddingError;
 use crate::embedding::error::EmbeddingFailure;
+use crate::embedding::migration::colonnes_crate_posees;
 use crate::embedding::provider::embed_checked;
 use crate::embedding::provider::vector_literal;
 use crate::embedding::source::EmbeddableResource;
@@ -62,6 +63,21 @@ const COLONNE_MODELE: &str = "embedding_model";
 /// est celui de `needs_work_sql` de `./reconcile.rs`, que `./search.sdd` reprend pour son
 /// compte.
 const COLONNE_PERIMEE: &str = "embedding_stale";
+/// Catégorie fixe tracée quand le repli sert sur une base sans les colonnes vectorielles
+/// (`./search.sdd`, `Must`, base sans les colonnes vectorielles, Amendement 2026-12-26,
+/// `FR-10`) : jamais la requête.
+const COLONNES_ABSENTES: &str = "colonnes_absentes";
+
+/// Le mode du compte « à traiter » (`./search.sdd`, `Must`, base sans les colonnes
+/// vectorielles) : `Preditat` porte le prédicat « à traiter » complet — ou, sans fournisseur,
+/// `embedding_stale` seul ; `Condition` compte toutes les lignes de la condition, car sur une
+/// base sans les colonnes vectorielles aucune n'est vectorisée.
+enum CompteMode {
+    /// Le prédicat « à traiter » de `needs_work_sql` (`./reconcile.rs`).
+    Preditat,
+    /// Toutes les lignes de la condition : base sans les colonnes vectorielles (`FR-10`).
+    Condition,
+}
 
 /// Les paramètres d'une recherche, tels que reçus d'une surface (`./search.sdd`, `Exposes`).
 #[derive(Clone, Default)]
@@ -168,33 +184,38 @@ fn echapper_ilike(texte: &str) -> String {
 /// Le compte des lignes **de `condition`** non à jour (`./search.sdd`, `Must`) : le prédicat
 /// « à traiter » de `needs_work_sql` (`./reconcile.rs`) — périmée, ou modèle différent du
 /// courant (`IS DISTINCT FROM`, donc le modèle absent compte), ou vecteur présent hors de la
-/// dimension courante — ou, sans fournisseur, `embedding_stale` seul. Valeurs liées ; seuls
-/// les noms contrôlés de la cible sont interpolés.
+/// dimension courante — ou, sans fournisseur, `embedding_stale` seul. `CompteMode::Condition`
+/// (base sans les colonnes vectorielles, Amendement 2026-12-26) ne pose aucun prédicat :
+/// toutes les lignes de la condition comptent, aucune n'étant vectorisée. Valeurs liées ;
+/// seuls les noms contrôlés de la cible sont interpolés.
 async fn compter_a_traiter(
     db: &DatabaseConnection,
     target: &dyn Target,
     condition: Condition,
     fournisseur: Option<(&str, i32)>,
+    mode: CompteMode,
 ) -> Result<u64, EmbeddingFailure> {
     let table = Alias::new(target.table());
-    let perimee = Expr::col((table.clone(), COLONNE_PERIMEE));
-    let predicat = match fournisseur {
-        None => Condition::all().add(perimee),
-        Some((modele, dimensions)) => Condition::any()
-            .add(perimee)
-            .add(
-                Expr::col((table.clone(), COLONNE_MODELE))
-                    .binary(BinOper::Custom("IS DISTINCT FROM"), Expr::val(modele)),
-            )
-            .add(
-                Condition::all()
-                    .add(Expr::col((table.clone(), COLONNE_VECTEUR)).is_not_null())
-                    .add(
-                        Func::cust(Alias::new("vector_dims"))
-                            .arg(Expr::col((table.clone(), COLONNE_VECTEUR)))
-                            .ne(Expr::val(dimensions)),
-                    ),
-            ),
+    let predicat = match mode {
+        CompteMode::Condition => Condition::all(),
+        CompteMode::Preditat => match fournisseur {
+            None => Condition::all().add(Expr::col((table.clone(), COLONNE_PERIMEE))),
+            Some((modele, dimensions)) => Condition::any()
+                .add(Expr::col((table.clone(), COLONNE_PERIMEE)))
+                .add(
+                    Expr::col((table.clone(), COLONNE_MODELE))
+                        .binary(BinOper::Custom("IS DISTINCT FROM"), Expr::val(modele)),
+                )
+                .add(
+                    Condition::all()
+                        .add(Expr::col((table.clone(), COLONNE_VECTEUR)).is_not_null())
+                        .add(
+                            Func::cust(Alias::new("vector_dims"))
+                                .arg(Expr::col((table.clone(), COLONNE_VECTEUR)))
+                                .ne(Expr::val(dimensions)),
+                        ),
+                ),
+        },
     };
     let mut select = Query::select();
     select
@@ -216,7 +237,9 @@ async fn compter_a_traiter(
 /// échappés), par clé croissante, au plus `limit`, sans distance — `max_distance` est ignoré.
 /// La catégorie est tracée en `warn!`, jamais la requête : le repli ne doit jamais être
 /// silencieux. `fournisseur` porte modèle et dimension courants pour le compte « à traiter »
-/// (`None` sans fournisseur : le compte se réduit à `embedding_stale`).
+/// (`None` sans fournisseur : le compte se réduit à `embedding_stale`) ; `mode` choisit le
+/// mode du compte (`CompteMode::Condition` sur une base sans les colonnes vectorielles,
+/// Amendement 2026-12-26).
 async fn repli_par_mot_cle<I>(
     service: &EmbeddingService,
     target: &dyn Target,
@@ -224,6 +247,7 @@ async fn repli_par_mot_cle<I>(
     condition: Condition,
     params: &ValidParams,
     fournisseur: Option<(&str, i32)>,
+    mode: CompteMode,
 ) -> Result<SearchResults<I>, EmbeddingFailure>
 where
     I: TryGetable + Clone,
@@ -262,12 +286,72 @@ where
             distance: None,
         });
     }
-    let not_up_to_date = compter_a_traiter(db, target, condition, fournisseur).await?;
+    let not_up_to_date = compter_a_traiter(db, target, condition, fournisseur, mode).await?;
     Ok(SearchResults {
         items,
         degraded: true,
         not_up_to_date,
     })
+}
+
+/// Les sept colonnes vectorielles sont-elles posées sur la table de `target` ? Sonde de
+/// `./migration.sdd` (`colonnes_crate_posees`), qui n'a lieu **qu'APRÈS** un `DbErr` de la
+/// voie vectorielle ou du compte (`./search.sdd`, `Must`, base sans les colonnes
+/// vectorielles) : aucune requête de plus sur une base montée. Une sonde en échec remonte
+/// son `DbErr`.
+async fn colonnes_sont_posees(
+    db: &DatabaseConnection,
+    target: &dyn Target,
+) -> Result<bool, EmbeddingFailure> {
+    colonnes_crate_posees(db, target.table())
+        .await
+        .map_err(EmbeddingFailure::Db)
+}
+
+/// Le repli par mot-clé sondant les colonnes après un `DbErr` de son compte « à traiter »
+/// (`./search.sdd`, `Must`, base sans les colonnes vectorielles, Amendement 2026-12-26,
+/// `FR-10`) : colonnes présentes, l'erreur remonte comme avant ; colonnes absentes, le
+/// repli reprend avec le compte des lignes de la condition — aucune n'est vectorisée.
+async fn repli_avec_sonde<I>(
+    service: &EmbeddingService,
+    target: &dyn Target,
+    categorie: &str,
+    condition: Condition,
+    params: &ValidParams,
+    fournisseur: Option<(&str, i32)>,
+) -> Result<SearchResults<I>, EmbeddingFailure>
+where
+    I: TryGetable + Clone,
+{
+    let db = service.db();
+    match repli_par_mot_cle(
+        service,
+        target,
+        categorie,
+        condition.clone(),
+        params,
+        fournisseur,
+        CompteMode::Preditat,
+    )
+    .await
+    {
+        Err(EmbeddingFailure::Db(db_err)) => {
+            if colonnes_sont_posees(db, target).await? {
+                return Err(EmbeddingFailure::Db(db_err));
+            }
+            repli_par_mot_cle(
+                service,
+                target,
+                categorie,
+                condition,
+                params,
+                fournisseur,
+                CompteMode::Condition,
+            )
+            .await
+        }
+        rendu => rendu,
+    }
 }
 
 /// La recherche sous la politique de lecture de `E` (`./search.sdd`, `Exposes`).
@@ -483,7 +567,11 @@ where
 
 /// Le moteur commun, borné par `condition` (`./search.sdd`, `Exposes`) : la voie vectorielle
 /// (`voie_vectorielle`), puis, sur repli, le repli par mot-clé. `I` est le type de la clé de la
-/// cible (`i32` ou `i64`).
+/// cible (`i32` ou `i64`). Sur une base sans les colonnes vectorielles (Amendement 2026-12-26,
+/// `FR-10`, `AC-12`), un `DbErr` de la voie vectorielle ou du compte sonde `./migration.sdd`
+/// (`colonnes_sont_posees`, après l'erreur seulement) : colonnes absentes, repli par mot-clé
+/// `degraded` dont le compte est celui des lignes de la condition ; colonnes présentes, le
+/// `DbErr` remonte comme avant.
 pub(crate) async fn search_ids<E: EntityTrait, I>(
     service: &EmbeddingService,
     target: &dyn Target,
@@ -502,10 +590,11 @@ where
     // que la voie vectorielle ne la consomme.
     let condition_repli = condition.clone();
     let condition_compte = condition.clone();
-    let items = match voie_vectorielle::<I>(service, target, condition, params).await? {
-        Ok(items) => items,
-        Err(categorie) => {
-            return repli_par_mot_cle(
+    let db = service.db();
+    let items = match voie_vectorielle::<I>(service, target, condition, params).await {
+        Ok(Ok(items)) => items,
+        Ok(Err(categorie)) => {
+            return repli_avec_sonde(
                 service,
                 target,
                 categorie,
@@ -515,13 +604,58 @@ where
             )
             .await;
         }
+        Err(EmbeddingFailure::Db(db_err)) => {
+            // La sonde des colonnes n'a lieu qu'après l'erreur (`Must`, base sans les
+            // colonnes vectorielles) : aucune requête de plus sur une base montée.
+            if !colonnes_sont_posees(db, target).await? {
+                return repli_par_mot_cle(
+                    service,
+                    target,
+                    COLONNES_ABSENTES,
+                    condition_repli,
+                    params,
+                    fournisseur_repli,
+                    CompteMode::Condition,
+                )
+                .await;
+            }
+            return Err(EmbeddingFailure::Db(db_err));
+        }
+        Err(autre) => return Err(autre),
     };
-    let not_up_to_date = compter_a_traiter(service.db(), target, condition_compte, fournisseur_repli).await?;
-    Ok(SearchResults {
-        items,
-        degraded: false,
-        not_up_to_date,
-    })
+    match compter_a_traiter(
+        db,
+        target,
+        condition_compte,
+        fournisseur_repli,
+        CompteMode::Preditat,
+    )
+    .await
+    {
+        Ok(not_up_to_date) => Ok(SearchResults {
+            items,
+            degraded: false,
+            not_up_to_date,
+        }),
+        Err(EmbeddingFailure::Db(db_err)) => {
+            // Même sonde après l'erreur du compte (`Must`, base sans les colonnes
+            // vectorielles).
+            if !colonnes_sont_posees(db, target).await? {
+                return repli_par_mot_cle(
+                    service,
+                    target,
+                    COLONNES_ABSENTES,
+                    condition_repli,
+                    params,
+                    fournisseur_repli,
+                    CompteMode::Condition,
+                )
+                .await;
+            }
+            Err(EmbeddingFailure::Db(db_err))
+        }
+        Err(autre) => Err(autre),
+    }
 }
 
 #[cfg(test)]
@@ -997,6 +1131,7 @@ mod tests {
         use crate::embedding::error::EmbeddingError;
         use crate::embedding::error::EmbeddingFailure;
         use crate::embedding::migration::add_embedding_columns;
+        use crate::embedding::migration::ensure_embedding_columns;
         use crate::embedding::provider::ProviderError;
         use crate::embedding::reconcile::reconcile;
         use crate::embedding::target::ResourceTarget;
@@ -1006,8 +1141,11 @@ mod tests {
         use crate::users::resolve_user;
         use crate::users::sync_group_memberships;
         use sea_orm::Condition;
+        use sea_orm::ConnectOptions;
         use sea_orm::ConnectionTrait;
+        use sea_orm::Database;
         use sea_orm::DatabaseConnection;
+        use sea_orm::Statement;
         use sea_orm_migration::MigratorTrait;
         use std::sync::Arc;
 
@@ -1593,6 +1731,145 @@ mod tests {
             assert_eq!(
                 rendu.not_up_to_date, 2,
                 "sans fournisseur, les deux lignes perimees de l'appelante"
+            );
+        }
+
+        /// Connexion au banc SANS l'extension `vector` (`MIRYAD_TEST_PG_NOVECTOR_URL`), schéma
+        /// jetable, `search_path` « &lt;schéma&gt;,public » (patron de `etape_sans_extension` de
+        /// `./migration.rs` et de `base_sans_extension` de `../../feeds/vector_migration.rs`).
+        /// Prémise vérifiée : l'extension `vector` n'y est pas installée. Aucun message d'échec
+        /// ne contient d'URL (elles portent un mot de passe) : l'URL sans extension prolonge
+        /// l'URL du banc (même hôte, `miryad_novector` contre `miryad`) — on remplace la plus
+        /// longue d'abord, puis la plus courte, pour qu'aucun fragment de mot de passe ne
+        /// survive.
+        async fn base_sans_extension() -> DatabaseConnection {
+            let novector_url = std::env::var("MIRYAD_TEST_PG_NOVECTOR_URL")
+                .expect("MIRYAD_TEST_PG_NOVECTOR_URL posée pour ce test");
+            let scrub = {
+                let novector = novector_url.clone();
+                let banc =
+                    std::env::var("MIRYAD_TEST_PG_URL").expect("MIRYAD_TEST_PG_URL posée pour ce test");
+                move |text: &str| {
+                    text.replace(novector.as_str(), "<url>")
+                        .replace(banc.as_str(), "<url>")
+                }
+            };
+            let boot = Database::connect(novector_url.as_str())
+                .await
+                .unwrap_or_else(|err| {
+                    panic!("connexion d'amorçage impossible : {}", scrub(&err.to_string()))
+                });
+            let schema = crate::test_pg::fresh_schema(&boot)
+                .await
+                .unwrap_or_else(|err| panic!("création du schéma impossible : {}", scrub(&err.to_string())));
+            boot.close().await.unwrap_or_else(|err| {
+                panic!("fermeture de l'amorçage impossible : {}", scrub(&err.to_string()))
+            });
+            let mut opts = ConnectOptions::new(novector_url);
+            opts.set_schema_search_path(format!("{schema},public"));
+            let db = Database::connect(opts).await.unwrap_or_else(|err| {
+                panic!(
+                    "pool sur la base sans extension impossible : {}",
+                    scrub(&err.to_string())
+                )
+            });
+            // Prémise du scénario : cette base ne porte pas l'extension `vector`.
+            let extension = db
+                .query_one_raw(Statement::from_string(
+                    db.get_database_backend(),
+                    "SELECT extname FROM pg_extension WHERE extname = 'vector'".to_owned(),
+                ))
+                .await
+                .expect("la sonde pg_extension réussit");
+            assert!(
+                extension.is_none(),
+                "la base MIRYAD_TEST_PG_NOVECTOR_URL ne doit pas porter l'extension vector"
+            );
+            db
+        }
+
+        /// Scenario « sans colonnes vectorielles la recherche replie » (Amendement 2026-12-26,
+        /// `FR-10`, `AC-12`) : sur la base sans l'extension `vector`, dont le rattrapage a
+        /// rendu `false`, deux lignes dont une contient le mot ; la recherche sans fournisseur,
+        /// puis avec un fournisseur — à chaque fois `degraded` vrai, la ligne qui contient le
+        /// mot sans distance, `not_up_to_date` = 2 (le nombre de lignes de la condition :
+        /// aucune n'est vectorisée) et aucune erreur.
+        #[tokio::test]
+        #[ignore = "exige PostgreSQL (MIRYAD_TEST_PG_URL et MIRYAD_TEST_PG_NOVECTOR_URL)"]
+        async fn scenario_sans_colonnes_vectorielles_la_recherche_replie() {
+            let db = base_sans_extension().await;
+            db.execute_unprepared("CREATE TABLE search_notes (id integer PRIMARY KEY, title text NOT NULL)")
+                .await
+                .expect("la table search_notes se pose");
+            assert!(
+                !ensure_embedding_columns(&db, "search_notes", &["title"])
+                    .await
+                    .expect("le rattrapage réussit sans l'extension"),
+                "le rattrapage rend false sans l'extension"
+            );
+            inserer(&db, 1, "canard sauvage").await;
+            inserer(&db, 2, "un poulet").await;
+            let cible =
+                ResourceTarget::<notes::Entity>::new().expect("la cible de la ressource se construit");
+            let valide = validate(SearchParams {
+                query: "canard".to_string(),
+                limit: None,
+                max_distance: None,
+            })
+            .expect("des parametres valides");
+
+            // Sans fournisseur : la voie vectorielle court-circuite sans requête, c'est le
+            // compte du repli qui heurte les colonnes manquantes — la sonde rend absent, le
+            // compte est celui des lignes de la condition.
+            let sans_fournisseur = EmbeddingService::new(db.clone())
+                .expect("la base PostgreSQL se monte")
+                .register::<notes::Entity>()
+                .expect("la table s'enregistre");
+            let rendu =
+                search_ids::<notes::Entity, i32>(&sans_fournisseur, &cible, Condition::all(), &valide)
+                    .await
+                    .expect("sans fournisseur, la recherche reussit en repli, jamais une erreur");
+            assert!(rendu.degraded, "sans fournisseur : le repli se dit");
+            assert_eq!(
+                cles(&rendu.items, |cle| *cle),
+                vec![1],
+                "la ligne qui contient le mot, par clé croissante"
+            );
+            assert!(
+                rendu.items.iter().all(|hit| hit.distance.is_none()),
+                "le repli rend sans distance"
+            );
+            assert_eq!(
+                rendu.not_up_to_date, 2,
+                "toutes les lignes de la condition comptent : aucune n'est vectorisee"
+            );
+
+            // Avec fournisseur : c'est la requête de la voie vectorielle qui heurte les
+            // colonnes manquantes — la sonde rend absent, le repli par mot-clé sert.
+            let fournisseur = Arc::new(ScriptedProvider::nouveau("m1", 4));
+            let avec_fournisseur = EmbeddingService::new(db.clone())
+                .expect("la base PostgreSQL se monte")
+                .with_provider(fournisseur)
+                .expect("le fournisseur se monte")
+                .register::<notes::Entity>()
+                .expect("la table s'enregistre");
+            let rendu =
+                search_ids::<notes::Entity, i32>(&avec_fournisseur, &cible, Condition::all(), &valide)
+                    .await
+                    .expect("avec fournisseur, la recherche reussit en repli, jamais une erreur");
+            assert!(rendu.degraded, "avec fournisseur : le repli se dit");
+            assert_eq!(
+                cles(&rendu.items, |cle| *cle),
+                vec![1],
+                "la ligne qui contient le mot, par clé croissante"
+            );
+            assert!(
+                rendu.items.iter().all(|hit| hit.distance.is_none()),
+                "le repli rend sans distance"
+            );
+            assert_eq!(
+                rendu.not_up_to_date, 2,
+                "toutes les lignes de la condition comptent : aucune n'est vectorisee"
             );
         }
     }

@@ -317,8 +317,9 @@ async fn type_vector_visible<C: ConnectionTrait>(db: &C) -> Result<bool, DbErr> 
 /// Les sept colonnes de la crate sont-elles déjà posées sur `table` ? La table est résolue
 /// par le `search_path` courant (`to_regclass`), comme l'`ALTER TABLE` qui la suivrait. Le
 /// nom a passé `check_table_name` (`[a-z_][a-z0-9_]*`, sans apostrophe) : il tient dans une
-/// littérale SQL sans échappement.
-async fn colonnes_crate_posees<C: ConnectionTrait>(db: &C, table: &str) -> Result<bool, DbErr> {
+/// littérale SQL sans échappement. `pub(crate)` pour la sonde après `DbErr` de `./search.sdd`
+/// (Amendement 2026-12-26, `FR-10`) : aucun consommateur hors de la crate.
+pub(crate) async fn colonnes_crate_posees<C: ConnectionTrait>(db: &C, table: &str) -> Result<bool, DbErr> {
     let row = db
         .query_one_raw(Statement::from_string(
             db.get_database_backend(),
