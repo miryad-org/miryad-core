@@ -218,6 +218,13 @@ Must not:
     `run_sync`, appelé explicitement par l'application).
   Dupliquer une session sauvegardée : `login_with_device_code`/`import_session` remplacent l'existante.
 
+  **Amendement 2026-12-26 (issue #155) : cross-signing.** Le `matrix_sdk::Client` est construit avec `with_encryption_settings`, `auto_enable_cross_signing: true`
+    (le reste par défaut) : à la restauration, si le serveur ne connaît AUCUNE identité de cross-signing pour le compte, `matrix-sdk` la crée, garde ses clés
+    privées dans le store scellé, la publie et signe l'appareil du bot. Une identité déjà publiée n'est JAMAIS remplacée. Idempotent aux redémarrages.
+    Aucun échec n'est bloquant : serveur qui exige une authentification interactive, réseau, identité existante dont le store n'a pas les clés — le client
+    reste utilisable. Après les tâches d'initialisation (`wait_for_e2ee_initialization_tasks`), ./sync.rs, au premier tour de sa boucle, journalise
+    `tracing::warn!` avec le code `MRD-MATRIX-017` si les clés privées de cross-signing ne sont pas toutes présentes (sans clé ni jeton).
+
 Depends on:
   ./config.rs, ./error.rs, ./session.rs, ./device_code.rs, ./store/mod.rs, ./sync.rs (type `MatrixMessage`),
     @matrix_sdk, @sea_orm, @tokio
@@ -232,6 +239,7 @@ Handles:
     de chiffrement et les appareils à la demande ; non garanti sans test live — voir `Tasks`.
 
 Tasks:
+  [ ] Amendement 2026-12-26 (issue #155) : tests d'abord (les trois `Scenario` de cross-signing, faux serveur ./testing.rs étendu), puis le réglage de chiffrement et l'avertissement.
   [x] Tâche A (découpage du 2026-10-18) : `MessageKind`, `SessionImport` (+ `Debug`), `build_content`, `MatrixClient`/`Inner`
     (champs requis par ./sync.sdd : drapeau atomique « sync démarré »), `connect`, `import_session`, tâche de
     persistance des rotations, `user_id` — tests unitaires d'abord (Scenario `build_content`, `SessionImport`,
@@ -496,3 +504,18 @@ Scenario: les refus sont distingués (issue #150)
   [x] Salon en clair refusé (2026-12-23) : test d'abord (Scenario « un salon rejoint mais en clair est refusé »), puis ./client.rs, et dans ./testing.rs les seuls ajouts de ./testing.sdd (`add_plain_room`, `fail_state_read`, route d'état complet). La route `/state/m.room.encryption` du faux reste `404` (limite assumée). — Validé 2026-12-23 (validator Sonnet PASS ; banc live Matrix non joué en local).
   [x] Faux chiffrement (2026-12-23, validation) : test d'abord (Scenario « un faux événement de chiffrement ne trompe pas »), puis ./client.rs ; dans ./testing.rs, le seul ajout de ./testing.sdd (`add_state_event`). Ensuite le message d'`AliasTaken` de ./error.sdd. — Validé 2026-12-23 (validator Sonnet PASS ; banc live Matrix non joué en local).
   [x] Cas du type (2026-12-23, validation) : le quatrième cas du Scenario « un faux événement de chiffrement ne trompe pas », ajouté à son test (la condition sur le `type` n'est protégée par aucun test). Test seul. — Validé 2026-12-23 (validator Sonnet PASS ; banc live Matrix non joué en local).
+
+Scenario: le bot signe son appareil
+  Given une session restaurée sur un serveur qui ne connaît aucune identité pour le compte
+  When les tâches d'initialisation se terminent
+  Then le serveur a reçu `keys/device_signing/upload` puis `keys/signatures/upload`
+
+Scenario: une identité existante n'est pas remplacée
+  Given un serveur qui publie déjà une identité dont le store n'a pas la clé privée
+  When le client démarre
+  Then aucun `keys/device_signing/upload`, le client envoie toujours
+
+Scenario: refus du serveur
+  Given un serveur qui répond 401 (authentification interactive) à `keys/device_signing/upload`
+  When le client démarre
+  Then il reste utilisable : un envoi réussit

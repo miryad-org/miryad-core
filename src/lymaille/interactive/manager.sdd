@@ -92,6 +92,10 @@ Must not:
   Attendre la fin d'un tour dans `send` ; lier un tour à la vie d'un client HTTP ou Matrix ; persister ou journaliser `token` ; révéler l'existence
     d'une session d'un autre utilisateur ; décider d'un droit de ressource (délégué à `rest::core`, ../resource_module.sdd) ; accepter `Sub`.
 
+  **Amendement 2026-12-26 (agents personnels)** : à `open` sur un contexte à type (hors `H_…`), un `agent` explicite absent de `allowed_agents` est accepté si
+    `LymailleHost::allows_agent(context, agent, caller)` rend `true`. Sans hôte, `false` ou `Err` : le refus actuel (`Forbidden`). La méthode n'est pas
+    appelée pour un agent déjà permis. Les autres contrôles restent : l'agent doit être lisible par ce principal et de la nature du type.
+
 Depends on:
   ./hub.rs, ./assemble.rs, ../identity.rs, ../store/*.rs, ../error.rs, @tokio, @zeroize, @uuid, `lymaille`
 
@@ -99,6 +103,7 @@ Exposes:
   `SessionManager::{new, open, send, subscribe, cancel, resume, close, list}`, `ManagerDeps`, `SessionHandle`
 
 Tasks:
+  [ ] Amendement 2026-12-26 : tests d'abord (les deux `Scenario` d'agent personnel), puis l'appel à `allows_agent` ; après ../host.sdd.
   [x] Littéraux `AssembleDeps` (L1, modules amont, 2026-12-06, voir la tâche « Modules amont » de ./assemble.sdd) : dans les tests de ./manager.rs, chaque littéral `AssembleDeps { … }` gagne `upstream: Arc::default()` — mécanique, aucun comportement ne change ; après ./assemble.sdd (champ ajouté), même lot, branche `feat/upstream`.
     Validé 2026-12-06 (synthèse validator PASS, aucun écart bloquant : fmt ; tests `lymaille::` sur `complet` (624 passés) et `vanyline` (607) ; clippy `--all-targets -D warnings` rc 0 sur `complet`, `vanyline`, `defaut`, `socle`, `lymaille` seule et chaque sous-feature seule ; `cargo doc` sans erreur dans les fichiers touchés ; `specdd lint` 0 erreur ; aucun `dead_code`). Un littéral par `upstream: Arc::default()`, aucun autre changement ; `grep -rn 'AssembleDeps {' src tests` ne laisse aucun littéral sans le champ.
   [x] Réalignement R10 (DSD `DEC-24, DEC-28`, 2026-11-03) : Après R9 : ouverture `(contexte, agent optionnel)`, contexte persisté et immuable, erreur typée pour un agent hors ensemble, droit d'ouvrir une session
@@ -353,3 +358,13 @@ Scenario: l'échec d'assemblage nomme son étape
   Given un agent sans profil et un hôte sans profil par défaut, puis un contexte listant un toolset absent
   When un tour est envoyé dans chaque cas
   Then `turn_ended` porte `code: "profile_missing"` puis `code: "toolset_failed"`, et `response` reste `session assembly failed`
+
+Scenario: un agent personnel accordé par l'hôte
+  Given un type dont `allowed_agents` ne nomme que l'agent du catalogue, un agent privé de la même nature, et un hôte qui l'accorde à ce principal
+  When `open` avec cet agent
+  Then la session s'ouvre sur lui
+
+Scenario: l'accord de l'hôte ne contourne rien
+  Given le même type, un hôte qui accorde tout
+  When `open` avec un agent d'une autre nature, puis avec l'agent privé d'un autre utilisateur
+  Then les deux sont refusés comme sans accord
