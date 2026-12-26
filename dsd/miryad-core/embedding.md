@@ -60,6 +60,17 @@ Permettre à toute ressource `MiryadResource` de déclarer un champ texte vector
     - **Source:** user instruction, 2026-11-29
     - **Verified by:** `AC-11`
 
+- **FR-10 - MUST:** Activer la feature ne rend jamais une base sans `pgvector` inutilisable : quand l'extension n'est pas installée et que le rôle ne
+  peut pas la créer, les migrations réussissent sans les colonnes vectorielles, l'hôte démarre et la recherche répond dégradée. L'extension installée plus
+  tard, un appel de l'hôte au démarrage ajoute les colonnes manquantes, sans perte.
+    - **Source:** user instruction, 2026-12-26 (vanyline : une mise à jour préserve l'existant ; l'administrateur installe l'extension)
+    - **Verified by:** `AC-12`
+
+- **FR-11 - MUST:** Le fournisseur se pose, se remplace et se retire sur un service déjà monté, pour tous ses clones, sans redémarrage ; un changement de
+  modèle revectorise l'existant (`FR-5`). Le service rend, par table, le nombre d'éléments restant à vectoriser.
+    - **Source:** user instruction, 2026-12-26
+    - **Verified by:** `AC-13`
+
 ## Non-Functional Requirements
 
 - **NFR-1 - MUST:** Sans la feature `embedding`, ni `pgvector`, ni `sea-orm/sqlx-postgres` n'entrent dans le graphe de dépendances normales issu de l'application consommatrice qui ne l'active pas ; la batterie de `tooling.sdd` gagne les combinaisons correspondantes et un `cargo tree -i` de non-fuite.
@@ -195,3 +206,9 @@ Permettre à toute ressource `MiryadResource` de déclarer un champ texte vector
 - **OI-8:** **Soldé le 2026-11-29 (user instruction)** : `FR-8`, `DEC-12`.
 - **OI-9:** **Soldé le 2026-11-29 (user instruction)** : `DEC-10`.
 - **OI-10:** **Panne répétée sur un même texte** (relecture du lot 3, 2026-11-30 ; déduit par lecture, non reproduit). `DEC-13` fait reculer tout le lot sur une indisponibilité. Un texte qui la provoque à chaque fois (vecteur nul, réponse inexploitable, erreur serveur sur un texte trop long) donne à ses voisins le même nombre d'essais et la même échéance : ils tendent à être réservés ensemble et peuvent n'être jamais vectorisés. **TBD :** à trancher après essai avec un fournisseur réel, hors 0.5.0 (user instruction, 2026-11-30).
+
+## Amendement 2026-12-26 — critères
+
+- **AC-12:** sur une base sans `pgvector` avec un rôle ordinaire, le migrateur central réussit ; après création de l'extension et l'appel de rattrapage,
+  la recherche fonctionne sur les lignes préexistantes.
+- **AC-13:** un service monté sans fournisseur en reçoit un : la réconciliation suivante vectorise ; un autre modèle posé ensuite revectorise tout.

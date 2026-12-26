@@ -23,7 +23,9 @@ Exposes:
 Must:
   Exactement une migration, `m20261130_000001_add_feed_entry_embedding`.
   Base **non PostgreSQL** : `up` et `down` ne font rien et réussissent — la liste centrale reste applicable à une base SQLite (tests de la crate, DSD `embedding` `OI-4`) ; la recherche, elle, exige PostgreSQL.
-  PostgreSQL : `up` appelle `add_embedding_columns(db, "miryad_feeds_entries", &["title", "summary", "content"])` ; `down` appelle `drop_embedding_columns`. Une extension indisponible fait échouer `up` par `MRD-EMBEDDING-004` : un hôte qui active les deux features doit fournir `pgvector`.
+  PostgreSQL : `up` appelle `ensure_embedding_columns(db, "miryad_feeds_entries", &["title", "summary", "content"])` ; `down` appelle
+  `drop_embedding_columns` si les colonnes existent. Une extension indisponible ne fait pas échouer `up` : la migration est enregistrée sans colonnes,
+  et `/src/migration/mod.sdd` `ensure_vector_schema` les pose plus tard (amendement 2026-12-26, `FR-10`).
   **Aides de test** : tout assistant de test PostgreSQL qui applique le migrateur central pose un `search_path` portant le schéma neuf **puis `public`** (la chaîne `<schéma>,public`, sans espace), sans quoi le type `vector` est introuvable. Les quatre fichiers de `Can modify` pour la case V1, plus /tests/events_config.rs, porté par /src/events/config.sdd dans la même case.
 
 Must not:
@@ -36,6 +38,7 @@ Depends on:
   /src/embedding/migration.sdd, @sea_orm_migration.
 
 Tasks:
+  [ ] Amendement 2026-12-26 : test d'abord (migrateur central sur une base sans `vector`, au banc), puis l'appel à `ensure_embedding_columns`.
   [x] Lot 3, case V1 : les assistants de test (`search_path` complété d'`public`) ; tests seuls, aucun comportement de production. Preuve : les tests PostgreSQL de ces fichiers verts sur le banc.
       Validé 2026-11-30 (synthèse validator PASS, banc rejoué par le validator :
       `le_search_path_de_test_resout_le_type_vector` 4 passed, scénarios PG des fichiers

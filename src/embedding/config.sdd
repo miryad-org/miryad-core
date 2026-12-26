@@ -14,8 +14,12 @@ References:
 Exposes:
   `EmbeddingLimits` — `pub struct { batch_size: u64, max_batches_per_run: u32, lease_secs: u64, retry_base_secs: u64, retry_max_secs: u64, query_timeout_secs: u64 }`, champs publics, `Clone`, `Copy`, `Debug`, `PartialEq`, `Eq`, `Default` = `32`, `20`, `600`, `60`, `3_600`, `10` (**ASSUMPTION**, DSD `OI-6`).
   `EmbeddingService` — `pub struct`, champs privés, `Clone`, `Debug` manuel. `new(db: DatabaseConnection) -> Result<Self, EmbeddingError>` ; `with_provider(self, provider: Arc<dyn EmbeddingProvider>) -> Result<Self, EmbeddingError>` ; `with_limits(self, limits: EmbeddingLimits) -> Result<Self, EmbeddingError>` ;
-    `register<E: EmbeddableResource>(self) -> Result<Self, EmbeddingError>` ; `has_provider(&self) -> bool`.
-  Accesseurs `pub(crate)` : `db()`, `provider() -> Option<&dyn EmbeddingProvider>`, `limits()`, `targets()` (par nom de table croissant), `target(table: &str) -> Option<&dyn Target>`, `register_target(self, Arc<dyn Target>) -> Result<Self, EmbeddingError>`.
+    `register<E: EmbeddableResource>(self) -> Result<Self, EmbeddingError>` ; `has_provider(&self) -> bool` ;
+    `set_provider(&self, provider: Option<Arc<dyn EmbeddingProvider>>) -> Result<(), EmbeddingError>` — pose, remplace ou retire le fournisseur pour
+    tous les clones du service, mêmes contrôles que `with_provider` (amendement 2026-12-26, `FR-11`) ;
+    `pending(&self) -> Result<Vec<(String, u64)>, EmbeddingError>` (async) — par table enregistrée, le nombre de lignes à vectoriser pour le
+    fournisseur courant ; liste vide sans fournisseur.
+  Accesseurs `pub(crate)` : `db()`, `provider() -> Option<Arc<dyn EmbeddingProvider>>` (l'instantané courant : un appel en cours garde son fournisseur), `limits()`, `targets()` (par nom de table croissant), `target(table: &str) -> Option<&dyn Target>`, `register_target(self, Arc<dyn Target>) -> Result<Self, EmbeddingError>`.
 
 Must:
   `new` refuse une base dont le backend n'est pas PostgreSQL : `InvalidConfig("backend")`, sans requête.
@@ -35,6 +39,7 @@ Depends on:
   ./provider.sdd, ./target.sdd, ./source.sdd, ./error.sdd, @sea_orm.
 
 Tasks:
+  [ ] Amendement 2026-12-26 : tests d'abord (`Scenario` de remplacement), puis l'emplacement partagé, `set_provider` et `pending`.
   [x] Lot 3, case E8 : tests d'abord (un par `Scenario`, `MockDatabase` PostgreSQL), puis ./config.rs ; déclarer `pub mod config;` dans ./mod.rs.
     Validé 2026-11-29 (synthèse validator PASS : bornes et @InvalidConfig nommant le champ au @source, @défauts @32/@20/@600/@60/@3_600/@10 mordus tuple par tuple, @backend refusé sans @requête (journal @PG vide + retours structurels), @tri @targets croissant mordu en ordre inverse, @target() @None sur table inconnue, @Debug manuel @tables/@modèle/@limites sans base ni fournisseur (@grep @MockDatabase/@DatabaseConnection/@ScriptedProvider/sqlx/Postgres absents du rendu), @grep aucun @std::env ; cinq @tests un par @Scenario ; @allow(@dead_code) citant @E9/@E12 vérifiés ; batterie ciblée rc @0 partout).
     [?] La couture @register_target (invoquée par ../feeds/vector.sdd) n'est mordue que via @register à cette case — le @validator la reporte à la case consommatrice de la couture (V5), à tracer là-bas. Choix provisoire : chemin unique déjà mordu, pas de test direct ici.
@@ -66,3 +71,8 @@ Scenario: le Debug ne montre ni base ni fournisseur
   Given un service complet
   When il est formaté
   Then les tables et le modèle, rien de la connexion
+
+Scenario: le fournisseur se remplace pour tous les clones
+  Given un service sans fournisseur et son clone
+  When `set_provider` pose un fournisseur sur l'un, puis le retire
+  Then l'autre le voit, puis ne le voit plus ; un fournisseur invalide est refusé et l'ancien reste

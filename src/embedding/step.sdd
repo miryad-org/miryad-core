@@ -32,6 +32,7 @@ Depends on:
   ./reconcile.sdd, ./config.sdd, /src/workflow/step.sdd, ../triggers/config.sdd, /src/users/user.sdd, @async_trait, @serde_json.
 
 Tasks:
+  [ ] Amendement 2026-12-26 (`FR-11`) : le step et son déclencheur sont déclarés au montage même sans fournisseur (un `set_provider` ultérieur doit suffire) ; sans fournisseur, une exécution ne fait aucune requête de réservation et réussit. Test d'abord. Amender le `Must` correspondant à la livraison.
   [x] Lot 3, case E11 : tests d'abord (un par `Scenario`), puis ./step.rs ; déclarer `pub mod step;` dans ./mod.rs.
       Validé 2026-11-29 (synthèse validator PASS : quatre tests joués sur `embedding`
       et `--all-features` ; refus du run d'utilisateur sans aucune requête, rapport
