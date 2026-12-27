@@ -32,10 +32,13 @@ Must:
       recherche ;
     2. `vector_ids` (/src/embedding/search.sdd, case S4a) sous la **même** portée (condition `subject`, `level`, `reference`), `limit` de lymaille
       borné par `MAX_SEARCH_LIMIT` ;
-    3. `None` (fournisseur absent, en panne, hors délai) : `Err(SemanticSearchError::new(SEARCH_UNAVAILABLE))` — **aucun repli par mot-clé**
-      (`FR-6`) ;
-    4. relire le `memory_id` des `vector_id` trouvés, sous la même condition, et rendre `(score, memory_id)` dans l'ordre des distances,
-      `score = 1 − distance / 2` (croissant avec la proximité).
+    3. `None` (fournisseur absent, en panne, hors délai) : `Err(SemanticSearchError::new(SEARCH_UNAVAILABLE))` — **aucun repli par mot-clé** : les mots complètent la
+      voie vectorielle, ils ne la remplacent pas (`FR-6`, `DEC-6`) ;
+    4. relire le `memory_id` des `vector_id` trouvés, sous la même condition, avec `score = 1 − distance / 2` (croissant avec la proximité) ;
+    5. recherche par les mots (`DEC-6`) : sous la même condition, les Memory dont le titre et le corps réunis contiennent TOUS les mots de la requête
+      (découpée aux blancs), sans tenir compte de la casse, `%`, `_` et `\` pris littéralement (échappement de /src/embedding/search.sdd) ;
+    6. rendre d'abord les Memory de l'étape 5, au score `1.0`, ordonnées entre elles par leur rang vectoriel puis par `memory_id` pour celles que
+      l'étape 2 n'a pas rendues, puis les autres résultats vectoriels à leur score ; sans doublon, `limit` au total.
   `SkillIndex::search(query, limit)` : vectoriser la requête, puis les textes des skills de l'index **absents du cache** ; le cache est global au
     processus, LRU de `SKILL_CACHE_MAX` entrées, clé (empreinte `sha256` du texte, modèle, dimension) ; rendre au plus `limit` couples
     `(score, nom)` par similarité cosinus décroissante, `score` dans `[0, 1]` comme ci-dessus. Fournisseur absent ou en panne :
@@ -53,6 +56,7 @@ Depends on:
   /src/embedding/search.sdd, /src/embedding/reconcile.sdd, ./store/vector.sdd, `lymaille`, `vynil_core`.
 
 Tasks:
+  [ ] 0.11.0 recherche mixte des Memory (étapes 5 et 6 ; Scenario « un mot exact passe devant ») ; test d'abord (banc PostgreSQL).
   [x] Lot 7, case S4 (après /src/embedding/search.sdd S4a) : tests d'abord (`Scenario` « la recherche reste dans sa portée », « une Memory écrite est trouvée aussitôt », « un
     fournisseur en panne échoue sans repli » ; banc PostgreSQL, `banc_pg`), puis `MemoryIndex`.
     Validé le 2026-12-04 (validator, Claude Sonnet) : portée identique pour la réconciliation, la recherche et la relecture ; score 1 − d/2 ; None → SEARCH_UNAVAILABLE ; aucune trace porteuse de contenu ; block_on vérifié depuis un runtime multi_thread ; mutations portée, réconciliation, None→vide et score rouges ; relecture sans portée équivalente (vector_id UNIQUE) ; test ajouté « une panne de réconciliation n'empêche pas la recherche » (Must), mutation correspondante rouge ; banc lymaille::semantic 4/4 ; batterie de case verte.
@@ -62,6 +66,11 @@ Tasks:
 
 Done when:
   Les `Scenario` sont verts (banc PostgreSQL pour `MemoryIndex`).
+
+Scenario: un mot exact passe devant
+  Given trois Memory d'`alice` dont la plus éloignée de la requête contient « Tailwind » dans son corps, et une Memory de `bob` qui le contient aussi
+  When l'index d'`alice` cherche « tailwind » avec une limite de 2
+  Then la Memory d'`alice` qui contient le mot revient en premier au score 1, suivie de la plus proche ; rien de `bob`
 
 Scenario: la recherche reste dans sa portée
   Given des Memory vectorisées d'`alice` au niveau utilisateur, d'`alice` au niveau session `s1`, et de `bob` au niveau utilisateur, la plus proche de la requête étant celle de `bob`

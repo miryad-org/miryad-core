@@ -106,6 +106,13 @@ Donner aux agents des sessions assemblées par la crate une mémoire qu'ils peuv
     - **Consequences:** aucune migration ; l'interdit de `SpecDD /src/lymaille/store/purge.sdd` se restreint aux mémoires utilisateur ; une purge interrompue entre les deux suppressions se complète au passage suivant. Limite assumée (relevée à la validation du lot 4 M8, 2026-12-03) : sans transaction englobante, une session reprise pile entre les deux suppressions garde sa ligne mais a perdu sa mémoire ; il faut une session inactive au-delà de la rétention et reprise dans cette fenêtre de quelques millisecondes.
     - **Source:** user instruction, 2026-12-01
 
+- **DEC-6 - La recherche de Memory est mixte : les mots complètent le sens** (2026-12-27)
+    - **Context:** sur des notes longues à plusieurs sujets, une requête d'un mot (« Tailwind ») classait la seule note qui le contient avant-dernière.
+    - **Decision:** les Memory contenant tous les mots de la requête passent devant les résultats vectoriels. Ce n'est pas un repli : sans fournisseur,
+      la recherche échoue toujours (`FR-6`). Les skills restent purement vectoriels.
+    - **Alternatives:** fusion de rangs pondérée (écartée : moins lisible) ; changer de modèle seulement (insuffisant pour un terme exact).
+    - **Source:** user instruction, 2026-12-27
+
 ## SpecDD Realization
 
 - Premier lot (montage, specs rédigées le 2026-12-01) : `SpecDD /src/lymaille/natives.sdd` (`FR-1`, `FR-2`), `/src/lymaille/interactive/assemble.sdd` et `/src/workflow/subagent_step.sdd` (`FR-1`, `FR-2`, `FR-8`), `/src/lymaille/host_module.sdd` (noms réservés), `/src/lymaille/store/purge.sdd` (`FR-7`), `/src/lymaille/mod.sdd`, `/miryad-core.sdd` (lot 4).
