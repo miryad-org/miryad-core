@@ -12,6 +12,7 @@
 //! serveur MCP refusé…) reste dans une trace `tracing::warn!` à **message fixe**, jamais dans
 //! l'erreur, un `Debug` ni une trace à contenu (sujet, jeton, nom de sous-agent, tâche).
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -27,9 +28,9 @@ use ::lymaille::{
 
 use crate::workflow::subagent_step::{DelegatedRun, SubagentStep};
 
-/// Portée de tour (`./launcher.sdd`) : le contexte de toolsets de la session et le jeton
-/// interactif du tour, posés par l'assemblage à chaque montage. Le `Debug` est manuel — jamais le
-/// jeton, jamais le contexte.
+/// Portée de tour (`./launcher.sdd`) : le contexte de toolsets de la session, le jeton
+/// interactif du tour et les cibles de délégation du tour, posés par l'assemblage à chaque
+/// montage. Le `Debug` est manuel — jamais le jeton, jamais le contexte, jamais les cibles.
 #[derive(Clone)]
 pub(crate) struct TurnScope {
     /// Le contexte **stocké** de toolsets de la session, lu seul — `None` pour une session sans
@@ -38,6 +39,12 @@ pub(crate) struct TurnScope {
     context: Option<ToolsetContext>,
     /// Le jeton interactif du tour — `None` pour un tour automatique ou une session sans jeton.
     token: Option<Zeroizing<String>>,
+    /// Les cibles de délégation du tour : nom désignable → contexte où le sous-agent travaille
+    /// alors (amendement 0.11.0, `./launcher.sdd`) — lus par l'assemblage depuis
+    /// `LymailleHost::delegation_targets` (`./../interactive/assemble.sdd`) et remis ici à chaque
+    /// tour. **Sans consommateur au lancement pour l'instant** : le champ est posé, `launch` ne
+    /// le lit pas encore.
+    targets: BTreeMap<String, ToolsetContext>,
 }
 
 impl fmt::Debug for TurnScope {
@@ -47,12 +54,20 @@ impl fmt::Debug for TurnScope {
 }
 
 impl TurnScope {
-    /// Construit la portée de tour : le contexte **stocké** de toolsets de la session (ou `None`)
-    /// et le jeton interactif du tour — posée par l'assemblage à chaque montage
-    /// (`./../interactive/assemble.sdd`, lot 9 run G-b).
+    /// Construit la portée de tour : le contexte **stocké** de toolsets de la session (ou `None`),
+    /// le jeton interactif du tour et les cibles de délégation du tour (amendement 0.11.0) — posée
+    /// par l'assemblage à chaque montage (`./../interactive/assemble.sdd`, lot 9 run G-b).
     #[must_use]
-    pub(crate) const fn new(context: Option<ToolsetContext>, token: Option<Zeroizing<String>>) -> Self {
-        Self { context, token }
+    pub(crate) fn new(
+        context: Option<ToolsetContext>,
+        token: Option<Zeroizing<String>>,
+        targets: BTreeMap<String, ToolsetContext>,
+    ) -> Self {
+        Self {
+            context,
+            token,
+            targets,
+        }
     }
 }
 
@@ -90,6 +105,16 @@ impl LauncherScope {
         lock(&self.inner)
             .as_ref()
             .is_some_and(|scope| scope.token.is_some())
+    }
+
+    /// Noms (triés) des cibles posées à la portée — test accessor only
+    /// (`./../interactive/assemble.sdd`, amendement 0.11.0) : les noms désignables des cibles de
+    /// délégation du tour, jamais les contextes ni aucun contenu d'hôte.
+    #[cfg(test)]
+    pub(crate) fn cibles_posees(&self) -> Vec<String> {
+        lock(&self.inner)
+            .as_ref()
+            .map_or_else(Vec::new, |scope| scope.targets.keys().cloned().collect())
     }
 
     /// Un **clone** de la portée courante : le run en garde sa propre copie — effacer la portée à
@@ -542,6 +567,7 @@ mod tests {
                     .expect("le contexte de test se construit"),
             ),
             token: None,
+            targets: BTreeMap::new(),
         }
     }
 
@@ -665,6 +691,7 @@ mod tests {
         scope.set(TurnScope {
             context: Some(contexte),
             token: None,
+            targets: BTreeMap::new(),
         });
         let launcher = Arc::new(SessionSubagentLauncher::new(
             Arc::new(step),
@@ -761,6 +788,7 @@ mod tests {
                     .expect("le contexte de test se construit"),
             ),
             token: Some(Zeroizing::new("JETON-TOUR".to_owned())),
+            targets: BTreeMap::new(),
         });
         let launcher = Arc::new(SessionSubagentLauncher::new(
             Arc::new(step),
@@ -822,6 +850,7 @@ mod tests {
                     .expect("le contexte de test se construit"),
             ),
             token: Some(Zeroizing::new("s3cr3t-token".to_owned())),
+            targets: BTreeMap::new(),
         };
         let rendu_tour = format!("{:?}", tour.clone());
         let scope = LauncherScope::default();

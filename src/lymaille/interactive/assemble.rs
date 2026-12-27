@@ -932,7 +932,7 @@ async fn assemble_with(
     // `DEC-8` (d)) ; la boîte du pilote est donnée au coureur. Sans pilote, rien ne change.
     #[cfg(feature = "workflow")]
     if let Some(entry) = delegation_entry.as_ref() {
-        entry.scope.set(delegation_du_tour(&scope, token.as_ref()));
+        entry.scope.set(delegation_du_tour(&scope, token.as_ref(), BTreeMap::new()));
         entry.pump.set_sources(sources);
         runner.with_inbox(entry.driver.inbox());
     }
@@ -1117,6 +1117,13 @@ fn empty_context() -> Result<ToolsetContext, LymailleError> {
 /// Message fixe d'une panne de l'hôte sur `context_toolsets` (issue #116) : [`HostError`] ne porte
 /// aucun contenu, la crate rend sa propre phrase — jamais le nom du contexte ni l'appelant.
 const HOST_TOOLSETS_FAILED: &str = "host context toolsets failed";
+
+/// Message fixe d'une panne de l'hôte sur la délégation (amendement 0.11.0, `./assemble.sdd`) :
+/// [`HostError`] ne porte aucun contenu, la crate rend sa propre phrase — jamais le nom du
+/// contexte, l'appelant, une cible ni un texte venu de l'hôte. Une telle panne fait échouer le
+/// tour, comme [`HOST_TOOLSETS_FAILED`].
+#[cfg(feature = "workflow")]
+const HOST_DELEGATION_FAILED: &str = "host delegation failed";
 
 /// Ajout d'une toolset par l'hôte à un contexte **stocké** selon l'appelant (issue #116, DSD
 /// `DEC-36`). Rend le contexte complété, les noms **réellement ajoutés** (pas un doublon de la
@@ -2507,11 +2514,13 @@ async fn modules_delegation(
 
 /// La portée de tour posée sur le pilote à chaque assemblage (lot 9, run G-b, case G4,
 /// `Must` (d)) : le contexte **stocké** de la session (issue #116 — un run délégué le complète
-/// lui-même pour son sujet, `../../workflow/subagent_step.sdd`) et un clone du jeton du tour. Une
-/// session sans contexte lié porte `None` — aucun contexte factice n'est rendu au sous-agent.
+/// lui-même pour son sujet, `../../workflow/subagent_step.sdd`), un clone du jeton du tour et les
+/// cibles de délégation du tour (amendement 0.11.0 — `LymailleHost::delegation_targets`, relues à
+/// chaque tour par `session_delegation`). Une session sans contexte lié porte `None` — aucun
+/// contexte factice n'est rendu au sous-agent.
 #[cfg(feature = "workflow")]
-fn delegation_du_tour(scope: &Scope, token: Option<&Zeroizing<String>>) -> TurnScope {
-    TurnScope::new(scope.stored.clone(), token.cloned())
+fn delegation_du_tour(scope: &Scope, token: Option<&Zeroizing<String>>, cibles: BTreeMap<String, ToolsetContext>) -> TurnScope {
+    TurnScope::new(scope.stored.clone(), token.cloned(), cibles)
 }
 
 /// Les sous-agents déclarés (`Must` (b), lot 9) : ceux que `delegable_subagents` de `lymaille`
