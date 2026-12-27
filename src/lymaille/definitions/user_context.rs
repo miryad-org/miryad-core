@@ -54,12 +54,13 @@ pub struct Model {
     #[schema(value_type = Object)]
     #[ts(as = "::lymaille::ToolsetContext")]
     pub context: serde_json::Value,
-    /// Référence par `name` à un type de contexte du catalogue (`../definitions/context_type.rs`
-    /// — arbitrage `DEC-28` du 2026-11-05) : la nature, l'agent par défaut et les agents autorisés
+    /// Référence par `name` à un type de contexte — du catalogue (`../definitions/context_type.rs`,
+    /// `G_…`, arbitrage `DEC-28` du 2026-11-05) ou privé (`../definitions/private_context_type.rs`,
+    /// amendement 0.11.0 `DEC-39`) : la nature, l'agent par défaut et les agents autorisés
     /// des sessions ouvertes sur ce contexte en viennent. `None` : le contexte ne précise aucun
-    /// type, l'ouverture de session le refuse (`../interactive/manager.sdd`) ; l'existence du type
-    /// est vérifiée à l'ouverture, pas au hook (hook synchrone sans connexion) ; le hook ne
-    /// contrôle que la **forme** de la référence, comme `./catalog_context.rs`.
+    /// type, l'ouverture de session le refuse (`../interactive/manager.sdd`) ; l'existence du type,
+    /// chez le propriétaire du contexte, est vérifiée à l'ouverture, pas au hook ; le hook ne
+    /// contrôle que la **forme** de la référence (`H_…` et formes invalides refusés).
     pub context_type: Option<String>,
     /// Horodatage de création, posé par le hook de création. Facultative dans le corps : la valeur
     /// du client est ignorée, l'instant de création est celui du serveur (issue #128).
@@ -225,14 +226,17 @@ impl Entity {
             ActiveValue::Set(reference) | ActiveValue::Unchanged(reference) => reference.as_deref(),
             ActiveValue::NotSet => None,
         };
-        if reference
-            .is_some_and(|reference| !matches!(identity::classify(reference), Ok(identity::IdKind::Catalog)))
-        {
-            // Issue #74, périmètre étendu (amendement du 2026-11-13, même porte que
-            // `./catalog_context.rs`) : les types de contexte n'existent que dans le catalogue
-            // (`G_…`, `./context_type.sdd`, `DEC-28` révisé) — un contexte privé référence donc
-            // un type `G_…` ; un nom privé ou `H_…` est refusé. L'existence n'est vérifiée qu'à
-            // l'ouverture : le hook ne juge que la forme.
+        if reference.is_some_and(|reference| {
+            !matches!(
+                identity::classify(reference),
+                Ok(identity::IdKind::Private | identity::IdKind::Catalog)
+            )
+        }) {
+            // Amendement 0.11.0 (DSD `DEC-39`) : un `context_type` posé désigne un type du
+            // catalogue (`G_…`, `./context_type.rs`) ou un type privé (nom `Private`,
+            // `./private_context_type.rs`) ; un identifiant `H_…`, une forme invalide ou une casse
+            // réservée (`g_…`, `h_…`) restent refusés. L'existence, chez le propriétaire du
+            // contexte, n'est vérifiée qu'à l'ouverture : le hook ne juge que la forme.
             return Err(HookError::new("user context type reference is not a valid name"));
         }
         active.name = ActiveValue::Set(name);
@@ -781,11 +785,11 @@ mod tests {
     }
 
     /// Scenario « un contexte privé référence un type du catalogue » (issue #74, périmètre
-    /// étendu, amendement du 2026-11-13) : `context_type` posé doit être de forme catalogue —
-    /// `classify` = `Catalog` (les types de contexte n'existent que dans le catalogue,
-    /// `./context_type.sdd`). `None` (ou absent) traverse le hook, et une référence `G_…` traverse
-    /// inchangée : l'existence du type est vérifiée à l'ouverture de session, pas ici.
-    /// `before_update` sur la même référence, sans changement de nom, est accepté.
+    /// étendu, amendement du 2026-11-13 ; conservé par l'amendement 0.11.0 `DEC-39`) : une
+    /// référence catalogue `G_home` traverse le hook inchangée — l'existence du type est
+    /// vérifiée à l'ouverture de session, pas ici. `None` (ou absent) traverse également.
+    /// `before_update` sur la même référence, sans changement de nom, est accepté. La référence
+    /// **privée** est couverte par `un_contexte_prive_reference_un_type_prive` (DEC-39).
     #[tokio::test]
     async fn un_contexte_prive_reference_un_type_du_catalogue() {
         let db = db_avec_compte("sujet-de-test").await;
@@ -835,13 +839,52 @@ mod tests {
         );
     }
 
-    /// Scenario « une référence privée ou hôte à un type est refusée » (issue #74) : un nom privé
-    /// (`home`), un identifiant `H_…` ou de casse réservée (`g_home`), une forme invalide (`a-b`,
-    /// vide) ne sont pas des références de type du catalogue. Le `HookError` ne porte aucun code
-    /// `MRD-*` et n'échoe pas la valeur.
+    /// Amendement 0.11.0 (DSD `DEC-39`) : un `context_type` posé peut désigner un type **privé**
+    /// (nom `Private`, `./private_context_type.sdd`) comme un type du catalogue. Une référence
+    /// privée `home` traverse le hook inchangée à la création comme à la mise à jour : son
+    /// existence chez le propriétaire du contexte est vérifiée à l'ouverture de session
+    /// (`../interactive/manager.sdd`, amendement 0.11.0), jamais par le hook.
     #[tokio::test]
-    async fn une_reference_privee_ou_hote_a_un_type_est_refusee() {
-        for reference in ["", "home", "H_home", "g_home", "a-b", "h_cluster"] {
+    async fn un_contexte_prive_reference_un_type_prive() {
+        let db = db_avec_compte("sujet-de-test").await;
+        let cree = Entity::before_create(
+            &db,
+            ActiveModel {
+                context_type: Set(Some("home".to_string())),
+                ..active_avec(contexte("dev", ContextLevel::User, json!({})))
+            },
+            &principal(),
+        )
+        .await
+        .expect("une référence privée est acceptée sans contrôle d'existence (DEC-39)");
+        assert_eq!(
+            cree.context_type,
+            Set(Some("home".to_string())),
+            "le hook ne réécrit pas la référence"
+        );
+        assert_eq!(cree.name, Set("dev".to_string()));
+        let mis_a_jour = Entity::before_update(
+            &db,
+            ActiveModel {
+                context_type: Set(Some("home".to_string())),
+                ..active_avec(contexte("dev", ContextLevel::User, json!({})))
+            },
+            &modele(1, "dev"),
+            &principal(),
+        )
+        .await
+        .expect("une mise à jour sur une référence privée, nom inchangé, est acceptée");
+        assert_eq!(mis_a_jour.name, Set("dev".to_string()));
+    }
+
+    /// Refus de la règle `context_type` (amendement 0.11.0, DSD `DEC-39`) : un identifiant hôte
+    /// (`H_home`) et les formes invalides ou de casse réservée (`""`, `g_home`, `h_cluster`,
+    /// `a-b`) ne sont pas des références de type — le nom privé (`home`) n'est **plus** refusé,
+    /// il est accepté par `un_contexte_prive_reference_un_type_prive`. Le `HookError` ne porte
+    /// aucun code `MRD-*` et n'échoe pas la valeur.
+    #[tokio::test]
+    async fn une_reference_hote_ou_invalide_a_un_type_est_refusee() {
+        for reference in ["", "H_home", "g_home", "a-b", "h_cluster"] {
             let active = ActiveModel {
                 context_type: Set(Some(reference.to_string())),
                 ..active_avec(contexte("dev", ContextLevel::User, json!({})))
@@ -861,7 +904,7 @@ mod tests {
                         "le refus n'échoe pas la valeur : {erreur:?}"
                     );
                 }
-                Ok(_) => panic!("`{reference}` n'est pas une référence de type du catalogue"),
+                Ok(_) => panic!("`{reference}` n'est pas une référence de type valide"),
             }
         }
     }
