@@ -27,6 +27,23 @@ pub fn migrations() -> Vec<Box<dyn sea_orm_migration::MigrationTrait>> {
     ]
 }
 
+/// Sixième migration du module — « Amendement du 2026-12-27 (DSD
+/// `miryad-core/lymaille#DEC-39`, tâche 0.11.0 de `src/lymaille/migration.sdd`) » : les types de
+/// contexte **personnels** (`miryad_lymaille_user_context_types`, contrat de
+/// `./definitions/private_context_type.sdd`). Rendue **séparément** de [`migrations`] : la chaîne
+/// centrale (`crate::migration::Migrator`) assemble `migrations()` en milieu de liste — avant les
+/// entrées des stores (`../store/draft_migration.sdd`, `../store/agent_migration.sdd`) — et cette
+/// migration, postérieure à toutes, doit aller en **toute fin de liste** sans rompre l'ordre
+/// chronologique de la chaîne centrale (règle `mYYYYMMDD_NNNNNN_nom` de `../migration/mod.sdd`).
+/// Même motif que `../store/draft_migration.sdd` et `../store/agent_migration.sdd` : une fonction
+/// dédiée, enchaînée en fin de liste par le `Migrator` central.
+#[must_use]
+pub(crate) fn user_context_types_migrations() -> Vec<Box<dyn sea_orm_migration::MigrationTrait>> {
+    vec![Box::new(
+        m20261227_000001_lymaille_user_context_types::Migration,
+    )]
+}
+
 /// Première migration du module (lot 1) : pose les huit tables puis les index. Les tables
 /// internes `context_types` et `contexts` ne sont plus dans sa liste : exception du 2026-11-04
 /// (`/AGENTS.md`, feature jamais déployée), amendement en place autorisé, remplacées par les
@@ -908,6 +925,108 @@ mod m20261122_000001_lymaille_toolset_provenance {
                             .await?;
                     }
                 }
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Sixième migration du module — « Amendement du 2026-12-27 (DSD
+/// `miryad-core/lymaille#DEC-39`, tâche 0.11.0 de `src/lymaille/migration.sdd`) » : les types de
+/// contexte **personnels** de `./definitions/private_context_type.sdd`. Nouvelle migration
+/// additive (règle par défaut de `/AGENTS.md`, aucune exception) : les cinq migrations committées
+/// du module restent immuables. Son `up` crée `IF NOT EXISTS`
+/// `miryad_lymaille_user_context_types` : `id` PK entière auto-incrémentée, `owner_id` INTEGER NOT
+/// NULL, `name` et `version` TEXT NOT NULL, `allowed_agents` JSON NOT NULL, `active` et `draft`
+/// JSON nullables (DSD `DEC-18`), `created_at` TIMESTAMP WITH TIME ZONE NOT NULL — **aucune**
+/// colonne `script_grants` (un type privé n'accorde aucun droit de script), aucune `FOREIGN KEY`
+/// (couplage lâche, comme `owner_id` des lignes privées). Unicité `(owner_id, name)` posée comme
+/// index unique nommé `uq_miryad_lymaille_user_context_types_owner_name` (même motif que
+/// `uq_miryad_lymaille_user_contexts_owner_name` du lot 2). Son `down` est strict : `drop_table`
+/// sans `if_exists`, la table tombe avec son index. Rendue par
+/// [`super::user_context_types_migrations`], enchaînée en toute fin de liste par le `Migrator`
+/// central — jamais par [`super::migrations`], assemblée en milieu de chaîne.
+mod m20261227_000001_lymaille_user_context_types {
+    use sea_orm_migration::prelude::*;
+
+    use super::{TableSpec, id, json, opt_json, owner, table_name, text, timestamp};
+
+    /// Nom de migration (`src/lymaille/migration.sdd`, amendement du 2026-12-27, DSD `DEC-39`),
+    /// explicite : le `DeriveMigrationName` donnerait le stem du fichier parent (`migration`).
+    const NAME: &str = "m20261227_000001_lymaille_user_context_types";
+
+    /// Index unique `(owner_id, name)` — même motif que `uq_miryad_lymaille_user_contexts_owner_name`
+    /// du lot 2 (contrat `Must` : unicité par propriétaire, pas une unicité monocolonne).
+    const UNIQUE_INDEX: &str = "uq_miryad_lymaille_user_context_types_owner_name";
+
+    /// Sixième migration du module, rendue par `super::user_context_types_migrations()`.
+    pub(crate) struct Migration;
+
+    /// La table unique de l'amendement : forme privée (`owner_id`, unicité par propriétaire),
+    /// colonnes du contrat `Must` de `../definitions/private_context_type.sdd` — aucune colonne
+    /// `script_grants` (un type privé n'accorde aucun droit de script).
+    fn table_specs() -> Vec<TableSpec> {
+        vec![TableSpec {
+            suffix: "user_context_types",
+            columns: vec![
+                id(),
+                owner("owner_id"),
+                text("name"),
+                text("version"),
+                json("allowed_agents"),
+                opt_json("active"),
+                opt_json("draft"),
+                timestamp("created_at"),
+            ],
+            primary_key: &[],
+        }]
+    }
+
+    impl MigrationName for Migration {
+        fn name(&self) -> &str {
+            NAME
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl MigrationTrait for Migration {
+        /// Création `IF NOT EXISTS` de la table et de son index unique : le rejeu ne fait rien
+        /// (règle du `Must` parent).
+        async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+            for spec in table_specs() {
+                let mut statement = Table::create();
+                statement
+                    .table(Alias::new(table_name(spec.suffix)))
+                    .if_not_exists();
+                for column in spec.columns {
+                    statement.col(column);
+                }
+                manager.create_table(statement.take()).await?;
+            }
+            let mut index = Index::create();
+            index
+                .unique()
+                .if_not_exists()
+                .name(UNIQUE_INDEX)
+                .table(Alias::new(table_name("user_context_types")));
+            index.col(Alias::new("owner_id"));
+            index.col(Alias::new("name"));
+            manager.create_index(index.take()).await?;
+            Ok(())
+        }
+
+        /// Remontée stricte, non idempotent (règle de `src/migration/mod.sdd`) : `drop_table` sans
+        /// `if_exists` — la table tombe avec son index (les deux backends lient l'index à sa
+        /// table).
+        async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+            for spec in table_specs().iter().rev() {
+                manager
+                    .drop_table(
+                        Table::drop()
+                            .table(Alias::new(table_name(spec.suffix)))
+                            .to_owned(),
+                    )
+                    .await?;
             }
             Ok(())
         }

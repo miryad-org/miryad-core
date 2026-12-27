@@ -1,7 +1,7 @@
 //! Ressources de définition de l'hôte `lymaille` (feature `lymaille`) — contrat porté par
 //! `./mod.sdd`, amendé lot 2 (DSD `DEC-19`, `DEC-20`).
 //!
-//! Dix entités `MiryadResource`, deux familles, administrées par le CRUD REST et MCP générique de
+//! Onze entités `MiryadResource`, deux familles, administrées par le CRUD REST et MCP générique de
 //! la crate — le montage applicatif (`rest::resource_router`) n'est pas de ce module, et aucune
 //! ressource n'est enregistrée par défaut :
 //!
@@ -28,7 +28,10 @@
 //!   propriétaire, écrites par les stores ;
 //! - [`private_toolset::Entity`](crate::lymaille::definitions::private_toolset::Entity) — `lymaille_toolsets` : toolsets privés, version active et
 //!   brouillon sur la même ligne ;
-//! - [`user_context::Entity`](crate::lymaille::definitions::user_context::Entity) — `lymaille_contexts` : contextes de toolset personnels.
+//! - [`user_context::Entity`](crate::lymaille::definitions::user_context::Entity) — `lymaille_contexts` : contextes de toolset personnels ;
+//! - [`private_context_type::Entity`](crate::lymaille::definitions::private_context_type::Entity) — `lymaille_context_types` : types de contexte
+//!   personnels (seconde ressource de la paire des types de contexte, DSD
+//!   `miryad-core/lymaille#DEC-39`), sans aucun droit de script.
 //!
 //! Agents et toolsets du catalogue portent un identifiant préfixé `G_` (DSD `DEC-9`), refusé sur
 //! les lignes privées (DSD `DEC-19`). Les tables internes (sessions, mémoires) n'ont pas d'entité
@@ -40,7 +43,7 @@
 //! `workflow::definition::Entity`). Les secrets n'y figurent jamais : un `provider` ni un
 //! `mcp_server` ne portent que des références, validées comme telles à l'écriture.
 //!
-//! Dérives de schéma (amendement du 2026-11-13, issues #79 et #72) : chacun des dix `Model`
+//! Dérives de schéma (amendement du 2026-11-13, issues #79 et #72) : chacun des onze `Model`
 //! dérive `utoipa::ToSchema` sous la feature `lymaille` — qui implique `db` — pour que
 //! `rest::openapi::resource_openapi::<Entity>()` compile sur chaque ressource ; la dérive
 //! `ts_rs::TS` (issue #72, exportée par ../interactive/event.sdd, typage des colonnes JSON par
@@ -78,6 +81,11 @@ pub mod catalog_context;
 /// Contextes de toolset personnels, `OwnerOnly` (`src/lymaille/definitions/user_context.sdd`).
 pub mod user_context;
 
+/// Types de contexte personnels de leur propriétaire, seconde ressource de la paire des types de
+/// contexte, sans aucun droit de script, `OwnerOnly`
+/// (`src/lymaille/definitions/private_context_type.sdd`, DSD `miryad-core/lymaille#DEC-39`).
+pub mod private_context_type;
+
 /// Serveurs MCP déclarés par l'admin, références seules, `AdminOnly` en lecture comme en écriture
 /// (`src/lymaille/definitions/mcp_server.sdd`).
 pub mod mcp_server;
@@ -89,6 +97,7 @@ mod tests {
     use super::context_type;
     use super::mcp_server;
     use super::private_agent;
+    use super::private_context_type;
     use super::private_toolset;
     use super::profile;
     use super::provider;
@@ -96,11 +105,12 @@ mod tests {
     use super::user_context;
     use crate::resource::MiryadResource as _;
 
-    /// Scenario « les quatre entités sont atteignables », étendu par l'amendement lot 2 : les dix
-    /// chemins (`definitions::<module>::Entity`) résolvent et leurs `resource_name()` sont
-    /// distincts deux à deux (le montage du moteur refuserait un doublon).
+    /// Scenario « les quatre entités sont atteignables », étendu par l'amendement lot 2 puis par
+    /// la paire des types de contexte (DSD `miryad-core/lymaille#DEC-39`) : les onze chemins
+    /// (`definitions::<module>::Entity`) résolvent et leurs `resource_name()` sont distincts deux
+    /// à deux (le montage du moteur refuserait un doublon).
     #[test]
-    fn les_dix_ressources_sont_atteignables_et_leurs_noms_distincts() {
+    fn les_onze_ressources_sont_atteignables_et_leurs_noms_distincts() {
         let noms = [
             agent::Entity::resource_name(),
             toolset::Entity::resource_name(),
@@ -111,6 +121,7 @@ mod tests {
             context_type::Entity::resource_name(),
             catalog_context::Entity::resource_name(),
             user_context::Entity::resource_name(),
+            private_context_type::Entity::resource_name(),
             mcp_server::Entity::resource_name(),
         ];
         assert_eq!(
@@ -125,6 +136,7 @@ mod tests {
                 "lymaille_catalog_context_types",
                 "lymaille_catalog_contexts",
                 "lymaille_contexts",
+                "lymaille_context_types",
                 "lymaille_mcp_servers",
             ],
             "les noms documentés dans le bloc `//!` sont ceux des ressources"
@@ -140,7 +152,7 @@ mod tests {
     }
 
     // ── Issue #128 (`./mod.sdd`, amendement du 2026-12-13) — le moteur générique ─────────
-    // Les tests ci-dessus et les tests-hooks des dix enfants prouvent les hooks en direct ;
+    // Les tests ci-dessus et les tests-hooks des onze enfants prouvent les hooks en direct ;
     // ceux-ci passent par le moteur utilisé par REST et MCP (`rest::core::create` puis
     // `rest::core::update`) : un corps qui omet `id`, `created_at`, `owner_id` et les colonnes
     // recalculées par les hooks est accepté, `id` et `created_at` sont posés par le serveur,
@@ -521,6 +533,7 @@ mod tests {
         schema_entre_sans_requis::<context_type::Entity>("LymailleCatalogContextTypes");
         schema_entre_sans_requis::<catalog_context::Entity>("LymailleCatalogContexts");
         schema_entre_sans_requis::<user_context::Entity>("LymailleContexts");
+        schema_entre_sans_requis::<private_context_type::Entity>("LymailleContextTypes");
         schema_entre_sans_requis::<mcp_server::Entity>("LymailleMcpServers");
     }
 

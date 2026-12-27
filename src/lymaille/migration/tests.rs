@@ -1,4 +1,4 @@
-use super::{Migration, TABLE_PREFIX, migrations};
+use super::{Migration, TABLE_PREFIX, migrations, user_context_types_migrations};
 use sea_orm::{ConnectionTrait, Database, DatabaseConnection};
 use sea_orm_migration::prelude::*;
 
@@ -1249,5 +1249,184 @@ async fn toolset_provenance_down_retire_les_colonnes_de_provenance() {
             .await
             .expect("has_column probe succeeds"),
         "le down de la provenance des toolsets ne touche pas les colonnes de provenance des autres tables du catalogue (issue #73)"
+    );
+}
+
+// ── Amendement du 2026-12-27 (DSD `miryad-core/lymaille#DEC-39`, tâche 0.11.0) : les types de
+// contexte d'utilisateur ────────────────────────────────────────────────────────────────────────
+
+/// La sixième migration du module n'est pas dans [`migrations`] : la chaîne centrale
+/// (`crate::migration::Migrator`) assemble `migrations()` en milieu de liste — avant les entrées
+/// des stores — et cette migration, postérieure à toutes, est rendue par la fonction dédiée
+/// `user_context_types_migrations()` pour aller en **toute fin de liste**. Dispatch par cette
+/// fonction, même motif que [`lot2`].
+fn user_context_types() -> Box<dyn MigrationTrait> {
+    let entries = user_context_types_migrations();
+    assert_eq!(
+        entries.len(),
+        1,
+        "la fonction dédiée rend l'entrée des types de contexte d'utilisateur"
+    );
+    entries
+        .into_iter()
+        .next()
+        .expect("la liste dédiée n'est jamais vide")
+}
+
+/// Design de l'amendement 2026-12-27 : `migrations()` du module reste les **cinq** entrées
+/// assemblées en milieu de chaîne centrale — la migration dédiée n'y figure pas (sinon l'ordre
+/// chronologique de la chaîne centrale serait rompu : les entrées des stores
+/// `m20261205_*`/`m20261212_000001` lui sont postérieures).
+#[test]
+fn la_migration_des_types_personnels_n_est_pas_dans_migrations() {
+    assert!(
+        !migrations()
+            .iter()
+            .any(|entree| entree.name() == "m20261227_000001_lymaille_user_context_types"),
+        "migrations() du module reste les cinq entrées du `Must` (lot 1, lot 2, provenance #73, journal #81, provenance des toolsets 0.4.0)"
+    );
+}
+
+/// Colonnes de `miryad_lymaille_user_context_types` (contrat `Must` de
+/// `../definitions/private_context_type.sdd`, amendement du 2026-12-27) : **aucune** colonne
+/// `script_grants` — un type privé n'accorde aucun droit de script.
+const USER_CONTEXT_TYPES_COLUMNS: [&str; 8] = [
+    "id",
+    "owner_id",
+    "name",
+    "version",
+    "allowed_agents",
+    "active",
+    "draft",
+    "created_at",
+];
+
+/// L'index unique `(owner_id, name)` — même motif que `uq_miryad_lymaille_user_contexts_owner_name`
+/// du lot 2, sondé comme les autres par `has_index`.
+const USER_CONTEXT_TYPES_INDEX: &str = "uq_miryad_lymaille_user_context_types_owner_name";
+
+/// Ligne de `user_context_types` : `owner_id` + `name` et les colonnes NOT NULL.
+async fn insert_user_context_type(
+    db: &DatabaseConnection,
+    owner_id: i64,
+    name: &str,
+) -> Result<(), sea_orm::DbErr> {
+    db.execute_unprepared(&format!(
+        "INSERT INTO {TABLE_PREFIX}user_context_types (owner_id, name, version, allowed_agents, created_at) \
+             VALUES ({owner_id}, '{name}', '1.0.0', '[]', '2026-12-27T00:00:00Z')"
+    ))
+    .await
+    .map(|_| ())
+}
+
+/// Scenario (amendement du 2026-12-27, DSD `DEC-39`) : « up crée la table des types de contexte
+/// d'utilisateur avec son unicité ». `has_table`/`has_column`/`has_index` sur la table et les huit
+/// colonnes du contrat ; le rejeu du `up` est idempotent (`if_not_exists`, règle du `Must` parent).
+#[tokio::test]
+async fn user_context_types_up_cree_sa_table_avec_son_uninite() {
+    let db = fresh_db().await;
+    let manager = SchemaManager::new(&db);
+    user_context_types()
+        .up(&manager)
+        .await
+        .expect("le up retourne Ok(()) sur une base vide");
+    let name = table("user_context_types");
+    assert!(
+        manager
+            .has_table(name.as_str())
+            .await
+            .expect("has_table probe succeeds"),
+        "la table {name} existe après up"
+    );
+    for colonne in USER_CONTEXT_TYPES_COLUMNS {
+        assert!(
+            manager
+                .has_column(name.as_str(), colonne)
+                .await
+                .expect("has_column probe succeeds"),
+            "la table {name} porte la colonne {colonne}"
+        );
+    }
+    assert!(
+        !manager
+            .has_column(name.as_str(), "script_grants")
+            .await
+            .expect("has_column probe succeeds"),
+        "la table {name} ne porte aucune colonne script_grants (DSD `DEC-39` : un type privé \
+         n'accorde aucun droit de script)"
+    );
+    assert!(
+        manager
+            .has_index(name.as_str(), USER_CONTEXT_TYPES_INDEX)
+            .await
+            .expect("has_index probe succeeds"),
+        "l'index unique (owner_id, name) {USER_CONTEXT_TYPES_INDEX} existe sur {name}"
+    );
+
+    user_context_types()
+        .up(&manager)
+        .await
+        .expect("le up rejoué retourne Ok(()) — if_not_exists sur la création");
+    assert!(
+        manager
+            .has_table(name.as_str())
+            .await
+            .expect("has_table probe succeeds"),
+        "{name} subsiste au rejeu du up (up idempotent)"
+    );
+}
+
+/// Scenario (contrat `Must` de `../definitions/private_context_type.sdd`) : « unicité
+/// (`owner_id`, `name`) » — le doublon du même propriétaire échoue, le même nom chez un autre
+/// propriétaire coexiste (même motif que `agents` et `toolsets` du lot 1).
+#[tokio::test]
+async fn l_unicite_des_types_personnels_est_par_proprietaire() {
+    let db = fresh_db().await;
+    user_context_types()
+        .up(&SchemaManager::new(&db))
+        .await
+        .expect("le up pose la table");
+    insert_user_context_type(&db, 1, "forge")
+        .await
+        .expect("première ligne de owner 1");
+    let doublon = insert_user_context_type(&db, 1, "forge").await;
+    assert!(
+        doublon.is_err(),
+        "le second forge du même propriétaire échoue — UNIQUE(owner_id, name)"
+    );
+    insert_user_context_type(&db, 2, "forge")
+        .await
+        .expect("forge chez un propriétaire différent coexiste — l'unicité est par propriétaire");
+}
+
+/// Scenario (amendement du 2026-12-27) : « down symétrique » — le `down` strict retire la table
+/// (et son index avec elle, les deux backends lient l'index à sa table), comme le `down` du
+/// journal d'événements.
+#[tokio::test]
+async fn user_context_types_down_supprime_sa_table() {
+    let db = fresh_db().await;
+    let manager = SchemaManager::new(&db);
+    user_context_types()
+        .up(&manager)
+        .await
+        .expect("le up pose la table");
+    user_context_types()
+        .down(&manager)
+        .await
+        .expect("le down retourne Ok(())");
+    let name = table("user_context_types");
+    assert!(
+        !manager
+            .has_table(name.as_str())
+            .await
+            .expect("has_table probe succeeds"),
+        "le down supprime {name}"
+    );
+    assert!(
+        !manager
+            .has_index(name.as_str(), USER_CONTEXT_TYPES_INDEX)
+            .await
+            .expect("has_index probe succeeds"),
+        "l'index {USER_CONTEXT_TYPES_INDEX} n'existe plus avec sa table"
     );
 }

@@ -187,6 +187,11 @@ pub use interactive::{
 };
 pub use mcp_access::{RoleBinding, SeaHostMcpAuth, SeaMcpAuth, resolve_role, server_for};
 pub use migration::migrations;
+// Amendement du 2026-12-27 (DSD `miryad-core/lymaille#DEC-39`, tâche 0.11.0 de `migration.sdd`) :
+// la migration dédiée des types de contexte d'utilisateur — `mod migration` est privé, le ré-export
+// porte la fonction, enchaînée en toute fin de liste par `crate::migration::Migrator`
+// (`../migration/mod.rs`) et jamais par `migrations`, assemblée en milieu de chaîne.
+pub(crate) use migration::user_context_types_migrations;
 pub use reasoning::{DEFAULT_REASONING_CAP_CHARS, configure_reasoning};
 pub use script_runner::{ScriptLimits, ScriptRunner};
 pub use secret::{EnvSecretResolver, SecretResolver};

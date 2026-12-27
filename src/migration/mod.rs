@@ -132,6 +132,16 @@ impl sea_orm_migration::MigratorTrait for Migrator {
             .into_iter()
             .chain(crate::dashboards::owner_migrations())
             .collect();
+        // Amendement 2026-12-27 (DSD `miryad-core/lymaille#DEC-39`, tâche 0.11.0 de
+        // `../lymaille/migration.sdd`) : toute fin de liste, après l'entrée lymaille (le cas
+        // échéant) et les entrées des stores, jamais avant une entrée existante — les types de
+        // contexte personnels (`../lymaille/migration.rs`,
+        // `../lymaille/definitions/private_context_type.sdd`).
+        #[cfg(feature = "lymaille")]
+        let migrations: Vec<Box<dyn sea_orm_migration::MigrationTrait>> = migrations
+            .into_iter()
+            .chain(crate::lymaille::user_context_types_migrations())
+            .collect();
         migrations
     }
 
@@ -294,6 +304,11 @@ mod tests {
         stems.push("m20261212_000001_lymaille_legacy_agent_definitions");
         #[cfg(feature = "dashboards")]
         stems.push("m20261212_000002_dashboards_owner_fk");
+        // Amendement 2026-12-27 (DSD `miryad-core/lymaille#DEC-39`) : toute fin de liste, enchaînée
+        // par le `Migrator` central après les entrées ci-dessus (règle `mYYYYMMDD_NNNNNN_nom` de
+        // ./mod.sdd, `../lymaille/migration.rs`).
+        #[cfg(feature = "lymaille")]
+        stems.push("m20261227_000001_lymaille_user_context_types");
         stems
     }
 
@@ -538,11 +553,14 @@ mod tests {
         // 2026-11-29, case V3 du lot 3). Amendement 2026-12-12 (issues #119, #121) : sous
         // `dashboards`, c'est la migration de la clé propriétaire, en toute fin après l'entrée
         // lymaille ; sous `lymaille` seule, c'est la relecture des définitions d'agents 0.3.
-        // C'est elle que `down(Some(1))` défait.
-        let expected_last = if cfg!(feature = "dashboards") {
+        // Amendement 2026-12-27 (DSD `miryad-core/lymaille#DEC-39`) : sous `lymaille`, c'est la
+        // migration des types de contexte personnels, enchaînée en toute fin après l'entrée
+        // lymaille et, le cas échéant, celle de la clé propriétaire. C'est elle que `down(Some(1))`
+        // défait.
+        let expected_last = if cfg!(feature = "lymaille") {
+            "m20261227_000001_lymaille_user_context_types"
+        } else if cfg!(feature = "dashboards") {
             "m20261212_000002_dashboards_owner_fk"
-        } else if cfg!(feature = "lymaille") {
-            "m20261212_000001_lymaille_legacy_agent_definitions"
         } else if cfg!(all(feature = "feeds", feature = "embedding")) {
             "m20261130_000001_add_feed_entry_embedding"
         } else if cfg!(feature = "feeds") {
@@ -678,14 +696,15 @@ mod tests {
                 .expect("has_table probe succeeds"),
             "les tables miryad_matrix_* existent après up"
         );
-        let expected_last: &str = if cfg!(feature = "dashboards") {
+        let expected_last: &str = if cfg!(feature = "lymaille") {
+            // Amendement 2026-12-27 (DSD `miryad-core/lymaille#DEC-39`) : la migration des types
+            // de contexte personnels ferme la liste sous `lymaille`, en toute fin après l'entrée
+            // lymaille et, le cas échéant, celle de la clé propriétaire.
+            "m20261227_000001_lymaille_user_context_types"
+        } else if cfg!(feature = "dashboards") {
             // Amendement 2026-12-12 (issue #121) : la migration de la clé propriétaire ferme la
             // liste, en toute fin après l'entrée lymaille — avec ou sans `lymaille`.
             "m20261212_000002_dashboards_owner_fk"
-        } else if cfg!(feature = "lymaille") {
-            // Amendement 2026-12-12 (issue #119) : la relecture des définitions d'agents 0.3
-            // ferme la liste sous `lymaille` seule, en toute fin après l'entrée des brouillons.
-            "m20261212_000001_lymaille_legacy_agent_definitions"
         } else if cfg!(all(feature = "feeds", feature = "embedding")) {
             // Sous `feeds` **et** `embedding`, la migration de vectorisation des entrées de flux
             // est ajoutée en toute fin de liste après celle des flux (amendement 2026-11-29, case
@@ -803,9 +822,10 @@ mod tests {
             Some("m20261128_000001_create_notifications"),
             "la migration des notifications est la dernière entrée du tracking"
         );
-        // Amendement 2026-12-12 (issues #119, #121) : sous `lymaille` sans `feeds`, la relecture
-        // des définitions d'agents 0.3 ferme la liste après les entrées des brouillons ; sous
-        // `dashboards` en plus, c'est la clé propriétaire qui ferme la liste.
+        // Amendement 2026-12-12 (issues #119, #121) puis 2026-12-27 (DSD
+        // `miryad-core/lymaille#DEC-39`) : sous `lymaille`, c'est la migration des types de
+        // contexte personnels qui ferme la liste, après les entrées des stores et, le cas échéant,
+        // la clé propriétaire.
         #[cfg(all(
             feature = "notifications",
             feature = "lymaille",
@@ -814,8 +834,8 @@ mod tests {
         ))]
         assert_eq!(
             dedicated_versions(&db).await.last().map(String::as_str),
-            Some("m20261212_000002_dashboards_owner_fk"),
-            "sous notifications, lymaille et dashboards sans feeds, la clé propriétaire ferme le tracking"
+            Some("m20261227_000001_lymaille_user_context_types"),
+            "sous notifications, lymaille et dashboards sans feeds, les types de contexte personnels ferment le tracking"
         );
         #[cfg(all(
             feature = "notifications",
@@ -825,9 +845,15 @@ mod tests {
         ))]
         assert_eq!(
             dedicated_versions(&db).await.last().map(String::as_str),
-            Some("m20261212_000001_lymaille_legacy_agent_definitions"),
-            "sous notifications et lymaille sans feeds ni dashboards, la relecture des agents ferme le tracking"
+            Some("m20261227_000001_lymaille_user_context_types"),
+            "sous notifications et lymaille sans feeds ni dashboards, les types de contexte personnels ferment le tracking"
         );
+        // Amendement 2026-12-27 (DSD `miryad-core/lymaille#DEC-39`) : sous `lymaille`, la
+        // migration des types de contexte personnels se défait en tête — no-op hors PostgreSQL.
+        #[cfg(feature = "lymaille")]
+        Migrator::down(&db, Some(1))
+            .await
+            .expect("down Some(1) défait la migration des types de contexte personnels (amendement 2026-12-27)");
         // Amendement 2026-12-12 (issue #121) : sous `dashboards`, la migration de la clé
         // propriétaire ferme la liste (avec ou sans `lymaille`) : elle se défait en tête, no-op
         // hors PostgreSQL.
@@ -947,27 +973,33 @@ mod tests {
         #[cfg(not(feature = "embedding"))]
         assert_eq!(
             files.last().map(sea_orm_migration::Migration::name),
-            Some(if cfg!(feature = "dashboards") {
+            Some(if cfg!(feature = "lymaille") {
+                "m20261227_000001_lymaille_user_context_types"
+            } else if cfg!(feature = "dashboards") {
                 "m20261212_000002_dashboards_owner_fk"
-            } else if cfg!(feature = "lymaille") {
-                "m20261212_000001_lymaille_legacy_agent_definitions"
             } else {
                 "m20261129_000001_create_feeds"
             }),
-            "le dernier nom de @migrations est celui des flux, ou celui de la clé propriétaire / de la relecture des agents"
+            "le dernier nom de @migrations est celui des flux, ou celui des types de contexte personnels / de la clé propriétaire"
         );
         #[cfg(not(feature = "embedding"))]
         assert_eq!(
             dedicated_versions(&db).await.last().map(String::as_str),
-            Some(if cfg!(feature = "dashboards") {
+            Some(if cfg!(feature = "lymaille") {
+                "m20261227_000001_lymaille_user_context_types"
+            } else if cfg!(feature = "dashboards") {
                 "m20261212_000002_dashboards_owner_fk"
-            } else if cfg!(feature = "lymaille") {
-                "m20261212_000001_lymaille_legacy_agent_definitions"
             } else {
                 "m20261129_000001_create_feeds"
             }),
-            "la dernière entrée du tracking est la migration des flux, ou celle de la clé propriétaire / de la relecture des agents"
+            "la dernière entrée du tracking est la migration des flux, ou celle des types de contexte personnels / de la clé propriétaire"
         );
+        // Amendement 2026-12-27 (DSD `miryad-core/lymaille#DEC-39`) : sous `lymaille`, la
+        // migration des types de contexte personnels se défait en tête — no-op hors PostgreSQL.
+        #[cfg(feature = "lymaille")]
+        Migrator::down(&db, Some(1))
+            .await
+            .expect("down Some(1) défait la migration des types de contexte personnels (amendement 2026-12-27)");
         // Amendement 2026-12-12 (issue #121) : sous `dashboards`, la migration de la clé
         // propriétaire ferme la liste (avec ou sans `lymaille`) : elle se défait en tête, no-op
         // hors PostgreSQL.
@@ -1046,14 +1078,15 @@ mod tests {
     fn feed_entry_embedding_closes_the_registration_under_both_features() {
         let files = Migrator::get_migration_files();
         let names: Vec<&str> = files.iter().map(sea_orm_migration::Migration::name).collect();
-        // Amendement 2026-12-12 (issues #119, #121) : sous `dashboards`, la clé propriétaire
-        // ferme la liste ; sous `lymaille` seule, la relecture des définitions d'agents 0.3 la
-        // ferme, en toute fin après l'entrée des brouillons (amendement 2026-12-03, lot 7 case S2 :
-        // la vectorisation des Memory ferme la liste avant les deux).
-        let attendu = if cfg!(feature = "dashboards") {
+        // Amendement 2026-12-12 (issues #119, #121) puis 2026-12-27 (DSD
+        // `miryad-core/lymaille#DEC-39`) : sous `lymaille`, les types de contexte personnels
+        // ferment la liste, en toute fin après l'entrée des brouillons (amendement 2026-12-03, lot
+        // 7 case S2 : la vectorisation des Memory ferme la liste avant les deux) ; sous
+        // `dashboards` seul, la clé propriétaire la ferme.
+        let attendu = if cfg!(feature = "lymaille") {
+            "m20261227_000001_lymaille_user_context_types"
+        } else if cfg!(feature = "dashboards") {
             "m20261212_000002_dashboards_owner_fk"
-        } else if cfg!(feature = "lymaille") {
-            "m20261212_000001_lymaille_legacy_agent_definitions"
         } else {
             "m20261130_000001_add_feed_entry_embedding"
         };
@@ -1114,19 +1147,25 @@ mod tests {
                 .expect("has_column probe succeeds"),
             "up est un no-op sur SQLite : aucune colonne d'embedding n'est posée"
         );
-        let ferme = if cfg!(feature = "dashboards") {
+        let ferme = if cfg!(feature = "lymaille") {
+            "m20261227_000001_lymaille_user_context_types"
+        } else if cfg!(feature = "dashboards") {
             "m20261212_000002_dashboards_owner_fk"
-        } else if cfg!(feature = "lymaille") {
-            "m20261212_000001_lymaille_legacy_agent_definitions"
         } else {
             "m20261130_000001_add_feed_entry_embedding"
         };
         assert_eq!(
             dedicated_versions(&db).await.last().map(String::as_str),
             Some(ferme),
-            "l'entrée qui ferme la liste est celle attendue (vectorisation, relecture des \
-             agents ou clé propriétaire)"
+            "l'entrée qui ferme la liste est celle attendue (vectorisation, types de contexte \
+             personnels ou clé propriétaire)"
         );
+        // Amendement 2026-12-27 (DSD `miryad-core/lymaille#DEC-39`) : sous `lymaille`, la
+        // migration des types de contexte personnels se défait en tête.
+        #[cfg(feature = "lymaille")]
+        Migrator::down(&db, Some(1))
+            .await
+            .expect("down Some(1) défait la migration des types de contexte personnels (amendement 2026-12-27)");
         #[cfg(feature = "dashboards")]
         Migrator::down(&db, Some(1)).await.expect(
             "down Some(1) défait d'abord la migration de la clé propriétaire (amendement 2026-12-12)",
@@ -1168,10 +1207,11 @@ mod tests {
     /// F3 du lot 2, en toute fin de liste — puis la vectorisation des entrées de flux sous
     /// `feeds` **et** `embedding` — amendement 2026-11-29, case V3 du lot 3, en toute fin de
     /// liste — puis la relecture des définitions d'agents 0.3 (issue #119) et la clé
-    /// propriétaire des tableaux (issue #121) — amendement 2026-12-12, en toute fin de liste),
-    /// une par une en ordre inverse, sans toucher
-    /// au module lymaille. Func séparée pour la limite `too_many_lines` du harnais, même raison
-    /// que les sondes compactes ci-dessous.
+    /// propriétaire des tableaux (issue #121) — amendement 2026-12-12 — puis les types de
+    /// contexte personnels — amendement 2026-12-27, DSD `miryad-core/lymaille#DEC-39`, en toute
+    /// fin de liste), une par une en ordre inverse, sans toucher au reste du module lymaille.
+    /// Func séparée pour la limite `too_many_lines` du harnais, même raison que les sondes
+    /// compactes ci-dessous.
     #[cfg(all(
         feature = "lymaille",
         any(feature = "dashboards", feature = "events", feature = "triggers")
@@ -1186,14 +1226,15 @@ mod tests {
                 .await
                 .expect("has_column probe succeeds")
         }
-        let expected_last = if cfg!(feature = "dashboards") {
+        let expected_last = if cfg!(feature = "lymaille") {
+            // Amendement 2026-12-27 (DSD `miryad-core/lymaille#DEC-39`) : les types de contexte
+            // personnels ferment le tracking, ajoutés en toute fin de liste après l'entrée lymaille
+            // et, le cas échéant, la clé propriétaire.
+            "m20261227_000001_lymaille_user_context_types"
+        } else if cfg!(feature = "dashboards") {
             // Amendement 2026-12-12 (issue #121) : la migration de la clé propriétaire ferme le
             // tracking, ajoutée en toute fin de liste après l'entrée lymaille.
             "m20261212_000002_dashboards_owner_fk"
-        } else if cfg!(feature = "lymaille") {
-            // Amendement 2026-12-12 (issue #119) : la relecture des définitions d'agents 0.3
-            // ferme le tracking, ajoutée en toute fin de liste après l'entrée des brouillons.
-            "m20261212_000001_lymaille_legacy_agent_definitions"
         } else if cfg!(all(feature = "feeds", feature = "embedding")) {
             // Sous `feeds` **et** `embedding`, la migration de vectorisation des entrées de flux
             // ferme le tracking, ajoutée en toute fin de liste après celle des flux (amendement
@@ -1224,6 +1265,10 @@ mod tests {
              liste qui ferme le tracking"
         );
         let queueued: Vec<(&str, Option<&str>)> = vec![
+            // Amendement 2026-12-27 (DSD `miryad-core/lymaille#DEC-39`) : sous `lymaille`, la
+            // migration des types de contexte personnels ferme la liste (après la clé propriétaire
+            // sous `dashboards`) et se défait en tête. Sa sonde de table est la table qu'elle crée.
+            ("m20261227_000001_lymaille_user_context_types", Some("miryad_lymaille_user_context_types")),
             // Amendement 2026-12-12 (issue #121) : sous `dashboards`, la migration de la clé
             // propriétaire ferme la liste et se défait en tête. Sa sonde de table est `None` :
             // no-op hors PostgreSQL.
@@ -1317,7 +1362,9 @@ mod tests {
     /// provenance (ses colonnes), puis le lot 2, sans toucher aux tables historiques ni à celles
     /// du lot 1. Sous `dashboards`, puis `events`, puis `triggers` (amendements 2026-11-24, fin
     /// de liste après `lymaille`, dans cet ordre d'ajout), les modules ajoutés après lui sont
-    /// défaits avant ses cinq migrations, en ordre inverse.
+    /// défaits avant ses cinq migrations, en ordre inverse. Amendement 2026-12-27 (DSD
+    /// `miryad-core/lymaille#DEC-39`) : les types de contexte personnels ferment la liste sous
+    /// `lymaille` et se défont en tête, avant les entrées des stores.
     #[cfg(feature = "lymaille")]
     #[tokio::test]
     async fn lymaille_tables_are_applied_last_and_removed_first() {
@@ -1349,19 +1396,25 @@ mod tests {
         #[cfg(not(any(feature = "dashboards", feature = "events", feature = "triggers")))]
         assert_eq!(
             dedicated_versions(&db).await.last().map(String::as_str),
-            Some("m20261212_000001_lymaille_legacy_agent_definitions"),
-            "la relecture des définitions d'agents 0.3 (amendement 2026-12-12, issue #119) est la \
-             dernière entrée du tracking, au-dessus de l'entrée des brouillons"
+            Some("m20261227_000001_lymaille_user_context_types"),
+            "les types de contexte personnels (amendement 2026-12-27, DSD \
+             `miryad-core/lymaille#DEC-39`) sont la dernière entrée du tracking, au-dessus de la \
+             relecture des définitions d'agents 0.3"
         );
-        // Amendement 2026-12-12 (issue #119) : sous `lymaille` sans `dashboards`/`events`/
-        // `triggers`, la relecture des définitions d'agents 0.3 ferme la liste et se défait en
-        // tête (no-op) ; les brouillons suivent, puis la provenance des toolsets, migration
-        // lymaille 0.4.0 du 2026-11-22, redevient la dernière entrée lymaille. Sous `dashboards`,
-        // `events` ou `triggers`, `undo_module_tails` défait la file depuis sa tête.
+        // Amendement 2026-12-27 (DSD `miryad-core/lymaille#DEC-39`) : sous `lymaille` sans
+        // `dashboards`/`events`/`triggers`, les types de contexte personnels ferment la liste et se
+        // défont en tête ; la relecture des définitions d'agents 0.3 (amendement 2026-12-12, issue
+        // #119) suit, puis les brouillons, puis la provenance des toolsets, migration lymaille
+        // 0.4.0 du 2026-11-22, redevient la dernière entrée lymaille. Sous `dashboards`, `events`
+        // ou `triggers`, `undo_module_tails` défait la file depuis sa tête.
         #[cfg(not(any(feature = "dashboards", feature = "events", feature = "triggers")))]
         Migrator::down(&db, Some(1))
             .await
-            .expect("down Some(1) défait d'abord la relecture des définitions d'agents 0.3");
+            .expect("down Some(1) défait d'abord la migration des types de contexte personnels");
+        #[cfg(not(any(feature = "dashboards", feature = "events", feature = "triggers")))]
+        Migrator::down(&db, Some(1))
+            .await
+            .expect("down Some(1) défait la relecture des définitions d'agents 0.3");
         #[cfg(not(any(feature = "dashboards", feature = "events", feature = "triggers")))]
         Migrator::down(&db, Some(1))
             .await
@@ -1449,14 +1502,29 @@ mod tests {
                 .expect("has_table probe succeeds"),
             "la table miryad_dashboards existe après up"
         );
-        // Amendement 2026-12-12 (issue #121) : la migration de la clé propriétaire ferme la
-        // liste sous `dashboards` — en toute fin, après l'entrée lymaille le cas échéant ; la
-        // migration du module dashboards n'est plus la dernière entrée du tracking.
+        // Amendement 2026-12-12 (issue #121) puis 2026-12-27 (DSD `miryad-core/lymaille#DEC-39`) :
+        // sous `dashboards` seul, la migration de la clé propriétaire ferme la liste — en toute
+        // fin, après l'entrée lymaille le cas échéant ; sous `lymaille` en plus, ce sont les types
+        // de contexte personnels qui ferment la liste. La migration du module dashboards n'est
+        // plus la dernière entrée du tracking.
+        #[cfg(not(feature = "lymaille"))]
         assert_eq!(
             dedicated_versions(&db).await.last().map(String::as_str),
             Some("m20261212_000002_dashboards_owner_fk"),
             "la migration de la clé propriétaire est la dernière entrée du tracking"
         );
+        #[cfg(feature = "lymaille")]
+        assert_eq!(
+            dedicated_versions(&db).await.last().map(String::as_str),
+            Some("m20261227_000001_lymaille_user_context_types"),
+            "les types de contexte personnels ferment la liste sous `lymaille` (amendement 2026-12-27)"
+        );
+        // Amendement 2026-12-27 (DSD `miryad-core/lymaille#DEC-39`) : sous `lymaille`, la
+        // migration des types de contexte personnels se défait en tête.
+        #[cfg(feature = "lymaille")]
+        Migrator::down(&db, Some(1))
+            .await
+            .expect("down Some(1) défait la migration des types de contexte personnels (amendement 2026-12-27)");
         // Amendement 2026-12-12 (issue #121) : la migration de la clé propriétaire se défait en
         // tête, no-op hors PostgreSQL.
         Migrator::down(&db, Some(1)).await.expect(
