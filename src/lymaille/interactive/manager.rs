@@ -996,7 +996,27 @@ impl SessionManager {
             }
         };
         if !allowed.iter().any(|allowed| allowed == &agent_id) {
-            return Err(LymailleError::Forbidden(AGENT_NOT_ALLOWED.to_string()));
+            // Amendement du 2026-12-26 (agents personnels, ./manager.sdd) : un agent explicite
+            // absent de `allowed_agents` est accepté si l'hôte l'accorde à CE principal
+            // (`LymailleHost::allows_agent`, ./host.sdd) ; sans hôte, `false` ou `Err` : le
+            // refus actuel. La méthode n'est consultée QUE pour un agent explicite
+            // (`agent.is_some()`) — un agent par défaut hors liste reste refusé sans appel — et
+            // n'est pas appelée pour un agent déjà permis ; les autres contrôles (agent lisible
+            // par ce principal, nature du type) restent ci-dessous.
+            let accorde = if agent.is_some() {
+                match &self.inner.deps.assemble.host {
+                    Some(host) => host
+                        .allows_agent(context, &agent_id, caller)
+                        .await
+                        .unwrap_or(false),
+                    None => false,
+                }
+            } else {
+                false
+            };
+            if !accorde {
+                return Err(LymailleError::Forbidden(AGENT_NOT_ALLOWED.to_string()));
+            }
         }
         // L'agent retenu : le défaut déjà résolu par `resolve_start` (catalogue vérifié), un
         // agent explicite relu pour ce principal. Un `start` `None` équivaut à l'absence de

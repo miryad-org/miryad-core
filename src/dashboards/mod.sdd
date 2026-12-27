@@ -26,8 +26,10 @@ Exposes:
   `pub(crate) fn migrations() -> Vec<Box<dyn MigrationTrait>>` ré-exporté de `migration` pour `/src/migration/mod.rs`.
 
 Must:
-  Ne contenir aucune logique : déclarations, gating et ré-exports. Ne jamais déclarer de module de rendu, de route ni de widget de domaine.
-  Ne rien exposer d'`axum` : la crate ne monte aucune route pour les tableaux de bord ; la route de résolution et celle d'exécution sont à l'hôte (DSD `DEC-4`).
+  Ne contenir aucune logique : déclarations, gating et ré-exports. Ne jamais déclarer de module de rendu ni de widget de domaine ; les seules routes
+    sont celles de ./routes.sdd, montées par l'hôte.
+  Ne monter aucune route d'elle-même : ./routes.sdd rend des `Router` que l'hôte monte s'il le veut (DSD `DEC-7`, amende `DEC-4`). Déclarer
+    `pub mod routes;` et ré-exporter `DashboardRouteHost`, `RouteRefusal`, `dashboard_routes` (et `dashboard_widget_routes` sous `lymaille`).
   Compiler sur les combinaisons `dashboards` et `dashboards,lymaille` de `/tooling.sdd` ; `cargo tree --no-default-features -e normal -i jsonschema` reste vide hors `mcp` et `dashboards`.
 
 Must not:
@@ -37,6 +39,8 @@ Depends on:
   les enfants listés en `References`.
 
 Tasks:
+  [x] #156 : `routes` déclaré et ré-exporté, avec ./routes.sdd.
+      Validé 2026-12-27 : validator Sonnet (deux passes), CI et E2E réel verts sur feat/0.10.0.
   [x] Tests d'abord (un témoin de compilation qui nomme chaque ré-export plat en position de type ou de valeur, sous `cfg(feature = "dashboards")`, modèle des `witness_*` de `/src/workflow/mod.rs`), puis ./mod.rs.
     Validé 2026-11-25 (synthèse validateur au vert : parité exacte 31+1 des ré-exports, les deux témoins
     nomment chaque nom sans oubli, gating et non-fuite prouvés en exécution, doc de surface corrigée,

@@ -14,6 +14,10 @@ References:
 Exposes:
   `pub async fn add_embedding_columns<C: ConnectionTrait>(db: &C, table: &str, source_columns: &[&str]) -> Result<(), DbErr>`.
   `pub async fn drop_embedding_columns<C: ConnectionTrait>(db: &C, table: &str) -> Result<(), DbErr>`.
+  `pub async fn vector_available<C: ConnectionTrait>(db: &C) -> Result<bool, DbErr>` — vrai si l'extension `vector` est installée, ou créée à l'instant
+    parce que le rôle courant est super-utilisateur ; faux sinon, sans instruction en échec (la transaction de l'appelant reste utilisable). Une extension que le serveur ne propose pas (`pg_available_extensions`) rend `false`, sans `CREATE EXTENSION`, quel que soit le rôle.
+  `pub async fn ensure_embedding_columns<C: ConnectionTrait>(db: &C, table: &str, source_columns: &[&str]) -> Result<bool, DbErr>` — `false` si
+    `vector` est indisponible ; sinon pose les colonnes si la table ne les a pas encore (idempotent) et rend `true`. Amendement 2026-12-26 (`FR-10`).
 
 Accepts:
   Des noms **littéraux** écrits dans la migration appelante : jamais lus d'une déclaration d'entité, pour qu'une migration committée ne change pas de sens quand la déclaration change (la doc le dit et montre l'appel depuis `MigrationTrait::up`).
@@ -42,6 +46,10 @@ Depends on:
   ./source.sdd, ./error.sdd, @sea_orm.
 
 Tasks:
+  [x] Amendement 2026-12-26 (validation 0.10.0, B2) : test d'abord (`Scenario` « extension absente du serveur »), puis la sonde de `pg_available_extensions`.
+      Validé 2026-12-27 : validator Sonnet (deux passes, dernier écart `refresh` corrigé), CI et E2E réel verts sur feat/0.10.0.
+  [x] Amendement 2026-12-26 : tests d'abord (`Scenario` de rattrapage, sur le banc), puis `vector_available` et `ensure_embedding_columns`.
+      Validé 2026-12-27 : validator Sonnet (deux passes, dernier écart `refresh` corrigé), CI et E2E réel verts sur feat/0.10.0.
   [x] Lot 3, case E6 : tests d'abord (les deux premiers `Scenario` hors banc, les autres dans `mod banc_pg`), puis ./migration.rs ; déclarer `pub mod migration;` dans ./mod.rs. Jouer le banc avant de cocher.
     Validé 2026-11-29 (synthèse validator PASS : ordre des requêtes au @source conforme au @Must — garde sans requête, @pg_extension puis @CREATE @EXTENSION conditionnel, @to_regtype, @ALTER des sept colonnes mot pour mot, @fonction @plpgsql et @déclencheur @IS @DISTINCT @FROM sur les sources seules, jamais d'@IF @EXISTS ni d'index ; chaque identifiant interpolé validé puis entre guillemets doubles (@quote) ; @drop @trigger→@fonction→@colonnes, extension jamais touchée ; banc rejoué par le @validator — @6 @passed rc @0 ; sept @tests un par @Scenario, @MockDatabase journal vide, @SQLite mémoire réel, sondes de banc filtrées au schéma courant ; batterie ciblée rc @0 partout ; @get_database_backend correct, règle @"columns" conservatrice, sondes en échec direct→@004 tranché fidèle à @error.sdd).
     [?] La double @non-idempotence est un @Must sans @Scenario (couvert structurellement par l'absence de @IF @EXISTS, @add rougit au @banc sur table déjà posée) — un @Scenario explicite mériterait la prochaine édition de la spec. Choix provisoire : s'en tenir au @Must.
@@ -84,3 +92,13 @@ Scenario: sans type vector visible, l'erreur est typée
   Given une connexion du banc dont le `search_path` est un schéma neuf **sans** `public`
   When `add_embedding_columns` est appelée
   Then `MRD-EMBEDDING-004` et la table intacte
+
+Scenario: rattrapage sans extension puis avec
+  Given une base sans `vector` et un rôle ordinaire, puis la même après création de l'extension
+  When `ensure_embedding_columns` est appelée deux fois de suite à chaque étape
+  Then `false` sans erreur et aucune colonne ; puis `true` deux fois, les sept colonnes et le déclencheur posés une seule fois, les lignes intactes
+
+Scenario: extension absente du serveur
+  Given un PostgreSQL où `vector` n'est ni installée ni listée par `pg_available_extensions`, rôle super-utilisateur
+  When `vector_available` est appelée
+  Then `false`, sans aucun `CREATE EXTENSION` (`MockDatabase` : deux sondes, journal vérifié)

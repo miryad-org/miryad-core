@@ -1,6 +1,6 @@
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::time::Duration;
 
 #[cfg(feature = "workflow")]
@@ -705,6 +705,75 @@ impl LymailleHost for HoteToolsetsPanne {
         } else {
             Ok(vec![])
         }
+    }
+}
+
+/// Hôte fixture du `Scenario` « un agent personnel accordé par l'hôte » (amendement du
+/// 2026-12-26, ./manager.sdd) : accorde l'agent personnel `perso` sur le contexte `c1` au seul
+/// `alice`.
+struct HoteAccordePersonnel;
+
+#[async_trait]
+impl LymailleHost for HoteAccordePersonnel {
+    async fn allows_agent(
+        &self,
+        context: &str,
+        agent: &str,
+        caller: &CallerPrincipal,
+    ) -> Result<bool, HostError> {
+        Ok(context == "c1" && agent == "perso" && caller.subject == "alice")
+    }
+}
+
+/// Hôte fixture du `Scenario` « l'accord de l'hôte ne contourne rien » (amendement du
+/// 2026-12-26, ./manager.sdd) : accorde tout — la vérification que l'accord ne remplace ni la
+/// nature du type ni la lisibilité de l'agent par ce principal.
+struct HoteAccordeTout;
+
+#[async_trait]
+impl LymailleHost for HoteAccordeTout {
+    async fn allows_agent(
+        &self,
+        _context: &str,
+        _agent: &str,
+        _caller: &CallerPrincipal,
+    ) -> Result<bool, HostError> {
+        Ok(true)
+    }
+}
+
+/// Hôte fixture des tests de comptage de l'amendement du 2026-12-26 (./manager.sdd) : compte les
+/// appels de `allows_agent` et rend l'issue choisie — `panne` : `Err(HostError)` (échec fermé) ;
+/// sinon `Ok(true)` (accorde tout, pour prouver qu'un appel n'a pas eu lieu).
+struct HoteCompteAccords {
+    appels: Arc<AtomicUsize>,
+    panne: bool,
+}
+
+impl HoteCompteAccords {
+    /// L'hôte et le compteur partagé de ses appels de `allows_agent`.
+    fn new(panne: bool) -> (Arc<Self>, Arc<AtomicUsize>) {
+        let appels = Arc::new(AtomicUsize::new(0));
+        (
+            Arc::new(Self {
+                appels: Arc::clone(&appels),
+                panne,
+            }),
+            appels,
+        )
+    }
+}
+
+#[async_trait]
+impl LymailleHost for HoteCompteAccords {
+    async fn allows_agent(
+        &self,
+        _context: &str,
+        _agent: &str,
+        _caller: &CallerPrincipal,
+    ) -> Result<bool, HostError> {
+        self.appels.fetch_add(1, AtomicOrdering::SeqCst);
+        if self.panne { Err(HostError) } else { Ok(true) }
     }
 }
 
@@ -1754,6 +1823,216 @@ async fn la_nature_vient_du_type_l_agent_doit_etre_autorise() {
     assert!(
         refus.to_string().contains("MRD-LYMAILLE-002"),
         "l'erreur typée cite MRD-LYMAILLE-002 (AC-19) : {refus}"
+    );
+}
+
+/// `Scenario` « un agent personnel accordé par l'hôte » (amendement du 2026-12-26,
+/// ./manager.sdd) : un type dont `allowed_agents` ne nomme que l'agent du catalogue, un agent
+/// privé de la même nature, et un hôte qui l'accorde à ce principal — `open` avec cet agent
+/// ouvre la session sur lui.
+#[tokio::test(flavor = "multi_thread")]
+async fn un_agent_personnel_accorde_par_l_hote_souvre() {
+    let db = test_db().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
+    put_agent(&db, &alice, &agent("perso", AgentKind::Work)).await;
+    put_type(&db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    inserer_contexte_prive(&db, alice.user_id, "c1", Some("t")).await;
+
+    let host: SharedHost = Arc::new(HoteAccordePersonnel);
+    let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+    let manager = SessionManager::new(deps_with(
+        db.clone(),
+        Arc::new(ScriptFactory(Arc::clone(&provider))),
+        Some(host),
+        Limits::default(),
+    ));
+
+    let handle = manager
+        .open("alice", "c1", Some("perso"))
+        .await
+        .expect("l'hôte accorde l'agent personnel a ce principal");
+    assert_eq!(
+        handle.agent_id, "perso",
+        "la session s'ouvre sur l'agent personnel"
+    );
+    assert_eq!(handle.kind, SessionKind::Work, "la nature vient du type");
+}
+
+/// Amendement du 2026-12-26 (./manager.sdd) : un hôte qui rend `Err` sur `allows_agent` est un
+/// échec fermé — l'agent explicite hors `allowed_agents` garde le `Forbidden` typé
+/// `MRD-LYMAILLE-002`, et la méthode a bien été consultée une fois.
+#[tokio::test(flavor = "multi_thread")]
+async fn un_hote_en_panne_refuse_l_agent_explicite() {
+    let db = test_db().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
+    put_agent(&db, &alice, &agent("perso", AgentKind::Work)).await;
+    put_type(&db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    inserer_contexte_prive(&db, alice.user_id, "c1", Some("t")).await;
+
+    let (host, appels) = HoteCompteAccords::new(true);
+    let host: SharedHost = host;
+    let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+    let manager = SessionManager::new(deps_with(
+        db.clone(),
+        Arc::new(ScriptFactory(Arc::clone(&provider))),
+        Some(host),
+        Limits::default(),
+    ));
+
+    let refus = manager
+        .open("alice", "c1", Some("perso"))
+        .await
+        .expect_err("la panne de l'hôte est un échec fermé");
+    match &refus {
+        crate::lymaille::error::LymailleError::Forbidden(message) => {
+            assert_eq!(
+                message, "agent not allowed for this context type",
+                "le refus nomme la regle : {message}"
+            );
+        }
+        autre => panic!("un `Forbidden` est attendu, obtenu : {autre:?}"),
+    }
+    assert!(
+        refus.to_string().contains("MRD-LYMAILLE-002"),
+        "l'erreur typée cite MRD-LYMAILLE-002 (AC-19) : {refus}"
+    );
+    assert_eq!(
+        appels.load(AtomicOrdering::SeqCst),
+        1,
+        "l'hôte a bien été consulté pour l'agent explicite"
+    );
+}
+
+/// Amendement du 2026-12-26 (./manager.sdd) : un agent déjà nommé par `allowed_agents` ouvre la
+/// session sans que `allows_agent` soit consultée — le compteur reste à zéro.
+#[tokio::test(flavor = "multi_thread")]
+async fn un_agent_deja_permis_ne_consulte_pas_l_hote() {
+    let db = test_db().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
+    put_type(&db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    inserer_contexte_prive(&db, alice.user_id, "c1", Some("t")).await;
+
+    let (host, appels) = HoteCompteAccords::new(false);
+    let host: SharedHost = host;
+    let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+    let manager = SessionManager::new(deps_with(
+        db.clone(),
+        Arc::new(ScriptFactory(Arc::clone(&provider))),
+        Some(host),
+        Limits::default(),
+    ));
+
+    let handle = manager
+        .open("alice", "c1", Some("dev"))
+        .await
+        .expect("l'agent est nommé par allowed_agents");
+    assert_eq!(handle.agent_id, "dev", "la session s'ouvre sur l'agent permis");
+    assert_eq!(
+        appels.load(AtomicOrdering::SeqCst),
+        0,
+        "un agent déjà permis ne consulte pas l'hôte"
+    );
+}
+
+/// Amendement du 2026-12-26 (./manager.sdd) : `allows_agent` n'est consultée QUE pour un agent
+/// explicite — un agent par défaut hors `allowed_agents` reste refusé sans appel à l'hôte, même
+/// avec un hôte qui accorde tout.
+#[tokio::test(flavor = "multi_thread")]
+async fn un_agent_par_defaut_hors_liste_rest_refuse() {
+    let db = test_db().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
+    // Type dont le `default_agent` (`dev`) n'est pas nommé par `allowed_agents` (liste vide).
+    put_type(&db, "t", Some(SessionKind::Work), Some("dev"), &[]).await;
+    inserer_contexte_prive(&db, alice.user_id, "c1", Some("t")).await;
+
+    let (host, appels) = HoteCompteAccords::new(false);
+    let host: SharedHost = host;
+    let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+    let manager = SessionManager::new(deps_with(
+        db.clone(),
+        Arc::new(ScriptFactory(Arc::clone(&provider))),
+        Some(host),
+        Limits::default(),
+    ));
+
+    let refus = manager
+        .open("alice", "c1", None)
+        .await
+        .expect_err("un agent par défaut hors liste reste refusé");
+    match &refus {
+        crate::lymaille::error::LymailleError::Forbidden(message) => {
+            assert_eq!(
+                message, "agent not allowed for this context type",
+                "le refus nomme la regle : {message}"
+            );
+        }
+        autre => panic!("un `Forbidden` est attendu, obtenu : {autre:?}"),
+    }
+    assert_eq!(
+        appels.load(AtomicOrdering::SeqCst),
+        0,
+        "l'hôte n'est pas consulté sans agent explicite"
+    );
+}
+
+/// `Scenario` « l'accord de l'hôte ne contourne rien » (amendement du 2026-12-26,
+/// ./manager.sdd) : avec un hôte qui accorde tout, un agent d'une autre nature que le type et
+/// l'agent privé d'un autre utilisateur restent refusés — l'accord ne remplace ni la nature du
+/// type ni la lisibilité de l'agent par ce principal.
+#[tokio::test(flavor = "multi_thread")]
+async fn l_accord_de_l_hote_ne_contourne_rien() {
+    let db = test_db().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    let bob = compte(&db, "bob", false).await;
+    put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
+    put_agent(&db, &alice, &agent("a_config", AgentKind::Config)).await;
+    put_agent(&db, &bob, &agent("perso", AgentKind::Work)).await;
+    put_type(&db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    inserer_contexte_prive(&db, alice.user_id, "c1", Some("t")).await;
+
+    let host: SharedHost = Arc::new(HoteAccordeTout);
+    let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+    let manager = SessionManager::new(deps_with(
+        db.clone(),
+        Arc::new(ScriptFactory(Arc::clone(&provider))),
+        Some(host),
+        Limits::default(),
+    ));
+
+    // Un agent d'une autre nature que le type : refusé comme sans accord, malgré l'accord de
+    // l'hôte — le `Forbidden` typé de la règle `allowed_agents`/nature.
+    let nature = manager
+        .open("alice", "c1", Some("a_config"))
+        .await
+        .expect_err("un agent d'une autre nature reste refuse");
+    match &nature {
+        crate::lymaille::error::LymailleError::Forbidden(message) => {
+            assert_eq!(
+                message, "agent not allowed for this context type",
+                "le refus nomme la regle : {message}"
+            );
+        }
+        autre => panic!("un `Forbidden` est attendu, obtenu : {autre:?}"),
+    }
+
+    // L'agent privé d'un autre utilisateur : pas lisible par alice — refusé, l'accord de
+    // l'hôte ne le rend pas visible (le `NotFound` indiscernable des agents insolubles).
+    let visible = manager
+        .open("alice", "c1", Some("perso"))
+        .await
+        .expect_err("l'agent prive d'un autre n'est pas lisible par alice");
+    assert!(
+        matches!(visible, crate::lymaille::error::LymailleError::NotFound(_)),
+        "un agent insoluble est le `NotFound` indiscernable, obtenu : {visible:?}"
     );
 }
 

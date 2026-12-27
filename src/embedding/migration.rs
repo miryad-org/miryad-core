@@ -1,11 +1,15 @@
 //! Colonnes et déclencheur d'une table vectorisée (`./migration.sdd`, DSD
 //! `miryad-core/embedding`, `FR-2`, `DEC-1`, `DEC-2`, `DEC-4`, `DEC-6`, `DEC-7`).
 //!
-//! Les deux helpers que les migrations de l'application (et celle des flux,
+//! Les helpers que les migrations de l'application (et celle des flux,
 //! `../feeds/vector_migration.sdd`) appellent pour rendre une table vectorisable :
 //! `add_embedding_columns` pose les sept colonnes de la crate, la fonction plpgsql de péremption
 //! et le déclencheur `BEFORE UPDATE` sur les colonnes sources ; `drop_embedding_columns` les
-//! défait, dans l'ordre inverse, sans jamais toucher à l'extension `vector`.
+//! défait, dans l'ordre inverse, sans jamais toucher à l'extension `vector`. Le rattrapage
+//! (Amendement 2026-12-26, `FR-10`) ajoute `vector_available` — l'extension est-elle installée,
+//! proposée par le serveur (`pg_available_extensions`) et créable par le rôle courant ? — et
+//! `ensure_embedding_columns`, idempotent : pose les colonnes si `vector` est disponible, rend
+//! `false` proprement sinon.
 //!
 //! Les types et fonctions de `pgvector` ne sont pas qualifiés : le schéma de l'extension doit
 //! être dans le `search_path` de la connexion appelante, et la création de `vector` par
@@ -194,13 +198,176 @@ pub async fn drop_embedding_columns<C: ConnectionTrait>(db: &C, table: &str) -> 
         .map(|_| ())
 }
 
+// ── Rattrapage (Amendement 2026-12-26, `FR-10`) ────────────────────────────────────────
+
+/// L'extension `vector` est-elle disponible (`./migration.sdd`, `Exposes`) : vraie si elle
+/// est installée, ou créée à l'instant parce que le serveur la propose
+/// (`pg_available_extensions`) et que le rôle courant est super-utilisateur ; fausse sinon —
+/// **sans qu'aucune instruction en échec ne soit laissée derrière** : une extension que le
+/// serveur ne propose pas rend `false` sans `CREATE EXTENSION`, quel que soit le rôle ; un
+/// rôle ordinaire ne tente aucune création, seul un super-utilisateur émet
+/// `CREATE EXTENSION`, si bien que la transaction de l'appelant reste utilisable.
+///
+/// # Errors
+///
+/// [`DbErr::Custom`] portant `MRD-EMBEDDING-004` si la base n'est pas PostgreSQL (sans
+/// requête) ou si une sonde du catalogue échoue. Si le serveur propose `vector`, que le rôle
+/// est super-utilisateur et que `CREATE EXTENSION` échoue malgré tout, le `DbErr` de la base
+/// est propagé.
+pub async fn vector_available<C: ConnectionTrait>(db: &C) -> Result<bool, DbErr> {
+    // Base non PostgreSQL : 004, sans requête (`Must`).
+    if db.get_database_backend() != DbBackend::Postgres {
+        return Err(custom(&EmbeddingError::ExtensionUnavailable));
+    }
+    // 1. Installée ?
+    let installee = db
+        .query_one_raw(Statement::from_string(
+            db.get_database_backend(),
+            "SELECT 1 FROM pg_extension WHERE extname = 'vector'".to_owned(),
+        ))
+        .await
+        .map_err(|_| custom(&EmbeddingError::ExtensionUnavailable))?
+        .is_some();
+    if installee {
+        return Ok(true);
+    }
+    // 2. Le serveur la propose-t-il ? Une extension que le serveur ne propose pas ne sera
+    // créée par personne, quel que soit le rôle (`Exposes`, Amendement 2026-12-26) : `false`
+    // propre, sans `CREATE EXTENSION` ni sonde de rôle.
+    let proposee = db
+        .query_one_raw(Statement::from_string(
+            db.get_database_backend(),
+            "SELECT 1 FROM pg_available_extensions WHERE name = 'vector'".to_owned(),
+        ))
+        .await
+        .map_err(|_| custom(&EmbeddingError::ExtensionUnavailable))?
+        .is_some();
+    if !proposee {
+        return Ok(false);
+    }
+    // 3. Seul un super-utilisateur peut créer `vector` (`DEC-2`) : pour tout autre rôle,
+    // aucune instruction qui pourrait échouer n'est émise — le `false` propre préserve la
+    // transaction de l'appelant.
+    let superuser = db
+        .query_one_raw(Statement::from_string(
+            db.get_database_backend(),
+            "SELECT rolsuper FROM pg_roles WHERE rolname = current_user".to_owned(),
+        ))
+        .await
+        .map_err(|_| custom(&EmbeddingError::ExtensionUnavailable))?
+        .is_some_and(|row| row.try_get::<bool>("", "rolsuper").unwrap_or(false));
+    if !superuser {
+        return Ok(false);
+    }
+    // 4. Super-utilisateur : création à l'instant.
+    db.execute_unprepared("CREATE EXTENSION IF NOT EXISTS vector")
+        .await?;
+    Ok(true)
+}
+
+/// Rattrapage idempotent (`./migration.sdd`, `Exposes`, Amendement 2026-12-26, `FR-10`) :
+/// rend `false` si `vector` est indisponible — non installée, non proposée par le serveur ou
+/// non créable par le rôle courant, ou installée hors du `search_path` — sans rien poser ;
+/// sinon pose les sept colonnes, la fonction et le déclencheur si la table ne les a pas encore,
+/// et rend `true`.
+/// Le second appel ne refait rien : `add_embedding_columns` n'est pas idempotent, la sonde
+/// des colonnes l'empêche.
+///
+/// Les noms sont des noms **littéraux** écrits dans la migration appelante (`Accepts`).
+///
+/// # Errors
+///
+/// [`DbErr::Custom`] portant le `Display` d'`EmbeddingError::InvalidDeclaration`
+/// (`MRD-EMBEDDING-001`) si la table ou une colonne source n'est pas une identité SQL sûre
+/// ou s'il n'y a aucune colonne, avant toute requête. [`DbErr::Custom`] portant
+/// `MRD-EMBEDDING-004` si la base n'est pas PostgreSQL (sans requête). Tout autre `DbErr`
+/// vient de la base, y compris par la pose déléguée à [`add_embedding_columns`].
+pub async fn ensure_embedding_columns<C: ConnectionTrait>(
+    db: &C,
+    table: &str,
+    source_columns: &[&str],
+) -> Result<bool, DbErr> {
+    // Garde commune, avant toute requête : noms sûrs, au moins une colonne, base PostgreSQL
+    // (`Must` — à l'identique d'`add_embedding_columns`).
+    guard(db, table)?;
+    if source_columns.is_empty() {
+        return Err(custom(&EmbeddingError::InvalidDeclaration("columns")));
+    }
+    for column in source_columns {
+        check_column_name(column).map_err(|err| custom(&err))?;
+    }
+    // Extension indisponible (non installée, non créable) : `false` propre, rien n'est posé
+    // (`FR-10` : les migrations réussissent sans les colonnes vectorielles).
+    if !vector_available(db).await? {
+        return Ok(false);
+    }
+    // Extension installée hors du `search_path` : même `false` propre — la variante
+    // gracieuse du contrôle `to_regtype` d'`add_embedding_columns`, qui lui rend 004 ; la
+    // taxonomie du module range « hors du `search_path` » sous `ExtensionUnavailable`
+    // (`./error.sdd`).
+    if !type_vector_visible(db).await? {
+        return Ok(false);
+    }
+    // Colonnes déjà posées : idempotent, rien à faire.
+    if colonnes_crate_posees(db, table).await? {
+        return Ok(true);
+    }
+    // Pose : sept colonnes, fonction plpgsql, déclencheur — exactement le chemin
+    // d'`add_embedding_columns`, source unique du SQL de la pose.
+    add_embedding_columns(db, table, source_columns).await?;
+    Ok(true)
+}
+
+/// Le type `vector` est-il visible du `search_path` courant (`to_regtype`) ? Variante
+/// gracieuse du contrôle de l'étape 2 du `Must` d'`add_embedding_columns` ; une sonde en
+/// échec rend directement 004, comme là-bas.
+async fn type_vector_visible<C: ConnectionTrait>(db: &C) -> Result<bool, DbErr> {
+    Ok(db
+        .query_one_raw(Statement::from_string(
+            db.get_database_backend(),
+            "SELECT to_regtype('vector') IS NOT NULL AS visible".to_owned(),
+        ))
+        .await
+        .map_err(|_| custom(&EmbeddingError::ExtensionUnavailable))?
+        .is_some_and(|row| row.try_get::<bool>("", "visible").unwrap_or(false)))
+}
+
+/// Les sept colonnes de la crate sont-elles déjà posées sur `table` ? La table est résolue
+/// par le `search_path` courant (`to_regclass`), comme l'`ALTER TABLE` qui la suivrait. Le
+/// nom a passé `check_table_name` (`[a-z_][a-z0-9_]*`, sans apostrophe) : il tient dans une
+/// littérale SQL sans échappement. `pub(crate)` pour la sonde après `DbErr` de `./search.sdd`
+/// (Amendement 2026-12-26, `FR-10`) : aucun consommateur hors de la crate.
+pub(crate) async fn colonnes_crate_posees<C: ConnectionTrait>(db: &C, table: &str) -> Result<bool, DbErr> {
+    let row = db
+        .query_one_raw(Statement::from_string(
+            db.get_database_backend(),
+            format!(
+                "SELECT count(*) AS presentes FROM pg_attribute \
+                 WHERE attrelid = to_regclass('{table}') \
+                   AND attname IN ('embedding', 'embedding_model', 'embedded_at', \
+                                   'embedding_revision', 'embedding_stale', 'embedding_attempts', \
+                                   'embedding_claimed_until') \
+                   AND NOT attisdropped"
+            ),
+        ))
+        .await
+        .map_err(|_| custom(&EmbeddingError::ExtensionUnavailable))?;
+    let presentes = row.map_or(0, |row| row.try_get::<i64>("", "presentes").unwrap_or(0));
+    // Les sept colonnes de `COLUMN_DEFS`.
+    Ok(presentes == 7)
+}
+
 #[cfg(test)]
 mod tests {
     use super::add_embedding_columns;
     use super::drop_embedding_columns;
+    use super::vector_available;
     use sea_orm::DbBackend;
     use sea_orm::DbErr;
     use sea_orm::MockDatabase;
+    use sea_orm::Transaction;
+    use sea_orm::sea_query::Value;
+    use std::collections::BTreeMap;
 
     /// Scenario « un nom invalide n'atteint pas la base » : les deux helpers, appelés sur un
     /// `MockDatabase` PostgreSQL sans attente avec une table hostile, une colonne hostile puis
@@ -269,12 +436,61 @@ mod tests {
             .expect("la fermeture de la connexion SQLite réussit");
     }
 
+    /// Scenario « extension absente du serveur » (Amendement 2026-12-26, validation 0.10.0,
+    /// B2) : un PostgreSQL où `vector` n'est ni installée (`pg_extension`) ni listée par
+    /// `pg_available_extensions`. Le `Given` cite le rôle super-utilisateur — celui qui émet
+    /// `CREATE EXTENSION` — mais sur une extension que le serveur ne propose, `false` vaut
+    /// quel que soit le rôle : la sonde de disponibilité passe avant toute sonde de rôle et
+    /// avant toute création. Le journal prouve les **deux sondes** (`pg_extension` puis
+    /// `pg_available_extensions`) et l'absence de `CREATE EXTENSION` comme de `pg_roles`.
+    #[tokio::test]
+    async fn scenario_extension_absente_du_serveur() {
+        // Deux résultats vides : `vector` absente de `pg_extension` et de
+        // `pg_available_extensions`.
+        let vides: Vec<Vec<BTreeMap<String, Value>>> = vec![Vec::new(), Vec::new()];
+        let db = MockDatabase::new(DbBackend::Postgres)
+            .append_query_results(vides)
+            .into_connection();
+        match vector_available(&db).await {
+            Ok(false) => {}
+            other => panic!("Ok(false) attendu pour une extension absente du serveur, rendu : {other:?}"),
+        }
+        let enonces: Vec<String> = db
+            .into_transaction_log()
+            .iter()
+            .flat_map(Transaction::statements)
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            enonces.len(),
+            2,
+            "deux sondes seulement, journal vérifié : {enonces:?}"
+        );
+        assert!(
+            enonces[0].contains("FROM pg_extension"),
+            "première sonde : pg_extension : {enonces:?}"
+        );
+        assert!(
+            enonces[1].contains("FROM pg_available_extensions") && enonces[1].contains("name = 'vector'"),
+            "seconde sonde : pg_available_extensions sur `vector` : {enonces:?}"
+        );
+        assert!(
+            !enonces.iter().any(|sql| sql.contains("CREATE EXTENSION")),
+            "aucun CREATE EXTENSION ne part : {enonces:?}"
+        );
+        assert!(
+            !enonces.iter().any(|sql| sql.contains("pg_roles")),
+            "le rôle n'est même pas sondé, la disponibilité précède : {enonces:?}"
+        );
+    }
+
     /// Tests exigeant PostgreSQL : convention de `./test_support.sdd`, chaque test son propre
     /// schéma (`pg_db`), filtre `banc_pg`, `#[ignore]` sans banc. Banc :
     /// `MIRYAD_TEST_PG_URL=… cargo test --all-features -- --ignored banc_pg`.
     mod banc_pg {
         use super::super::add_embedding_columns;
         use super::super::drop_embedding_columns;
+        use super::super::ensure_embedding_columns;
         use crate::embedding::test_support::pg_db;
         use sea_orm::ConnectOptions;
         use sea_orm::ConnectionTrait;
@@ -635,6 +851,187 @@ mod tests {
             );
             assert!(!declencheur_present(&db).await, "aucun déclencheur n'est apparu");
             assert!(!fonction_presente(&db).await, "aucune fonction n'est apparue");
+        }
+
+        /// Asserte le rendu d'un appel de rattrapage : le `bool` attendu, sinon un panic
+        /// affichant le rendu. Aucun message d'échec ne contient d'URL : les erreurs de
+        /// connexion sont épurées à la source (`etape_sans_extension`), les erreurs de requête
+        /// ne la portent pas.
+        fn assert_rendu(attendu: bool, rendu: Result<bool, DbErr>, cas: &str) {
+            match rendu {
+                Ok(valeur) if valeur == attendu => {}
+                other => panic!("{cas} : Ok({attendu}) attendu, rendu : {other:?}"),
+            }
+        }
+
+        /// Étape 1 du scénario — base du banc SANS l'extension `vector`
+        /// (`MIRYAD_TEST_PG_NOVECTOR_URL`), rôle ordinaire : `ensure_embedding_columns`
+        /// appelée deux fois de suite rend `false` sans erreur et ne pose aucune colonne.
+        /// Prémise vérifiée : l'extension `vector` n'y est pas installée. Aucun message
+        /// d'échec ne contient d'URL (elles portent un mot de passe) : l'URL de la base sans
+        /// extension prolonge l'URL du banc (même hôte, `miryad_novector` contre `miryad`) —
+        /// on remplace la plus longue d'abord, puis la plus courte, pour qu'aucun fragment de
+        /// mot de passe ne survive.
+        async fn etape_sans_extension() {
+            let novector_url = std::env::var("MIRYAD_TEST_PG_NOVECTOR_URL")
+                .expect("MIRYAD_TEST_PG_NOVECTOR_URL posée pour ce test");
+            let scrub = {
+                let novector = novector_url.clone();
+                let banc =
+                    std::env::var("MIRYAD_TEST_PG_URL").expect("MIRYAD_TEST_PG_URL posée pour ce test");
+                move |text: &str| {
+                    text.replace(novector.as_str(), "<url>")
+                        .replace(banc.as_str(), "<url>")
+                }
+            };
+            let boot = Database::connect(novector_url.as_str())
+                .await
+                .unwrap_or_else(|err| {
+                    panic!("connexion d'amorçage impossible : {}", scrub(&err.to_string()))
+                });
+            let schema = crate::test_pg::fresh_schema(&boot)
+                .await
+                .unwrap_or_else(|err| panic!("création du schéma impossible : {}", scrub(&err.to_string())));
+            boot.close().await.unwrap_or_else(|err| {
+                panic!("fermeture de l'amorçage impossible : {}", scrub(&err.to_string()))
+            });
+            let mut opts = ConnectOptions::new(novector_url);
+            opts.set_schema_search_path(format!("{schema},public"));
+            let db = Database::connect(opts).await.unwrap_or_else(|err| {
+                panic!(
+                    "pool sur la base sans extension impossible : {}",
+                    scrub(&err.to_string())
+                )
+            });
+            // Prémise du scénario : cette base ne porte pas l'extension `vector`.
+            let extension = db
+                .query_one_raw(Statement::from_string(
+                    db.get_database_backend(),
+                    "SELECT extname FROM pg_extension WHERE extname = 'vector'".to_owned(),
+                ))
+                .await
+                .expect("la sonde pg_extension réussit");
+            assert!(
+                extension.is_none(),
+                "la base MIRYAD_TEST_PG_NOVECTOR_URL ne doit pas porter l'extension vector"
+            );
+            db.execute_unprepared(
+                "CREATE TABLE notes (id integer PRIMARY KEY, title text, body text, views integer)",
+            )
+            .await
+            .expect("la table notes se pose");
+            db.execute_unprepared(
+                "INSERT INTO notes (id, title, body, views) VALUES (1, 'Titre', 'Corps', 0)",
+            )
+            .await
+            .expect("la ligne se pose");
+            assert_rendu(
+                false,
+                ensure_embedding_columns(&db, "notes", &["title", "body"]).await,
+                "premier appel sans extension",
+            );
+            assert_rendu(
+                false,
+                ensure_embedding_columns(&db, "notes", &["title", "body"]).await,
+                "second appel sans extension",
+            );
+            assert!(
+                colonnes_crate(&db).await.is_empty(),
+                "aucune colonne de la crate n'est posée sans l'extension"
+            );
+            assert!(
+                !declencheur_present(&db).await,
+                "aucun déclencheur n'est posé sans l'extension"
+            );
+        }
+
+        /// Étape 2 du scénario — base du banc AVEC l'extension (`MIRYAD_TEST_PG_URL` ; le rôle
+        /// ordinaire ne peut pas la créer lui-même, c'est la base du banc qui l'a, dans
+        /// `public`) : `ensure_embedding_columns` appelée deux fois de suite rend `true` ; les
+        /// sept colonnes et le déclencheur ne sont posés qu'une seule fois (un second
+        /// `add_embedding_columns` échouerait : ni `ADD COLUMN` ni `CREATE TRIGGER` n'admettent
+        /// l'objet déjà présent) et les lignes préexistantes sont intactes, aux défauts
+        /// serveur.
+        async fn etape_avec_extension() {
+            let db = pg_db().await;
+            db.execute_unprepared(
+                "CREATE TABLE notes (id integer PRIMARY KEY, title text, body text, views integer)",
+            )
+            .await
+            .expect("la table notes se pose");
+            db.execute_unprepared(
+                "INSERT INTO notes (id, title, body, views) \
+                 VALUES (1, 'Titre', 'Corps', 0), (2, 'Deux', 'Corps deux', 0)",
+            )
+            .await
+            .expect("les lignes préexistantes se posent");
+            assert_rendu(
+                true,
+                ensure_embedding_columns(&db, "notes", &["title", "body"]).await,
+                "premier appel avec l'extension",
+            );
+            // Second appel : `true` sans qu'aucune instruction de pose ne repasse.
+            assert_rendu(
+                true,
+                ensure_embedding_columns(&db, "notes", &["title", "body"]).await,
+                "second appel avec l'extension",
+            );
+            assert_eq!(
+                colonnes_crate(&db).await.len(),
+                7,
+                "les sept colonnes de la crate sont posées"
+            );
+            assert!(declencheur_present(&db).await, "le déclencheur est posé");
+            assert!(fonction_presente(&db).await, "la fonction est posée");
+            // Les lignes préexistantes sont intactes : valeurs d'origine conservées.
+            let lignes = db
+                .query_all_raw(Statement::from_string(
+                    db.get_database_backend(),
+                    "SELECT id, title, body, views FROM notes ORDER BY id".to_owned(),
+                ))
+                .await
+                .expect("la sonde des lignes réussit");
+            let rendu: Vec<(i32, String, String, i32)> = lignes
+                .iter()
+                .map(|row| {
+                    (
+                        row.try_get::<i32>("", "id").expect("id est un int4"),
+                        row.try_get::<String>("", "title").expect("title est une chaîne"),
+                        row.try_get::<String>("", "body").expect("body est une chaîne"),
+                        row.try_get::<i32>("", "views").expect("views est un int4"),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                rendu,
+                vec![
+                    (1, "Titre".to_string(), "Corps".to_string(), 0),
+                    (2, "Deux".to_string(), "Corps deux".to_string(), 0),
+                ],
+                "les lignes préexistantes sont intactes"
+            );
+            // Et les colonnes de la crate portent leurs défauts serveur sur chaque ligne.
+            assert_eq!(
+                etat_de_ligne(&db, 1).await,
+                (true, 0, 0, false, true),
+                "ligne 1 aux défauts serveur"
+            );
+            assert_eq!(
+                etat_de_ligne(&db, 2).await,
+                (true, 0, 0, false, true),
+                "ligne 2 aux défauts serveur"
+            );
+        }
+
+        /// Scenario « rattrapage sans extension puis avec » (Amendement 2026-12-26, `FR-10`) :
+        /// sans `vector` et avec un rôle ordinaire, `false` sans erreur et aucune colonne ; puis,
+        /// l'extension créée, `true` deux fois, les sept colonnes et le déclencheur posés une
+        /// seule fois, les lignes intactes.
+        #[tokio::test]
+        #[ignore = "exige PostgreSQL (MIRYAD_TEST_PG_URL)"]
+        async fn scenario_rattrapage_sans_extension_puis_avec() {
+            etape_sans_extension().await;
+            etape_avec_extension().await;
         }
     }
 }

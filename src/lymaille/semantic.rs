@@ -305,7 +305,7 @@ impl SemanticSearch for SkillIndex {
         };
         let delai = Duration::from_secs(self.service.limits().query_timeout_secs);
         let classement = block_on(classer(
-            fournisseur,
+            &*fournisseur,
             delai,
             &self.skills,
             query,

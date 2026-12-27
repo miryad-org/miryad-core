@@ -129,6 +129,9 @@ Must:
     `MIRYAD_TEST_PG_URL` pointe ce service pour le seul job `banc-pg`. Il exécute `cargo test --all-features -- --ignored` avec **la liste explicite des filtres** des tests qui n'exigent que PostgreSQL : `banc_pg`, et les modules ou noms des tests PostgreSQL antérieurs (`dashboards::migration::`, `dashboards::resolve::`, `events::migration::`, `triggers::migration::`, `feeds::`, `lymaille::turn_lock::`, `lymaille::store::` (amendé le 2026-12-03, case P4 : couvre `lymaille::store::events::` et le test de `search_path` de `test_support`), `lymaille::interactive::pg_relay::`, `sur_postgres`, `deux_repliques`).
     Avant les tests, le job crée l'extension **dans `public`** (`CREATE EXTENSION IF NOT EXISTS vector`) : les tests posent un schéma neuf en tête de `search_path` et ne la créent jamais — créée par l'un d'eux, elle vivrait dans son schéma, invisible des autres.
     Aucun test exigeant Restate, `podman` ou un homeserver Matrix n'y est sélectionné. Le job échoue si aucun test n'est exécuté. La toolchain et le cache suivent les autres jobs.
+  **Amendement 2026-12-26 (`embedding` `FR-10`)** : le job `banc-pg` crée aussi la base `miryad_novector`, sans `vector`, propriété d'un rôle ordinaire, et
+    la désigne par `MIRYAD_TEST_PG_NOVECTOR_URL`.
+
   **Amendement 2026-12-03 (lot correctif C4, case P4)** : le job `banc-pg` joue en plus, après la boucle des filtres `--ignored`, une course **sans** `--ignored` : `cargo test --all-features --lib lymaille::store::` — les tests de `src/lymaille/store/` choisissent PostgreSQL quand `MIRYAD_TEST_PG_URL` est posée (`test_support::test_db`) ; leurs « passed » s'ajoutent au total, et un échec fait échouer le job.
 
   **Amendement 2026-12-04 (lot 7, case Q3 ; arbitrage du développeur principal du même jour)** : la course sans `--ignored` du job

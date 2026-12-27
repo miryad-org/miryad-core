@@ -20,7 +20,9 @@ use super::model;
 /// fichiers : [`model::Layout`], [`model::Widget`], [`model::DashboardBody`],
 /// [`model::DashboardDef`], [`model::Kind`], [`model::Origin`], [`model::DashboardView`],
 /// [`model::Resolved`], [`model::WidgetOutput`] ; sous `#[cfg(feature = "lymaille")]`,
-/// aussi `super::scripted::WidgetRun`. L'ordre de la liste est stable et sans doublon.
+/// aussi `super::scripted::WidgetRun`, `super::routes::RunRequest`,
+/// `super::routes::RunResponse` et `super::routes::RunError` (la fermeture de l'import de
+/// `RunResponse`). L'ordre de la liste est stable et sans doublon.
 /// L'export se fait **côté application** : la crate ne commite ni ne publie aucun `.ts`,
 /// les types ne portent pas `#[ts(export)]` et `cargo test` n'en écrit jamais hors d'un
 /// répertoire temporaire.
@@ -44,6 +46,12 @@ pub fn export_typescript(dir: &Path) -> Result<Vec<PathBuf>, DashboardsError> {
         export_one::<model::WidgetOutput>(dir, "WidgetOutput"),
         #[cfg(feature = "lymaille")]
         export_one::<crate::dashboards::scripted::WidgetRun>(dir, "WidgetRun"),
+        #[cfg(feature = "lymaille")]
+        export_one::<crate::dashboards::RunRequest>(dir, "RunRequest"),
+        #[cfg(feature = "lymaille")]
+        export_one::<crate::dashboards::RunResponse>(dir, "RunResponse"),
+        #[cfg(feature = "lymaille")]
+        export_one::<crate::dashboards::RunError>(dir, "RunError"),
     ];
     let mut written = Vec::with_capacity(files.len());
     for file in files {
@@ -208,6 +216,62 @@ mod tests {
                 "sous `dashboards` seul, WidgetRun.ts n'est pas dans la liste"
             );
         }
+        std::fs::remove_dir_all(&dir).expect("le répertoire de test se nettoie");
+    }
+
+    /// Amendement 2026-12-26 (#156, `./routes.sdd`) : `RunRequest.ts`, `RunResponse.ts` et
+    /// `RunError.ts` (la fermeture de l'import de `RunResponse`) sont écrits sous
+    /// `dashboards,lymaille` ; sous `dashboards` seul ils n'existent pas.
+    #[test]
+    fn scenario_les_types_de_run_nexistent_que_sous_lymaille() {
+        let dir = scratch_dir("run-types");
+        let written = export_typescript(&dir).expect("l'export réussit");
+        let attends = ["RunRequest.ts", "RunResponse.ts", "RunError.ts"];
+        if cfg!(feature = "lymaille") {
+            for name in attends {
+                let path = dir.join(name);
+                assert!(
+                    written.contains(&path) && path.is_file(),
+                    "sous `dashboards,lymaille`, {name} est écrit : {written:?}"
+                );
+            }
+        } else {
+            for name in attends {
+                let path = dir.join(name);
+                assert!(!path.exists(), "sous `dashboards` seul, {name} n'existe pas");
+                assert!(
+                    !written.contains(&path),
+                    "sous `dashboards` seul, {name} n'est pas dans la liste"
+                );
+            }
+        }
+        std::fs::remove_dir_all(&dir).expect("le répertoire de test se nettoie");
+    }
+
+    /// Amendement 2026-12-26 (issue #156, ./export.sdd) : `RunRequest.ts` écrit la forme à plat
+    /// `{ dashboard: number, widget: string, refresh?: boolean, [param: string]: string | number | boolean | undefined }` — l'intersection
+    /// produite par `flatten` (`{ … } & { … }`) refuse tout littéral sous `tsc --strict`.
+    #[cfg(feature = "lymaille")]
+    #[test]
+    fn scenario_run_request_ecrit_sa_forme_a_plat() {
+        let dir = scratch_dir("run-request-forme");
+        let written = export_typescript(&dir).expect("l'export réussit");
+        let path = dir.join("RunRequest.ts");
+        assert!(
+            written.contains(&path) && path.is_file(),
+            "RunRequest.ts est écrit : {written:?}"
+        );
+        let text = std::fs::read_to_string(&path).expect("RunRequest.ts se relit");
+        assert!(
+            text.contains(
+                "export type RunRequest = { dashboard: number, widget: string, refresh?: boolean, [param: string]: string | number | boolean | undefined };"
+            ),
+            "RunRequest est écrit en forme à plat, pas en intersection : {text}"
+        );
+        assert!(
+            !text.contains('&'),
+            "pas d'intersection dans la forme publiée : {text}"
+        );
         std::fs::remove_dir_all(&dir).expect("le répertoire de test se nettoie");
     }
 

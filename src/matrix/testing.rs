@@ -110,6 +110,21 @@ struct FakeState {
     /// Salons dont la lecture de l'état complet suivante répond `502` (panne passagère, armée par
     /// `fail_state_read`) ; consommée par cette lecture.
     fail_state_pending: HashSet<String>,
+    /// Endpoints de clés reçus par le faux, dans l'ordre (amendement 2026-12-26, issue #155) :
+    /// `keys/device_signing/upload`, `keys/signatures/upload`.
+    key_uploads: Vec<String>,
+    /// Corps du `keys/device_signing/upload` reçu : l'identité de cross-signing que le faux
+    /// « publie » et que `keys/query` rend ensuite au compte (amendement 2026-12-26, issue
+    /// #155) ; `None` tant qu'aucun téléversement n'est reçu.
+    published_identity: Option<serde_json::Value>,
+    /// Armé par [`FakeHomeserver::fail_device_signing_upload`] : `keys/device_signing/upload`
+    /// répond `401` (authentification interactive).
+    fail_device_signing: bool,
+    /// Armé par [`FakeHomeserver::fail_first_device_signing_upload`] : le **premier**
+    /// `keys/device_signing/upload` répond `401` (authentification interactive), l'armement est
+    /// consommé par ce premier envoi ; les envois suivants sont acceptés (amendement 2026-12-26,
+    /// validation 0.10.0, B4).
+    fail_first_device_signing: bool,
     next_room: u64,
     next_event: u64,
 }
@@ -292,6 +307,30 @@ impl FakeHomeserver {
         self.lock().fail_state_pending.insert(room_id.to_owned());
     }
 
+    /// Endpoints de clés reçus par le faux, dans l'ordre (amendement 2026-12-26, issue #155) :
+    /// `keys/device_signing/upload` et `keys/signatures/upload`.
+    #[must_use]
+    pub fn key_uploads(&self) -> Vec<String> {
+        self.lock().key_uploads.clone()
+    }
+
+    /// Armme le refus : `keys/device_signing/upload` répond `401` (authentification interactive),
+    /// comme un serveur exigeant une authentification supplémentaire pour publier les clés de
+    /// cross-signing (amendement 2026-12-26, issue #155). L'endpoint est enregistré avant le
+    /// refus.
+    pub fn fail_device_signing_upload(&self) {
+        self.lock().fail_device_signing = true;
+    }
+
+    /// Armme le refus du **premier** `keys/device_signing/upload` seulement : il répond `401`
+    /// (authentification interactive), l'armement est consommé par ce premier envoi ; les envois
+    /// suivants sont acceptés — « un serveur qui refuse le premier envoi, puis les accepte »
+    /// (amendement 2026-12-26, validation 0.10.0, B4). L'endpoint est enregistré avant le refus,
+    /// comme [`FakeHomeserver::fail_device_signing_upload`].
+    pub fn fail_first_device_signing_upload(&self) {
+        self.lock().fail_first_device_signing = true;
+    }
+
     /// Salons servis par le faux, dans l'ordre de création.
     #[must_use]
     pub fn rooms(&self) -> Vec<FakeRoom> {
@@ -463,8 +502,15 @@ fn route(request: &RawRequest, state: &Arc<Mutex<FakeState>>) -> (u16, &'static 
             r#"{"one_time_key_counts":{"signed_curve25519":50}}"#.to_owned(),
         );
     }
-    if rest == "keys/query" {
+    if rest == "keys/device_signing/upload" {
+        return device_signing_upload(&mut state, &request.body);
+    }
+    if rest == "keys/signatures/upload" {
+        state.key_uploads.push("keys/signatures/upload".to_owned());
         return (200, "OK", "{}".to_owned());
+    }
+    if rest == "keys/query" {
+        return keys_query(&state);
     }
     if rest == "joined_rooms" {
         return joined_rooms_response(&state);
@@ -479,6 +525,63 @@ fn route(request: &RawRequest, state: &Arc<Mutex<FakeState>>) -> (u16, &'static 
         return route_room(request, &mut state, tail);
     }
     unrecognized()
+}
+
+/// `POST /keys/device_signing/upload` : enregistre l'endpoint et retient l'identité reçue — le
+/// faux la « publie » et `keys/query` la rend ensuite au compte (amendement 2026-12-26, issue
+/// #155). Armé par [`FakeHomeserver::fail_device_signing_upload`], répond `401` (authentification
+/// interactive) ; l'armement `fail_first_device_signing` ne refuse que le premier envoi
+/// (amendement 2026-12-26, validation 0.10.0, B4).
+fn device_signing_upload(state: &mut FakeState, body: &[u8]) -> (u16, &'static str, String) {
+    state.key_uploads.push("keys/device_signing/upload".to_owned());
+    // Refus : armement persistant, ou armement du premier envoi seulement — consommé par ce
+    // envoi (`std::mem::replace` ; le court-circuit de `||` préserve l'armement persistant).
+    let refuse = state.fail_device_signing || std::mem::replace(&mut state.fail_first_device_signing, false);
+    if refuse {
+        return (
+            401,
+            "Unauthorized",
+            r#"{"session":"faux-session","flows":[{"stages":["m.login.password"]}],"completed":[],"params":{}}"#
+                .to_owned(),
+        );
+    }
+    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) {
+        state.published_identity = Some(value);
+    }
+    (200, "OK", "{}".to_owned())
+}
+
+/// `POST /keys/query` : rend l'identité de cross-signing reçue par `keys/device_signing/upload`
+/// (si le faux en a reçu une) — « un serveur qui publie déjà une identité » (amendement
+/// 2026-12-26, issue #155) ; sinon la réponse vide valide.
+fn keys_query(state: &FakeState) -> (u16, &'static str, String) {
+    let Some(identity) = state.published_identity.as_ref() else {
+        return (200, "OK", "{}".to_owned());
+    };
+    let (Some(user_id), Some(master), Some(self_signing), Some(user_signing)) = (
+        identity
+            .get("master_key")
+            .and_then(|key| key.get("user_id"))
+            .and_then(serde_json::Value::as_str),
+        identity.get("master_key"),
+        identity.get("self_signing_key"),
+        identity.get("user_signing_key"),
+    ) else {
+        return (200, "OK", "{}".to_owned());
+    };
+    let mut master_keys = serde_json::Map::new();
+    master_keys.insert(user_id.to_owned(), master.clone());
+    let mut self_signing_keys = serde_json::Map::new();
+    self_signing_keys.insert(user_id.to_owned(), self_signing.clone());
+    let mut user_signing_keys = serde_json::Map::new();
+    user_signing_keys.insert(user_id.to_owned(), user_signing.clone());
+    let body = serde_json::json!({
+        "device_keys": {},
+        "master_keys": master_keys,
+        "self_signing_keys": self_signing_keys,
+        "user_signing_keys": user_signing_keys,
+    });
+    (200, "OK", body.to_string())
 }
 
 /// `GET /joined_rooms` : les salons où le compte a l'appartenance `join`.

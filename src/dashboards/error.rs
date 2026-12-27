@@ -114,6 +114,11 @@ pub enum DashboardsError {
     /// configuration (issue #115, DSD `dashboards#DEC-6`) ; message fixe, jamais l'écran ni
     /// l'identité de l'appelant.
     WriteRefused,
+    /// `MRD-DASHBOARDS-030` — écran refusé (amendement 2026-12-26, #156) ; message fixe.
+    ScreenRefused,
+    /// `MRD-DASHBOARDS-031` — contexte du widget refusé (amendement 2026-12-26, #156) ; message
+    /// fixe.
+    ContextRefused,
 }
 
 impl DashboardsError {
@@ -150,6 +155,8 @@ impl DashboardsError {
             Self::ImmutableField { .. } => "MRD-DASHBOARDS-027",
             Self::InvalidTitle => "MRD-DASHBOARDS-028",
             Self::WriteRefused => "MRD-DASHBOARDS-029",
+            Self::ScreenRefused => "MRD-DASHBOARDS-030",
+            Self::ContextRefused => "MRD-DASHBOARDS-031",
         }
     }
 
@@ -197,6 +204,8 @@ impl DashboardsError {
             Self::ImmutableField { field } => format!("field {field} is immutable"),
             Self::InvalidTitle => "invalid dashboard title".to_string(),
             Self::WriteRefused => "write refused for this screen".to_string(),
+            Self::ScreenRefused => "screen refused".to_string(),
+            Self::ContextRefused => "widget context refused".to_string(),
         };
         truncate_message(&built)
     }
@@ -280,7 +289,7 @@ mod tests {
     use super::DashboardsFailure;
     use super::to_hook_error;
 
-    /// Liste les 29 variantes de `./error.sdd` avec leur code et, le cas échéant, l'identifiant
+    /// Liste les 31 variantes de `./error.sdd` avec leur code et, le cas échéant, l'identifiant
     /// de widget que leur message doit porter.
     fn variants_and_codes() -> Vec<(DashboardsError, &'static str, Option<&'static str>)> {
         let widget = "w1";
@@ -366,17 +375,19 @@ mod tests {
             ),
             (DashboardsError::InvalidTitle, "MRD-DASHBOARDS-028", None),
             (DashboardsError::WriteRefused, "MRD-DASHBOARDS-029", None),
+            (DashboardsError::ScreenRefused, "MRD-DASHBOARDS-030", None),
+            (DashboardsError::ContextRefused, "MRD-DASHBOARDS-031", None),
         ]
     }
 
-    /// Scenario « chaque variante porte son code et un message fixe » : les 29 variantes sont
+    /// Scenario « chaque variante porte son code et un message fixe » : les 31 variantes sont
     /// instanciées, `code()` rend le `MRD-DASHBOARDS-NNN` listé à `Exposes`, le `Display`
     /// commence par `"MRD-DASHBOARDS-NNN: "`, le message ne porte que l'identifiant de widget
-    /// fourni — et les 29 codes sont deux à deux distincts (un code n'est attribué qu'une fois).
+    /// fourni — et les 31 codes sont deux à deux distincts (un code n'est attribué qu'une fois).
     #[test]
     fn scenario_chaque_variante_porte_son_code_et_un_message_fixe() {
         let cases = variants_and_codes();
-        assert_eq!(cases.len(), 29, "les 29 variantes de la spec sont couvertes");
+        assert_eq!(cases.len(), 31, "les 31 variantes de la spec sont couvertes");
         let mut codes: Vec<&str> = Vec::new();
         for (err, expected_code, embedded) in &cases {
             assert_eq!(err.code(), *expected_code, "code inattendu pour {err:?}");
@@ -424,6 +435,31 @@ mod tests {
         let rendered = err.to_string();
         assert_eq!(
             rendered, "MRD-DASHBOARDS-029: write refused for this screen",
+            "le Display porte le code et le message fixe"
+        );
+    }
+
+    /// Amendement 2026-12-26 (#156, `./error.sdd`) : les variantes `ScreenRefused` et
+    /// `ContextRefused` portent leurs codes `MRD-DASHBOARDS-030` / `MRD-DASHBOARDS-031` et leurs
+    /// messages fixes contractés `screen refused` / `widget context refused` — jamais l'écran, le
+    /// contexte ni l'identité de l'appelant.
+    #[test]
+    fn amendement_2026_12_26_screen_refused_et_context_refused() {
+        let err = DashboardsError::ScreenRefused;
+        assert_eq!(err.code(), "MRD-DASHBOARDS-030");
+        assert_eq!(err.message(), "screen refused");
+        assert_eq!(
+            err.to_string(),
+            "MRD-DASHBOARDS-030: screen refused",
+            "le Display porte le code et le message fixe"
+        );
+
+        let err = DashboardsError::ContextRefused;
+        assert_eq!(err.code(), "MRD-DASHBOARDS-031");
+        assert_eq!(err.message(), "widget context refused");
+        assert_eq!(
+            err.to_string(),
+            "MRD-DASHBOARDS-031: widget context refused",
             "le Display porte le code et le message fixe"
         );
     }

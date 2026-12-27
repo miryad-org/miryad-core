@@ -1,0 +1,73 @@
+Spec: routes — résolution et exécution de widget scripté, montées par l'hôte (issue #156)
+
+Platform: Rust/miryad-core/lib — feature `dashboards` ; la route d'exécution sous `dashboards,lymaille`
+
+Purpose:
+  Le contrat HTTP fixe qu'une bibliothèque front peut présumer : résoudre le tableau effectif d'un écran, exécuter un widget scripté (DSD
+  `miryad-core/dashboards`, `DEC-7`). Le routeur est optionnel : sans montage, rien ne change. Fichier neuf.
+
+Owns:
+  ./routes.rs
+
+References:
+  ./resolve.sdd ./scripted/service.sdd ./model.sdd ./error.sdd ./export.sdd ; /src/notifications/rest.sdd — patron (routeur générique sur l'état, `AuthPrincipal`, `resolve_user`)
+
+Exposes:
+  `DashboardRouteHost` — `#[async_trait] pub trait` (`Send + Sync + 'static`), méthodes à défaut :
+    `async fn screen(&self, principal: &AuthPrincipal, user_id: i32, params: &BTreeMap<String, String>) -> Result<String, RouteRefusal>` — des
+      paramètres de la requête à `screen`. Défaut : `home` si `params` est vide ou porte seulement `scope=home`, sinon `RouteRefusal`. L'hôte y
+      vérifie que les objets nommés sont à l'appelant.
+    `async fn widget_context(&self, principal, user_id, screen: &str, params) -> Result<Option<String>, RouteRefusal>` — le contexte de script de cet
+      écran pour cette requête. Défaut `Ok(None)` : le `ScreenContext` du service s'applique.
+  `RouteRefusal` — `pub struct` sans contenu (le refus ne dit pas pourquoi).
+  `dashboard_routes<S>(host: Arc<dyn DashboardRouteHost>) -> Router<S>` où `MiryadAuthState: FromRef<S>` — `GET /api/v1/dashboards/resolve`.
+  Sous `lymaille` : `dashboard_widget_routes<S>(host, service: WidgetService) -> Router<S>` — `POST /api/v1/dashboards/widgets/run`.
+  `RunRequest { dashboard: i32, widget: String, refresh: bool (défaut faux), #[serde(flatten)] params: BTreeMap<String, String> }`.
+  `RunResponse` — `#[serde(tag = "status", rename_all = "snake_case")]` : `Ready { output: WidgetOutput, computed_at: String, duration_ms: u64, cached: bool }`,
+    `Failed { error: RunError { code: String, message: String } }`. `RunRequest` et `RunResponse` sortent par `export_typescript`.
+
+Must:
+  Authentifier par `AuthPrincipal` et résoudre l'utilisateur par `resolve_user` ; `owner_id` et `subject` ne viennent QUE de là.
+  `resolve` : tous les paramètres de la requête vont à `screen` ; le résultat est `resolve(db, user_id, screen)`, rendu tel quel (`Resolved`).
+  `run` : lire la ligne du tableau bornée à l'appelant (son `screen`), demander `widget_context`, puis exécuter — avec ce contexte s'il est donné,
+    sinon par le chemin ordinaire du service.
+  Un échec du script ou de sa sortie (`MRD-DASHBOARDS-007`, `017` à `022`, `024`) est un 200 `Failed` portant le code et le message de la crate, pour
+    qu'un widget en échec ne casse pas le tableau (`FR-11`).
+  Les messages d'erreur ne portent ni source de script, ni jeton, ni URL.
+
+  L'exécution d'un widget ne consulte que `widget_context`, jamais `screen` : un hôte qui restreint des écrans applique la même règle dans `widget_context`, et le contrôle d'accès au contexte reste celui du `ScriptRunner`.
+
+Must not:
+  Accepter de la requête un script, un contexte, un `screen` ou une identité. Écrire en base.
+
+Raises:
+  401 sans identité ; 400 `MRD-DASHBOARDS-030` (`screen` refusé) ; 404 `016` (tableau absent ou d'autrui, widget absent ou non scripté) ;
+  422 `MRD-DASHBOARDS-031` (`widget_context` refusé) ou `025` (écran sans contexte) ; 500 pour une panne de base ou un défaut absent ou invalide.
+
+Depends on:
+  ./resolve.sdd, ./scripted/service.sdd, ./error.sdd, /src/auth, /src/users, @axum, @async_trait
+
+Tasks:
+  [x] Issue #156 : tests d'abord (un par `Scenario`, SQLite mémoire, exécuteur factice, requêtes HTTP sur le routeur), puis ./routes.rs, `execute_in`
+      Validé 2026-12-27 : validator Sonnet (deux passes), CI et E2E réel verts sur feat/0.10.0.
+    (./scripted/service.sdd), les deux variantes d'erreur (./error.sdd), la déclaration (./mod.sdd) et l'export TypeScript.
+
+Scenario: une application sans écran de domaine
+  Given un hôte qui n'implémente aucune méthode et des défauts pour `home`
+  When `GET /api/v1/dashboards/resolve` puis `?scope=home` puis `?scope=project&project=x`
+  Then 200, 200, 400 `MRD-DASHBOARDS-030`
+
+Scenario: les crochets de l'hôte
+  Given un hôte qui traduit `scope=project&project=web` en `project/7` pour son seul propriétaire
+  When le propriétaire puis un autre utilisateur résolvent
+  Then 200 sur `project/7` ; 400 pour l'autre
+
+Scenario: exécution avec le contexte de la requête
+  Given un widget scripté d'un tableau de l'appelant et un hôte dont `widget_context` lit `sandbox`
+  When `POST …/widgets/run` avec `"sandbox": "dev"`, puis le même appel
+  Then `ready`, contexte reçu par l'exécuteur construit avec `dev`, puis `cached` vrai
+
+Scenario: refus et échecs
+  Given le tableau d'un autre, un `widget_context` qui refuse, un script qui échoue, et un champ `script` glissé dans la requête
+  When `run` est appelé
+  Then 404 `016` ; 422 `031` ; 200 `failed` avec le code de la crate ; le script exécuté est celui de la base

@@ -30,13 +30,15 @@ Must:
       déclencheur de `add_embedding_columns` exige (`IS DISTINCT FROM`) ;
     2. `ALTER TABLE miryad_lymaille_memories ADD COLUMN vector_id BIGSERIAL UNIQUE` — clé entière de la réconciliation ; la clé composite reste
       la clé primaire ;
-    3. `add_embedding_columns(db, "miryad_lymaille_memories", &["memory"])`.
+    3. `ensure_embedding_columns(db, "miryad_lymaille_memories", &["memory"])` — les étapes 1 et 2 s'appliquent toujours, `pgvector` ou non
+      (amendement 2026-12-26).
   `down`, ordre inverse : `drop_embedding_columns`, retrait de `vector_id`, retour de `memory` en `json`.
-  Une extension `vector` indisponible fait échouer `up` par `MRD-EMBEDDING-004`, comme pour les entrées de flux.
+  Une extension `vector` indisponible ne fait pas échouer `up` : les colonnes sont posées plus tard par `ensure_vector_schema`
+  (/src/migration/mod.sdd), comme pour les entrées de flux (`FR-10`). `down` ne retire les colonnes d'embedding que si elles existent.
   Le store `SeaMemoryStore` (./memory.sdd) n'est pas modifié : `jsonb` se lit et s'écrit comme `json`.
 
 Must not:
-  Modifier une migration existante ; toucher une autre table ; créer l'extension autrement que par `add_embedding_columns`.
+  Modifier une migration existante ; toucher une autre table ; créer l'extension autrement que par les helpers de /src/embedding/migration.sdd.
 
 Raises:
   `DbErr` ; `MRD-EMBEDDING-004` (extension indisponible).
@@ -45,6 +47,8 @@ Depends on:
   /src/embedding/migration.sdd, @sea_orm_migration.
 
 Tasks:
+  [x] Amendement 2026-12-26 : test d'abord (banc, base sans `vector`), puis l'appel à `ensure_embedding_columns`.
+      Validé 2026-12-27 : validator Sonnet (deux passes, dernier écart `refresh` corrigé), CI et E2E réel verts sur feat/0.10.0.
   [x] Lot 7, case S2 : tests d'abord (`Scenario` ci-dessous ; PostgreSQL par le banc, `banc_pg`), puis ./vector_migration.rs et l'entrée de liste.
     Validé le 2026-12-03 (validator PASS : batterie complète verte (fmt, 4 profils test/clippy, cargo hack 18/18, cargo tree, specdd lint, tests lymaille et embedding,feeds), banc-pg 176 tests ; migration chaînée en fin de liste centrale, ordre chronologique ; mutation « jsonb retiré » tuée sous le banc ; down(Some(1)) puis down(None) propres sous PostgreSQL ; deux tests d'ordre affaiblis relevés puis corrigés (sonde propre à chaque cran dans undo_module_tails, dernière entrée rétablie sous notifications+lymaille+embedding), chacun prouvé par mutation).
 

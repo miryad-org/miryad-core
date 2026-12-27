@@ -163,6 +163,53 @@ impl WidgetService {
         widget_id: &str,
         refresh: bool,
     ) -> Result<WidgetRun, DashboardsFailure> {
+        // Le contexte vient de la résolution d'écran de l'hôte (étape (4) du `Must`).
+        self.execute_with(db, viewer, dashboard_id, widget_id, refresh, None)
+            .await
+    }
+
+    /// Comme [`WidgetService::execute`], mais le contexte du script est **celui que l'appelant du
+    /// service donne** (l'hôte, jamais une requête HTTP) au lieu de [`ScreenContext::context_for`]
+    /// (amendement 2026-12-26, #156, ./service.sdd) ; la clé de cache porte ce contexte. Le reste
+    /// du `Must` de ./service.sdd est inchangé : lecture bornée `id + owner_id`, widget de type
+    /// `scripted` uniquement, `script` et `ttl_secs` relus dans la définition stockée (aucun
+    /// script ne vient de l'appelant), sortie validée avant toute mise en cache, `DbErr` nu.
+    ///
+    /// # Errors
+    ///
+    /// [`DashboardsError::WidgetNotFound`] (`016`) : ligne absente ou d'un autre propriétaire,
+    /// widget absent ou d'un type autre que `scripted` — sans distinction ;
+    /// [`DashboardsError::ConfigInvalid`] (`007`) : `script` absent, non chaîne ou vide, `ttl_secs`
+    /// qui n'est pas un entier positif ou nul (défense en profondeur) ;
+    /// tout code `017`..`024` rendu par l'exécuteur ou `021` rendu par `validate_output` ; tout
+    /// `DbErr` nu par [`DashboardsFailure::Db`]. Le contexte étant donné, [`DashboardsError::NoContext`]
+    /// (`025`) n'est pas rendu par cette voie.
+    pub async fn execute_in<C: ConnectionTrait>(
+        &self,
+        db: &C,
+        viewer: &WidgetViewer,
+        dashboard_id: i32,
+        widget_id: &str,
+        refresh: bool,
+        context: String,
+    ) -> Result<WidgetRun, DashboardsFailure> {
+        self.execute_with(db, viewer, dashboard_id, widget_id, refresh, Some(context))
+            .await
+    }
+
+    /// Cœur partagé de [`WidgetService::execute`] et [`WidgetService::execute_in`]
+    /// (amendement 2026-12-26, #156) : même ordre du `Must` de ./service.sdd, le contexte étant
+    /// fourni par l'appelant (`Some`, voie `execute_in`) ou résolu par [`ScreenContext`] (`None`,
+    /// voie `execute` — auquel cas un écran sans contexte rend [`DashboardsError::NoContext`]).
+    async fn execute_with<C: ConnectionTrait>(
+        &self,
+        db: &C,
+        viewer: &WidgetViewer,
+        dashboard_id: i32,
+        widget_id: &str,
+        refresh: bool,
+        context_don: Option<String>,
+    ) -> Result<WidgetRun, DashboardsFailure> {
         // (1) La ligne bornée id + propriétaire : absente ou d'un autre propriétaire, c'est la
         // même erreur, sans distinction.
         let Some(ligne) = Entity::find()
@@ -202,9 +249,14 @@ impl WidgetService {
             None => None,
             Some(value) => Some(value.as_u64().ok_or_else(config_invalide)?),
         };
-        // (4) Le contexte est à l'hôte : le service pose la question, n'y répond jamais.
-        let Some(context) = self.contexts.context_for(&ligne.screen) else {
-            return Err(DashboardsError::NoContext.into());
+        // (4) Le contexte est à l'hôte : soit l'appelant du service le donne (voie `execute_in`),
+        // soit le service pose la question à `ScreenContext` et n'y répond jamais lui-même.
+        let context = match context_don {
+            Some(context) => context,
+            None => match self.contexts.context_for(&ligne.screen) {
+                Some(context) => context,
+                None => return Err(DashboardsError::NoContext.into()),
+            },
         };
         // (5) La clé : sujet, contexte, tableau, widget, empreinte du script.
         let key = CacheKey {
@@ -656,6 +708,79 @@ mod tests {
         assert_eq!(
             premiere.script_hash, troisieme.script_hash,
             "la même définition du script porte la même empreinte"
+        );
+    }
+
+    /// Amendement 2026-12-26 (#156, `./service.sdd`) : `execute_in` est comme `execute`, mais le
+    /// contexte vient de l'appelant du service (l'hôte, jamais une requête HTTP) au lieu de
+    /// `ScreenContext::context_for` ; la clé de cache porte ce contexte et l'exécuteur le reçoit.
+    /// La résolution d'écran injectée est contrôlée : `Some("G_ecran")` prouve que la clé ne
+    /// prend pas le contexte résolu, `None` prouve que `ScreenContext` n'est pas consulté (sinon
+    /// `NoContext` serait rendu au lieu de l'issue de l'exécuteur).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn amendement_execute_in_utilise_le_contexte_don_par_l_appelant() {
+        let row = ligne(
+            5,
+            1,
+            "home",
+            vec![scripted_widget("w1", json!({"script": "script_stocke"}))],
+        );
+        // La clé de cache porte le contexte donné, pas celui que `ScreenContext` résoudrait.
+        let db = db_avec(vec![vec![row.clone()]]);
+        let cache = Arc::new(RecordingCache::new());
+        let service = WidgetService::new(
+            Arc::new(ExecMock::new(Err(DashboardsError::Internal))),
+            cache.clone(),
+            Arc::new(FixedContext(Some("G_ecran".to_string()))),
+            WidgetServiceOptions::default(),
+            fixed_clock(),
+        );
+        service
+            .execute_in(&db, &viewer(), 5, "w1", false, "H_don".to_string())
+            .await
+            .expect("le cache factice rend une entrée");
+        let vues = cache.calls();
+        let [une_seule] = vues.as_slice() else {
+            panic!("un appel, une clé reçue : {vues:?}");
+        };
+        assert_eq!(
+            une_seule.0.context, "H_don",
+            "la clé de cache porte le contexte donné par l'appelant, pas celui résolu par ScreenContext"
+        );
+
+        // La voie complète : l'exécuteur reçoit le contexte donné, sous le sujet du spectateur,
+        // avec le script de la définition stockée. `FixedContext(None)` : si le service
+        // consultait encore `ScreenContext`, `NoContext` serait rendu. L'issue est une erreur
+        // d'exécution pour n'atteindre aucune validation de sortie (cellule non posée ici).
+        let db = db_avec(vec![vec![row]]);
+        let executor = Arc::new(ExecMock::new(Err(DashboardsError::ScriptFailed {
+            message: "capturé".to_string(),
+        })));
+        let service = WidgetService::new(
+            executor.clone(),
+            Arc::new(MemoryWidgetCache::new(fixed_clock())),
+            Arc::new(FixedContext(None)),
+            WidgetServiceOptions::default(),
+            fixed_clock(),
+        );
+        let rendu = service
+            .execute_in(&db, &viewer(), 5, "w1", false, "H_don".to_string())
+            .await;
+        assert!(
+            matches!(
+                rendu,
+                Err(DashboardsFailure::Invalid(DashboardsError::ScriptFailed { .. }))
+            ),
+            "l'erreur de l'exécuteur traverse telle quelle : {rendu:?}"
+        );
+        assert_eq!(
+            executor.calls().as_slice(),
+            [(
+                "H_don".to_string(),
+                "ana".to_string(),
+                "script_stocke".to_string()
+            )],
+            "l'exécuteur reçoit le contexte donné par l'appelant"
         );
     }
 }

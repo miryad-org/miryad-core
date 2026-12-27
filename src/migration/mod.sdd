@@ -232,6 +232,8 @@ Handles:
     ./m20260822_000001_create_api_tokens.sdd)
 
 Tasks:
+  [x] Amendement 2026-12-26 (`embedding` `FR-10`) : `pub async fn ensure_vector_schema<C: ConnectionTrait>(db: &C) -> Result<bool, DbErr>` sous `embedding` — appelle `ensure_embedding_columns` pour chaque table vectorisée de la crate selon les features actives ; idempotente ; `false` si `vector` est indisponible. L'hôte l'appelle après `Migrator::up`, et l'appelle aussi pour ses propres tables. Test d'abord au banc : sans extension puis avec, les lignes préexistantes intactes.
+      Validé 2026-12-27 : validator Sonnet (deux passes, dernier écart `refresh` corrigé), CI et E2E réel verts sur feat/0.10.0.
   [x] Migration suivante : index sur `miryad_api_tokens.subject` (arbitré par Sébastien le
     2026-09-29 dans ../rest/tokens.sdd ; la migration 001 est immuable) — écrire la spec de cette
     migration (nom `mYYYYMMDD_NNNNNN_…`, `Must` : `CREATE INDEX IF NOT EXISTS`, `down` strict),

@@ -823,10 +823,19 @@ async fn build_client(
     crate::matrix::tls::install_crypto_provider();
     // `handle_refresh_tokens` : sans lui `matrix-sdk` ne rafraîchit jamais le jeton d'accès (300 s chez
     // MAS) et la session meurt à la première expiration (`src/matrix/client.sdd`, « Rafraîchissement automatique »).
+    // Amendement 2026-12-26 (issue #155) : `auto_enable_cross_signing` — à la restauration, si le
+    // serveur ne connaît aucune identité de cross-signing pour le compte, `matrix-sdk` la crée,
+    // garde ses clés privées dans le store scellé, la publie et signe l'appareil du bot. Une
+    // identité déjà publiée n'est jamais remplacée ; aucun échec n'est bloquant, le client reste
+    // utilisable (l'avertissement `MRD-MATRIX-019` vit dans ./sync.rs).
     let mut builder = matrix_sdk::Client::builder()
         .homeserver_url(&config.homeserver_url)
         .store_config(store.store_config(lock))
-        .handle_refresh_tokens();
+        .handle_refresh_tokens()
+        .with_encryption_settings(matrix_sdk::encryption::EncryptionSettings {
+            auto_enable_cross_signing: true,
+            ..matrix_sdk::encryption::EncryptionSettings::default()
+        });
     if let Some(roots) = ca_roots {
         builder = builder.add_root_certificates(roots);
     }
@@ -2761,6 +2770,162 @@ mod tests {
         assert!(
             matches!(translated, MatrixError::Network { retryable: true, .. }),
             "429 conservé retryable, obtenu : {translated:?}"
+        );
+    }
+
+    // ---------------------------------------------------------------------------
+    // Amendement 2026-12-26 (issue #155) : cross-signing. Les trois Scenarios
+    // s'exécutent contre le faux homeserver public de `src/matrix/testing.sdd` :
+    // le client est construit avec `auto_enable_cross_signing`, donc la session
+    // restaurée publie l'identité de cross-signing si le serveur n'en connaît
+    // aucune.
+    // ---------------------------------------------------------------------------
+
+    /// Attend la fin des tâches d'initialisation E2EE du client (bootstrap du
+    /// cross-signing inclus, `src/matrix/client.sdd`, amendement 2026-12-26).
+    async fn wait_e2ee_init(client: &MatrixClient) {
+        client
+            .inner
+            .client
+            .encryption()
+            .wait_for_e2ee_initialization_tasks()
+            .await;
+    }
+
+    // Scenario: le bot signe son appareil (issue #155) — session restaurée sur un
+    // serveur qui ne connaît aucune identité pour le compte : après les tâches
+    // d'initialisation, le serveur a reçu `keys/device_signing/upload` puis
+    // `keys/signatures/upload`.
+    #[tokio::test]
+    async fn bot_signs_its_device() {
+        let hs = testing::FakeHomeserver::start()
+            .await
+            .expect("le faux homeserver écoute sur un port local libre");
+        let client = imported_testing_client(&hs).await;
+        wait_e2ee_init(&client).await;
+        assert_eq!(
+            hs.key_uploads(),
+            [
+                "keys/device_signing/upload".to_owned(),
+                "keys/signatures/upload".to_owned()
+            ],
+            "les clés de cross-signing sont publiées, puis les signatures de l'appareil"
+        );
+    }
+
+    // Scenario: une identité existante n'est pas remplacée (issue #155) — un
+    // premier client publie une identité que le faux rend ensuite par
+    // `keys/query` ; un second client (store neuf, sans clé privée) la retrouve :
+    // aucun `keys/device_signing/upload` de plus, et le client envoie toujours.
+    #[tokio::test]
+    async fn existing_identity_is_not_replaced() {
+        let hs = testing::FakeHomeserver::start()
+            .await
+            .expect("le faux homeserver écoute sur un port local libre");
+        let first = imported_testing_client(&hs).await;
+        wait_e2ee_init(&first).await;
+        let published = hs.key_uploads();
+        assert_eq!(
+            published,
+            [
+                "keys/device_signing/upload".to_owned(),
+                "keys/signatures/upload".to_owned()
+            ],
+            "le premier client publie l'identité que le faux rend ensuite"
+        );
+        drop(first);
+        let second = imported_testing_client(&hs).await;
+        wait_e2ee_init(&second).await;
+        assert_eq!(
+            hs.key_uploads(),
+            published,
+            "aucun téléversement de plus : l'identité publiée n'est pas remplacée"
+        );
+        let room_id = second.ensure_room("xs", "Xs").await.expect("le salon est créé");
+        second
+            .send(&room_id, "toujours", None, MessageKind::Text, None, None)
+            .await
+            .expect("le client envoie toujours");
+        assert_eq!(hs.sent().len(), 1, "le message est reçu par le faux");
+    }
+
+    // Scenario: refus du serveur (issue #155) — un serveur qui répond 401
+    // (authentification interactive) à `keys/device_signing/upload` : aucun échec
+    // n'est bloquant, le client reste utilisable et un envoi réussit.
+    #[tokio::test]
+    async fn server_refusal_keeps_client_usable() {
+        let hs = testing::FakeHomeserver::start()
+            .await
+            .expect("le faux homeserver écoute sur un port local libre");
+        hs.fail_device_signing_upload();
+        let client = imported_testing_client(&hs).await;
+        wait_e2ee_init(&client).await;
+        assert!(
+            hs.key_uploads()
+                .iter()
+                .any(|path| path == "keys/device_signing/upload"),
+            "le téléversement refusé a bien été tenté, obtenu : {:?}",
+            hs.key_uploads()
+        );
+        let room_id = client.ensure_room("xs", "Xs").await.expect("le salon est créé");
+        client
+            .send(&room_id, "après refus", None, MessageKind::Text, None, None)
+            .await
+            .expect("un envoi réussit");
+        assert_eq!(hs.sent().len(), 1, "le message est reçu par le faux");
+    }
+
+    // Scenario: un envoi raté est retenté au démarrage suivant (validation 0.10.0,
+    // B4) — un serveur qui refuse le premier `keys/device_signing/upload` (401),
+    // puis les accepte. Le store garde l'identité avant sa publication et le SDK ne
+    // la renvoie plus (son « si besoin » regarde le store local, où l'identité est
+    // déjà présente) : au démarrage suivant, la republication de ./sync.rs interroge
+    // `keys/query` sur son propre compte et, sans clé maîtresse, republie l'identité
+    // locale — `keys/device_signing/upload` puis `keys/signatures/upload`.
+    #[tokio::test]
+    async fn failed_upload_is_republished_on_next_start() {
+        let hs = testing::FakeHomeserver::start()
+            .await
+            .expect("le faux homeserver écoute sur un port local libre");
+        hs.fail_first_device_signing_upload();
+        let db = fresh_db().await;
+        let config = MatrixConfig::new(hs.base_url(), "passphrase-155", "pod-155");
+        // Premier démarrage : l'identité de cross-signing est créée et gardée
+        // dans le store, puis son téléversement est refusé (401) — aucune signature
+        // d'appareil ne l'ensuit, le serveur ne connaît aucune identité.
+        let first = MatrixClient::import_session(db.clone(), config.clone(), hs.session())
+            .await
+            .expect("premier import_session contre le faux homeserver");
+        wait_e2ee_init(&first).await;
+        assert_eq!(
+            hs.key_uploads(),
+            ["keys/device_signing/upload".to_owned()],
+            "seul le téléversement refusé, aucune signature d'appareil : {:?}",
+            hs.key_uploads()
+        );
+        drop(first);
+        // Second démarrage sur le même store : le SDK ne retente pas l'envoi raté
+        // lui-même ; la republication de ./sync.rs republie l'identité locale.
+        let second = MatrixClient::import_session(db, config, hs.session())
+            .await
+            .expect("second import_session sur le même store");
+        wait_e2ee_init(&second).await;
+        assert_eq!(
+            hs.key_uploads(),
+            ["keys/device_signing/upload".to_owned()],
+            "le SDK ne retente pas l'envoi raté lui-même : {:?}",
+            hs.key_uploads()
+        );
+        second.republish_failed_cross_signing_upload().await;
+        assert_eq!(
+            hs.key_uploads(),
+            [
+                "keys/device_signing/upload".to_owned(),
+                "keys/device_signing/upload".to_owned(),
+                "keys/signatures/upload".to_owned(),
+            ],
+            "la republication renvoie l'identité locale, puis les signatures de l'appareil : {:?}",
+            hs.key_uploads()
         );
     }
 }

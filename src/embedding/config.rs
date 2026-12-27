@@ -2,13 +2,18 @@
 //! `FR-3`) : la valeur construite **une fois** et passée aux surfaces et au step, sans cellule
 //! globale et sans requête à la construction (précédent `../feeds/config.rs`).
 
+use sea_orm::ConnectionTrait;
 use sea_orm::DatabaseConnection;
 use sea_orm::DbBackend;
+use sea_orm::Statement;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::PoisonError;
+use std::sync::RwLock;
 
 use crate::embedding::error::EmbeddingError;
 use crate::embedding::provider::EmbeddingProvider;
+use crate::embedding::reconcile::needs_work_sql;
 use crate::embedding::source::EmbeddableResource;
 use crate::embedding::target::ResourceTarget;
 use crate::embedding::target::Target;
@@ -55,10 +60,26 @@ impl Default for EmbeddingLimits {
 #[derive(Clone)]
 pub struct EmbeddingService {
     db: DatabaseConnection,
-    provider: Option<Arc<dyn EmbeddingProvider>>,
+    /// Le fournisseur courant, cellule partagee par tous les clones (`./config.sdd`,
+    /// `Exposes`, DSD `FR-11`) : `set_provider` le pose, le remplace ou le retire en place,
+    /// `provider()` en prend l'instantane.
+    provider: Arc<RwLock<Option<Arc<dyn EmbeddingProvider>>>>,
     limits: EmbeddingLimits,
     /// Cibles enregistrees, toujours triees par nom de table croissant.
     targets: Vec<Arc<dyn Target>>,
+}
+
+/// Les controles partages de `with_provider` et `set_provider` (`./config.sdd`, `Must`) :
+/// `model_id` non vide et de 256 octets au plus, `dimensions` dans `1..=16_000`.
+fn verifier_fournisseur(provider: &dyn EmbeddingProvider) -> Result<(), EmbeddingError> {
+    let model_id = provider.model_id();
+    if model_id.is_empty() || model_id.len() > 256 {
+        return Err(EmbeddingError::InvalidConfig("model_id"));
+    }
+    if !(1..=16_000).contains(&provider.dimensions()) {
+        return Err(EmbeddingError::InvalidConfig("dimensions"));
+    }
+    Ok(())
 }
 
 impl EmbeddingService {
@@ -74,7 +95,7 @@ impl EmbeddingService {
         }
         Ok(Self {
             db,
-            provider: None,
+            provider: Arc::new(RwLock::new(None)),
             limits: EmbeddingLimits::default(),
             targets: Vec::new(),
         })
@@ -87,16 +108,25 @@ impl EmbeddingService {
     ///
     /// [`EmbeddingError::InvalidConfig`] nommant `model_id` ou `dimensions` si le fournisseur est
     /// invalide.
-    pub fn with_provider(mut self, provider: Arc<dyn EmbeddingProvider>) -> Result<Self, EmbeddingError> {
-        let model_id = provider.model_id();
-        if model_id.is_empty() || model_id.len() > 256 {
-            return Err(EmbeddingError::InvalidConfig("model_id"));
-        }
-        if !(1..=16_000).contains(&provider.dimensions()) {
-            return Err(EmbeddingError::InvalidConfig("dimensions"));
-        }
-        self.provider = Some(provider);
+    pub fn with_provider(self, provider: Arc<dyn EmbeddingProvider>) -> Result<Self, EmbeddingError> {
+        verifier_fournisseur(&*provider)?;
+        *self.provider.write().unwrap_or_else(PoisonError::into_inner) = Some(provider);
         Ok(self)
+    }
+
+    /// Pose, remplace ou retire le fournisseur pour tous les clones du service
+    /// (`./config.sdd`, `Exposes`, DSD `FR-11`) : memes controles que `with_provider`.
+    ///
+    /// # Errors
+    ///
+    /// [`EmbeddingError::InvalidConfig`] nommant `model_id` ou `dimensions` si le fournisseur
+    /// est invalide ; le fournisseur en place reste alors.
+    pub fn set_provider(&self, provider: Option<Arc<dyn EmbeddingProvider>>) -> Result<(), EmbeddingError> {
+        if let Some(fournisseur) = provider.as_deref() {
+            verifier_fournisseur(fournisseur)?;
+        }
+        *self.provider.write().unwrap_or_else(PoisonError::into_inner) = provider;
+        Ok(())
     }
 
     /// Pose les bornes (`./config.sdd`, `Exposes`) : `batch_size` et `max_batches_per_run` dans
@@ -142,15 +172,77 @@ impl EmbeddingService {
     /// Le fournisseur est-il pose ?
     #[must_use]
     pub fn has_provider(&self) -> bool {
-        self.provider.is_some()
+        self.provider
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// Par table enregistree, le nombre de lignes a vectoriser pour le fournisseur courant
+    /// (`./config.sdd`, `Exposes`, DSD `FR-11`) : le predicat « a traiter » de
+    /// [`needs_work_sql`] (`./reconcile.rs`) pour le modele et les dimensions courants —
+    /// lignes perimees, lignes d'un autre modele, lignes dont le vecteur n'est pas de la
+    /// dimension courante. Sans fournisseur : liste vide, aucune requete.
+    ///
+    /// # Errors
+    ///
+    /// [`EmbeddingError::ExtensionUnavailable`] si une requete de compte echoue : la seule
+    /// requete que `pending` emette cible les colonnes vectorielles et `vector_dims`, dont
+    /// l'echec sur une base montee dit l'infrastructure vectorielle non posee sur cette base
+    /// (DSD `FR-10`).
+    pub async fn pending(&self) -> Result<Vec<(String, u64)>, EmbeddingError> {
+        let Some(provider) = self.provider() else {
+            // Sans fournisseur : liste vide, aucune requete (`./config.sdd`, `Exposes`).
+            return Ok(Vec::new());
+        };
+        let modele = provider.model_id().to_owned();
+        // La dimension est validee a 1..=16_000 par with_provider/set_provider : la conversion
+        // est sans echec atteignable ; hors plage, un modele impossible ne compterait rien
+        // d'errone (mime patron que ./reconcile.rs).
+        let dimensions = i32::try_from(provider.dimensions()).unwrap_or(i32::MAX);
+        let mut compte = Vec::new();
+        for cible in self.targets() {
+            // Le nom de table vient de la declaration validee au montage (./source.sdd,
+            // ./target.sdd) : interpolable entre guillemets doubles (./reconcile.rs).
+            let (a_traiter, valeurs) = needs_work_sql(&modele, dimensions, 1);
+            let sql = format!(
+                "SELECT COUNT(*) AS nombre FROM \"{}\" WHERE {a_traiter}",
+                cible.table()
+            );
+            // [?] Mapping d'attente : `EmbeddingError` ne porte pas de `DbErr`
+            // (../error.sdd, `Must not`) et la spec ne nomme pour `pending` que
+            // `EmbeddingError` — la variante 004 est la plus proche (infrastructure
+            // vectorielle absente) ; la question est portee au rapport d'implementation.
+            let ligne = self
+                .db()
+                .query_one_raw(Statement::from_sql_and_values(DbBackend::Postgres, sql, valeurs))
+                .await
+                .map_err(|_| EmbeddingError::ExtensionUnavailable)?;
+            let nombre: i64 = match ligne {
+                Some(ligne) => ligne
+                    .try_get("", "nombre")
+                    .map_err(|_| EmbeddingError::ExtensionUnavailable)?,
+                // Un COUNT rend toujours une ligne ; une base qui n'en rend aucune compte
+                // zero (patron de ./search.rs).
+                None => 0,
+            };
+            compte.push((cible.table().to_owned(), u64::try_from(nombre).unwrap_or(0)));
+        }
+        Ok(compte)
     }
 
     pub(crate) fn db(&self) -> &DatabaseConnection {
         &self.db
     }
 
-    pub(crate) fn provider(&self) -> Option<&dyn EmbeddingProvider> {
-        self.provider.as_deref()
+    /// L'instantane courant du fournisseur (`./config.sdd`, `Exposes`) : une copie de la
+    /// cellule partagee — un appel en cours garde son fournisseur meme si `set_provider` le
+    /// remplace pendant l'appel.
+    pub(crate) fn provider(&self) -> Option<Arc<dyn EmbeddingProvider>> {
+        self.provider
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     pub(crate) fn limits(&self) -> EmbeddingLimits {
@@ -196,12 +288,10 @@ impl fmt::Debug for EmbeddingService {
     /// bornes (`./config.sdd`, `Must`) : ni la base, ni le fournisseur.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let tables: Vec<&str> = self.targets.iter().map(|target| target.table()).collect();
+        let modele = self.provider().map(|provider| provider.model_id().to_owned());
         f.debug_struct("EmbeddingService")
             .field("tables", &tables)
-            .field(
-                "model",
-                &self.provider.as_ref().map(|provider| provider.model_id()),
-            )
+            .field("model", &modele)
             .field("limits", &self.limits)
             .finish()
     }
@@ -513,6 +603,151 @@ mod tests {
             assert!(
                 !rendered.contains(absent),
                 "« {absent} » ne doit pas paraitre : {rendered}"
+            );
+        }
+    }
+
+    /// Scenario « le fournisseur se remplace pour tous les clones » (amendement 2026-12-26,
+    /// DSD `FR-11`) : un service sans fournisseur et son clone ; `set_provider` pose un
+    /// fournisseur sur l'un — l'autre le voit ; le retirer — l'autre ne le voit plus ; un
+    /// fournisseur invalide est refuse et l'ancien reste.
+    #[test]
+    fn scenario_le_fournisseur_se_remplace_pour_tous_les_clones() {
+        let service = EmbeddingService::new(base_pg()).expect("la base PostgreSQL se monte");
+        let clone = service.clone();
+        assert!(!service.has_provider(), "le service nu n'a pas de fournisseur");
+        assert!(!clone.has_provider(), "son clone non plus");
+        clone
+            .set_provider(Some(Arc::new(ScriptedProvider::nouveau("modele", 4))))
+            .expect("la pose d'un fournisseur valide passe");
+        assert!(
+            service.has_provider(),
+            "l'autre clone voit le fournisseur pose sur le premier"
+        );
+        assert!(
+            clone.has_provider(),
+            "celui qui a pose le fournisseur le voit aussi"
+        );
+        service
+            .set_provider(None)
+            .expect("le retrait d'un fournisseur passe");
+        assert!(
+            !clone.has_provider(),
+            "l'autre clone ne voit plus le fournisseur retire"
+        );
+        assert!(
+            !service.has_provider(),
+            "le fournisseur est retire des deux cotes"
+        );
+        service
+            .set_provider(Some(Arc::new(ScriptedProvider::nouveau("modele", 4))))
+            .expect("le fournisseur est repose");
+        let err = clone
+            .set_provider(Some(Arc::new(ScriptedProvider::nouveau("", 4))))
+            .expect_err("un fournisseur au modele vide doit etre refuse");
+        assert_eq!(err, EmbeddingError::InvalidConfig("model_id"), "{err}");
+        assert_eq!(err.code(), "MRD-EMBEDDING-005");
+        assert!(
+            service.has_provider(),
+            "le fournisseur invalide est refuse : l'ancien reste"
+        );
+        assert!(
+            format!("{clone:?}").contains("modele"),
+            "l'ancien fournisseur reste : son modele parait dans le Debug"
+        );
+    }
+
+    /// `pending` sans fournisseur (`./config.sdd`, `Exposes`, DSD `FR-11`) : liste vide,
+    /// aucune requete — un `MockDatabase` sans attente ferait echouer toute requete.
+    #[tokio::test]
+    async fn pending_sans_fournisseur_rend_une_liste_vide() {
+        let db = base_pg();
+        let temoin = db.clone();
+        let service = EmbeddingService::new(db).expect("la base PostgreSQL se monte");
+        let compte = service
+            .pending()
+            .await
+            .expect("sans fournisseur, la liste est vide");
+        assert!(
+            compte.is_empty(),
+            "la liste est vide sans fournisseur : {compte:?}"
+        );
+        assert!(
+            temoin.into_transaction_log().is_empty(),
+            "aucune requete ne part sans fournisseur"
+        );
+    }
+
+    /// Banc PostgreSQL (`./test_support.sdd`, convention du crate) : `pending` compte par
+    /// table les lignes a vectoriser pour le fournisseur courant (DSD `FR-11`).
+    mod banc_pg {
+        use super::alpha;
+        use crate::embedding::config::EmbeddingService;
+        use crate::embedding::migration::add_embedding_columns;
+        use crate::embedding::test_support::ScriptedProvider;
+        use sea_orm::ConnectionTrait;
+        use sea_orm::DatabaseConnection;
+        use std::sync::Arc;
+
+        /// Schema neuf, table `alpha_rows` posee par SQL direct, colonnes de la crate posees
+        /// par le helper de `./migration.rs`, trois lignes (ids 1 a 3) ; la premiere est deja
+        /// vectorisee par `m1` en dimension 4 (patron du `banc_pg` de `../reconcile.rs`).
+        async fn table_posee() -> DatabaseConnection {
+            let db = crate::embedding::test_support::pg_db().await;
+            db.execute_unprepared("CREATE TABLE alpha_rows (id integer PRIMARY KEY, title text NOT NULL)")
+                .await
+                .expect("la table alpha_rows se pose");
+            add_embedding_columns(&db, "alpha_rows", &["title"])
+                .await
+                .expect("les colonnes d'embedding se posent sur le banc");
+            for cle in 1..=3 {
+                db.execute_unprepared(&format!(
+                    "INSERT INTO alpha_rows (id, title) VALUES ({cle}, 'texte {cle}')"
+                ))
+                .await
+                .expect("la ligne se pose");
+            }
+            db.execute_unprepared(
+                "UPDATE alpha_rows SET embedding = '[1,0,0,0]'::vector, \
+                 embedding_model = 'm1', embedding_stale = false, embedded_at = now() \
+                 WHERE id = 1",
+            )
+            .await
+            .expect("la ligne vectorisee se pose");
+            db
+        }
+
+        /// `pending` (DSD `FR-11`) : trois lignes posees, la premiere vectorisee par `m1` en
+        /// dimension 4 — avec `m1` deux lignes restent a vectoriser ; avec `m2`, le modele
+        /// change, les trois attendent.
+        #[tokio::test]
+        #[ignore = "exige PostgreSQL (MIRYAD_TEST_PG_URL)"]
+        async fn pending_compte_par_table_pour_le_fournisseur_courant() {
+            let db = table_posee().await;
+            let service = EmbeddingService::new(db)
+                .expect("la base PostgreSQL se monte")
+                .with_provider(Arc::new(ScriptedProvider::nouveau("m1", 4)))
+                .expect("le fournisseur se monte")
+                .register::<alpha::Entity>()
+                .expect("la table s'enregistre");
+            assert_eq!(
+                service
+                    .pending()
+                    .await
+                    .expect("le compte des lignes a vectoriser reussit"),
+                vec![("alpha_rows".to_owned(), 2)],
+                "la ligne vectorisee par m1 en dimension 4 reste ; les deux autres attendent"
+            );
+            service
+                .set_provider(Some(Arc::new(ScriptedProvider::nouveau("m2", 4))))
+                .expect("le remplacement de fournisseur passe");
+            assert_eq!(
+                service
+                    .pending()
+                    .await
+                    .expect("le compte des lignes a vectoriser reussit"),
+                vec![("alpha_rows".to_owned(), 3)],
+                "le modele change : la ligne vectorisee par m1 attend a son tour"
             );
         }
     }

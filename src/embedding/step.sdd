@@ -13,7 +13,7 @@ References:
 
 Exposes:
   `EmbeddingReconcileStep` — `pub struct`, champ privé, `new(service: EmbeddingService) -> Self`, `impl MiryadWorkflowStep`, `kind()` = `"embedding_reconcile"`.
-  `pub fn embedding_reconcile_binding(service: &EmbeddingService, interval_secs: i64) -> Result<Option<InternalBinding>, TriggersError>` — sans fournisseur : `Ok(None)` ; sinon liaison nommée `embedding-reconcile`, DAG d'un step d'`id` `reconcile`, de kind `embedding_reconcile`, sans dépendance, `config` objet vide, sans condition.
+  `pub fn embedding_reconcile_binding(interval_secs: i64) -> Result<InternalBinding, TriggersError>` — avec ou sans fournisseur (`FR-11`) : liaison nommée `embedding-reconcile`, DAG d'un step d'`id` `reconcile`, de kind `embedding_reconcile`, sans dépendance, `config` objet vide, sans condition.
 
 Must:
   Refuser tout run dont `trigger` n'est pas `Some(SYSTEM_SUBJECT)` : `StepError` `retryable: false`, message `"embedding_reconcile is reserved to internal bindings"`, sans lecture ni requête.
@@ -32,6 +32,8 @@ Depends on:
   ./reconcile.sdd, ./config.sdd, /src/workflow/step.sdd, ../triggers/config.sdd, /src/users/user.sdd, @async_trait, @serde_json.
 
 Tasks:
+  [x] Amendement 2026-12-26 (`FR-11`, livré, à valider) : le step et son déclencheur sont déclarés au montage même sans fournisseur (un `set_provider` ultérieur doit suffire) ; sans fournisseur, une exécution ne fait aucune requête de réservation et réussit. Test d'abord. `Must`, `Exposes` et `Scenario` amendés le 2026-12-26.
+      Validé 2026-12-27 : validator Sonnet (deux passes, dernier écart `refresh` corrigé), CI et E2E réel verts sur feat/0.10.0.
   [x] Lot 3, case E11 : tests d'abord (un par `Scenario`), puis ./step.rs ; déclarer `pub mod step;` dans ./mod.rs.
       Validé 2026-11-29 (synthèse validator PASS : quatre tests joués sur `embedding`
       et `--all-features` ; refus du run d'utilisateur sans aucune requête, rapport
@@ -62,7 +64,7 @@ Scenario: une panne de base se retente sans détail
   When le step s'exécute pour le système
   Then erreur retentable à message fixe, sans texte d'erreur de base
 
-Scenario: la liaison suit le fournisseur
-  Given un service sans fournisseur puis avec, aux intervalles 300 puis 5
+Scenario: la liaison existe avec ou sans fournisseur
+  Given les intervalles 300 puis 5
   When `embedding_reconcile_binding` est appelée
-  Then `None` sans fournisseur à 300, la liaison décrite avec, et `InvalidRegistration` à 5 dans les deux cas
+  Then la liaison décrite à 300, et `InvalidRegistration` à 5

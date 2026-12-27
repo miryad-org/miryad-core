@@ -32,7 +32,7 @@ Permettre à toute ressource `MiryadResource` de déclarer un champ texte vector
     - **Source:** user instruction, 2026-11-24 (colonne sur la table, gérée par la crate) ; user instruction, 2026-11-29 (déclencheur, recherche exacte)
     - **Verified by:** `AC-2`, `AC-10`
 
-- **FR-3 - MUST:** La crate expose son propre port d'embedding, utilisable en objet dynamique, que l'application fournit au **montage** (comme `UpstreamModules`, `miryad-core/lymaille#DEC-34`), jamais par une méthode de `LymailleHost`. Quand `lymaille` est activée, la crate offre un adaptateur depuis `lymaille::Embedder` (`DEC-5`). Sans fournisseur, la feature est inerte : la recherche répond par la dégradation de `FR-6`, aucune tâche de fond ne démarre.
+- **FR-3 - MUST:** La crate expose son propre port d'embedding, utilisable en objet dynamique, que l'application fournit au **montage** (comme `UpstreamModules`, `miryad-core/lymaille#DEC-34`), jamais par une méthode de `LymailleHost`. Quand `lymaille` est activée, la crate offre un adaptateur depuis `lymaille::Embedder` (`DEC-5`). Sans fournisseur, la feature est inerte : la recherche répond par la dégradation de `FR-6`, la tâche de fond est déclarée mais ne fait rien (`FR-11`).
     - **Source:** user instruction, 2026-11-24 (fourniture au montage) ; user instruction, 2026-11-29 (port propre et adaptateur)
     - **Verified by:** `AC-3`
 
@@ -59,6 +59,17 @@ Permettre à toute ressource `MiryadResource` de déclarer un champ texte vector
 - **FR-9 - MUST:** Une ligne porte un seul vecteur ; un texte dépassant la fenêtre du modèle est tronqué par le fournisseur, qui le signale, et la crate le journalise sans le texte.
     - **Source:** user instruction, 2026-11-29
     - **Verified by:** `AC-11`
+
+- **FR-10 - MUST:** Activer la feature ne rend jamais une base sans `pgvector` inutilisable : quand l'extension n'est pas installée et que le rôle ne
+  peut pas la créer, les migrations réussissent sans les colonnes vectorielles, l'hôte démarre et la recherche répond dégradée. L'extension installée plus
+  tard, un appel de l'hôte au démarrage ajoute les colonnes manquantes, sans perte.
+    - **Source:** user instruction, 2026-12-26 (vanyline : une mise à jour préserve l'existant ; l'administrateur installe l'extension)
+    - **Verified by:** `AC-12`
+
+- **FR-11 - MUST:** Le fournisseur se pose, se remplace et se retire sur un service déjà monté, pour tous ses clones, sans redémarrage ; un changement de
+  modèle revectorise l'existant (`FR-5`). Le service rend, par table, le nombre d'éléments restant à vectoriser.
+    - **Source:** user instruction, 2026-12-26
+    - **Verified by:** `AC-13`
 
 ## Non-Functional Requirements
 
@@ -171,7 +182,7 @@ Permettre à toute ressource `MiryadResource` de déclarer un champ texte vector
 
 - **AC-1:** Une ressource sans déclaration d'embedding ne reçoit ni colonne ni tâche ; une ressource déclarée voit son texte lu par la méthode du trait.
 - **AC-2:** Le helper de migration ajoute colonnes et déclencheur sur une table existante, sans index vectoriel, et la chaîne `down` les retire (contre un PostgreSQL + `pgvector` réel).
-- **AC-3:** Sans `Embedder` fourni, aucune tâche ne démarre et la recherche répond avec `degraded` ; avec un `Embedder`, la tâche démarre.
+- **AC-3:** Sans `Embedder` fourni, la tâche ne réserve rien et la recherche répond avec `degraded` ; avec un `Embedder`, la tâche vectorise.
 - **AC-4:** Une écriture réussit avec un `Embedder` en erreur ; la ligne reçoit son vecteur après rétablissement, sans intervention.
 - **AC-5:** Le changement de modèle ou de dimension du fournisseur réindexe toutes les lignes sans migration ; pendant la réindexation la recherche ne compare que des vecteurs du modèle courant ; deux réplicas ne réservent jamais la même ligne simultanément.
 - **AC-6:** Un utilisateur ne retrouve jamais par recherche sémantique une ligne qu'il ne peut pas lire ; REST, MCP et le module des agents rendent le même résultat ; un fournisseur en erreur donne une réponse `degraded`.
@@ -195,3 +206,9 @@ Permettre à toute ressource `MiryadResource` de déclarer un champ texte vector
 - **OI-8:** **Soldé le 2026-11-29 (user instruction)** : `FR-8`, `DEC-12`.
 - **OI-9:** **Soldé le 2026-11-29 (user instruction)** : `DEC-10`.
 - **OI-10:** **Panne répétée sur un même texte** (relecture du lot 3, 2026-11-30 ; déduit par lecture, non reproduit). `DEC-13` fait reculer tout le lot sur une indisponibilité. Un texte qui la provoque à chaque fois (vecteur nul, réponse inexploitable, erreur serveur sur un texte trop long) donne à ses voisins le même nombre d'essais et la même échéance : ils tendent à être réservés ensemble et peuvent n'être jamais vectorisés. **TBD :** à trancher après essai avec un fournisseur réel, hors 0.5.0 (user instruction, 2026-11-30).
+
+## Amendement 2026-12-26 — critères
+
+- **AC-12:** sur une base sans `pgvector` avec un rôle ordinaire, le migrateur central réussit ; après création de l'extension et l'appel de rattrapage,
+  la recherche fonctionne sur les lignes préexistantes.
+- **AC-13:** un service monté sans fournisseur en reçoit un : la réconciliation suivante vectorise ; un autre modèle posé ensuite revectorise tout.

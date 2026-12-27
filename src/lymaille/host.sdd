@@ -53,6 +53,11 @@ Must not:
   Mettre en cache, persister ou tracer le jeton ou l'URL d'un `McpGrant`, ni le jeton rendu par `forward_token` ; faire porter à `HostError` un texte venu de l'hôte ; passer une connexion
     à la base à l'hôte (il applique ses propres règles) ; imposer à l'hôte d'implémenter les deux méthodes.
 
+  **Amendement 2026-12-26 (besoin vanyline : agents personnels)** : une huitième méthode à défaut,
+    `async fn allows_agent(&self, context: &str, agent: &str, caller: &CallerPrincipal) -> Result<bool, HostError>` — défaut `Ok(false)`. L'hôte dit si
+    CE principal peut ouvrir une session de `agent` sur le contexte `context` alors que `allowed_agents` du type ne le nomme pas (un agent choisi par
+    l'utilisateur à la place de l'agent du catalogue). Consommée par ./interactive/manager.sdd. Elle n'élargit ni la nature ni la visibilité de l'agent.
+
 Depends on:
   ./identity.rs, @async_trait, @zeroize, @chrono, `lymaille::ToolsetContext`
 
@@ -60,6 +65,8 @@ Exposes:
   `LymailleHost`, `McpRequest`, `McpDecision`, `McpGrant`, `ScriptGrants`, `HostError`, `SharedHost`
 
 Tasks:
+  [x] Amendement 2026-12-26 : test d'abord (défaut `false`, hôte qui accorde), puis la méthode.
+      Validé 2026-12-27 : validator Sonnet (deux passes, dernier écart `refresh` corrigé), CI et E2E réel verts sur feat/0.10.0.
   [x] Tests d'abord (hôte factice : défauts, `is_expired`, `Debug` opaque), puis ./host.rs. Spec approuvée le 2026-11-04 ; validé 2026-11-04 (validator PASS checkpoint 2 — les 4 `Scenario` verrouillés, objet-trait prouvé).
   [x] Issue #70 (DSD `scripts-hote#OI-6`) — `script_grants` fourni par l'hôte pour ses contextes `H_…`. Spec d'abord (amendement à faire approuver) : ajouter au `Must` une troisième méthode à
     Validé 2026-11-15 (batterie complète verte — hors `lymaille-pg`, tâche #81 lot 2 ; relecture `spec-dd` + batterie tenue par le primary). Troisième méthode à défaut @LymailleHost::script_grants (`ScriptGrants` déjà posé au cycle #73).
@@ -139,3 +146,8 @@ Scenario: l'hôte vide ne fournit aucune référence de mémoire partagée (#146
   Given l'`EmptyHost` des tests de ./host.rs
   When `shared_memory_reference("G_projet", &caller)` est appelée
   Then elle rend `Ok(None)`
+
+Scenario: l'hôte n'ajoute aucun agent par défaut
+  Given un hôte qui n'implémente pas `allows_agent`
+  When elle est appelée
+  Then `Ok(false)`

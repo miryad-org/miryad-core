@@ -33,6 +33,8 @@ Must:
   `not_up_to_date` : le nombre de lignes **de `condition`** — jamais d'autrui — qui vérifient le prédicat « à traiter » ; sans fournisseur : celles dont `embedding_stale` est vrai.
   Les valeurs (vecteur, modèle, dimension, seuil, motif) sont des paramètres liés ; seuls les noms contrôlés de la cible sont interpolés.
 
+  **Base sans les colonnes vectorielles** (`FR-10`, `AC-12`) : `search_ids` répond, avec ou sans fournisseur. La présence des colonnes n'est sondée (./migration.sdd) qu'APRÈS un `DbErr` de la voie vectorielle ou du compte : aucune requête de plus sur une base montée. Colonnes absentes : repli par mot-clé (`degraded` vrai), et `not_up_to_date` = le nombre de lignes de `condition` (aucune n'est vectorisée). Colonnes présentes : le `DbErr` remonte comme avant.
+
 Must not:
   Rendre ou compter une ligne hors de la condition d'accès. Filtrer l'accès après la requête vectorielle. Écrire. Tracer la requête, un texte ou un vecteur.
 
@@ -71,6 +73,8 @@ Tasks:
           Choix provisoire : les quatre catégories d'E12.
   [x] Lot 7, case S4a : test d'abord (`Scenario` « la voie vectorielle seule ne replie jamais »), puis `vector_ids` dans ./search.rs et `search_ids` réécrit dessus ; les tests existants de ./search.rs, des flux et des ressources restent verts sous le banc.
     Validé le 2026-12-03 (validator, Claude Sonnet) : search_ids identique à HEAD branche par branche (fournisseur absent, dimension, délai, défaillance, vecteur refusé, voie réussie : résultats, degraded, not_up_to_date, ordre) ; vector_ids rend None sans repli ; mutation « vector_ids replie » rouge (2 tests) ; banc embedding:: 78/78, feeds:: 112/112 ; batterie de case verte (fmt, complet, defaut, vanyline, embedding seul). Libellé de l'amendement corrigé le 2026-12-04 (voie privée partagée), approuvé par le développeur principal.
+  [x] Amendement 2026-12-26 (validation 0.10.0, B1) : test d'abord (`Scenario` « sans colonnes vectorielles la recherche replie »), sur la base sans extension, puis la correction.
+      Validé 2026-12-27 : validator Sonnet (deux passes, dernier écart `refresh` corrigé), CI et E2E réel verts sur feat/0.10.0.
 
 Done when:
   Les `Scenario` sont verts sur `embedding` et `--all-features`, banc joué.
@@ -119,3 +123,8 @@ Scenario: la voie vectorielle seule ne replie jamais
   Given une cible dont une ligne contient le texte de la requête, un service sans fournisseur puis un service dont le fournisseur échoue
   When `vector_ids` est appelée
   Then elle rend `None` dans les deux cas, sans exécuter de requête de repli ; `search_ids` sur la même entrée rend toujours le repli `degraded`
+
+Scenario: sans colonnes vectorielles la recherche replie
+  Given la base sans extension `vector`, une table dont le rattrapage a rendu `false`, deux lignes dont une contient le mot
+  When la recherche a lieu sans fournisseur, puis avec un fournisseur
+  Then à chaque fois `degraded` vrai, la ligne qui contient le mot, `not_up_to_date` = 2, aucune erreur

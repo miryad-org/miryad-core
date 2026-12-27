@@ -43,10 +43,16 @@ Must not:
 Raises:
   `DashboardsFailure::Invalid` : `007`, `016`, `017`..`025` ; `DashboardsFailure::Db` : tout `DbErr`.
 
+  **Amendement 2026-12-26 (#156)** : `WidgetService::execute_in(db, viewer, dashboard_id, widget_id, refresh, context: String)` — comme `execute`, avec
+    le contexte donné par l'appelant du service (l'hôte, jamais une requête HTTP) à la place de `ScreenContext::context_for` ; la clé de cache porte ce
+    contexte.
+
 Depends on:
   ./cache.sdd, ./executor.sdd, ../output.sdd, ../entity.sdd, ../model.sdd, ../error.sdd, @sea_orm, @chrono, @serde.
 
 Tasks:
+  [x] #156 `execute_in`, avec ../routes.sdd.
+      Validé 2026-12-27 : validator Sonnet (deux passes), CI et E2E réel verts sur feat/0.10.0.
   [x] Tests d'abord (un par `Scenario` ; exécuteur et cache factices injectés, base `MockDatabase` ; la configuration de ../config.sdd en processus dédié, `/tests/dashboards_config.rs` rattaché à ../config.sdd), puis ./service.rs.
     Validé 2026-11-25 — les huit Scenario sont couverts : cinq inline dans ./service.rs
     (« le script n'est jamais fourni par l'appelant », « un tableau d'un autre propriétaire… »,
