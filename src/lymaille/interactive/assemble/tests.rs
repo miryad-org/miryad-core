@@ -856,8 +856,8 @@ impl crate::lymaille::host::LymailleHost for HoteDelegation {
 /// sans effet sur le contrôle de compatibilité) listant `toolsets`.
 #[cfg(feature = "workflow")]
 fn contexte_cible(nom: &str, toolsets: &[&str]) -> ToolsetContext {
-    let mut context = ToolsetContext::new(nom.to_owned(), ContextLevel::User)
-        .expect("le contexte de fixture se construit");
+    let mut context =
+        ToolsetContext::new(nom.to_owned(), ContextLevel::User).expect("le contexte de fixture se construit");
     for toolset in toolsets {
         context = context
             .with_toolset((*toolset).to_owned())
@@ -1369,7 +1369,10 @@ async fn un_nom_de_la_liste_de_lhote_illisible_n_est_pas_declare() {
         assembled.notices()
     );
     assert!(
-        !assembled.notices().iter().any(|notice| notice.contains("fantome")),
+        !assembled
+            .notices()
+            .iter()
+            .any(|notice| notice.contains("fantome")),
         "l'avis ne nomme jamais le sous-agent illisible : {:?}",
         assembled.notices()
     );

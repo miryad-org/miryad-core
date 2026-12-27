@@ -932,7 +932,9 @@ async fn assemble_with(
     // `DEC-8` (d)) ; la boîte du pilote est donnée au coureur. Sans pilote, rien ne change.
     #[cfg(feature = "workflow")]
     if let Some(entry) = delegation_entry.as_ref() {
-        entry.scope.set(delegation_du_tour(&scope, token.as_ref(), BTreeMap::new()));
+        entry
+            .scope
+            .set(delegation_du_tour(&scope, token.as_ref(), BTreeMap::new()));
         entry.pump.set_sources(sources);
         runner.with_inbox(entry.driver.inbox());
     }
@@ -2519,7 +2521,11 @@ async fn modules_delegation(
 /// chaque tour par `session_delegation`). Une session sans contexte lié porte `None` — aucun
 /// contexte factice n'est rendu au sous-agent.
 #[cfg(feature = "workflow")]
-fn delegation_du_tour(scope: &Scope, token: Option<&Zeroizing<String>>, cibles: BTreeMap<String, ToolsetContext>) -> TurnScope {
+fn delegation_du_tour(
+    scope: &Scope,
+    token: Option<&Zeroizing<String>>,
+    cibles: BTreeMap<String, ToolsetContext>,
+) -> TurnScope {
     TurnScope::new(scope.stored.clone(), token.cloned(), cibles)
 }
 

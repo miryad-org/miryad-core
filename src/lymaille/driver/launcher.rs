@@ -42,8 +42,8 @@ pub(crate) struct TurnScope {
     /// Les cibles de délégation du tour : nom désignable → contexte où le sous-agent travaille
     /// alors (amendement 0.11.0, `./launcher.sdd`) — lus par l'assemblage depuis
     /// `LymailleHost::delegation_targets` (`./../interactive/assemble.sdd`) et remis ici à chaque
-    /// tour. **Sans consommateur au lancement pour l'instant** : le champ est posé, `launch` ne
-    /// le lit pas encore.
+    /// tour. Autorisées par [`SessionSubagentLauncher::authorize_target`] et lues à chaque
+    /// lancement : une requête avec cible mène le run sur le contexte de cette cible.
     targets: BTreeMap<String, ToolsetContext>,
 }
 
@@ -182,6 +182,21 @@ impl SubagentLauncher for SessionSubagentLauncher {
         let Some(current) = self.scope.current() else {
             return Err(DelegationError::Launch);
         };
+        // Contexte du run (amendement 0.11.0, `./launcher.sdd`) : celui de la **cible** désignée
+        // quand la requête en porte une, à la place du contexte de la session. Une cible absente
+        // de la portée — effacée ou remplacée entre l'autorisation et cette lecture — est un
+        // refus, **jamais** le contexte de la session.
+        let context = match request.target() {
+            None => current.context,
+            Some(target) => {
+                if let Some(cible) = current.targets.get(target) {
+                    Some(cible.clone())
+                } else {
+                    warn_launch_failed();
+                    return Err(DelegationError::Launch);
+                }
+            }
+        };
         // Identifiant de session du run (`./launcher.sdd`, `Must`, amendement du 2026-12-08) :
         // **celui de la requête**, tel quel — neuf comme reprise. Le registre en dérive tout
         // (`<parent de registre>-run-N`) sur un parent unique par pilote
@@ -197,7 +212,7 @@ impl SubagentLauncher for SessionSubagentLauncher {
             subject: self.subject.clone(),
             session_id: request.session().clone(),
             parent: self.parent.clone(),
-            context: current.context,
+            context,
             token: current.token,
             // L'annulation du parent se propage (`lymaille` `delegation#FR-7`) : la
             // `CancelHandle` de la requête est un enfant de celle de l'appelant.
@@ -208,6 +223,22 @@ impl SubagentLauncher for SessionSubagentLauncher {
             Ok(outcome)
         } else {
             warn_launch_failed();
+            Err(DelegationError::Launch)
+        }
+    }
+
+    /// Cibles de délégation autorisées (amendement 0.11.0, `./launcher.sdd`) : exactement les
+    /// noms posés à la portée de tour du moment — portée non posée : refus. Le registre demande
+    /// cette autorisation avant d'enregistrer un run sur une cible désignée ; le refus ne porte
+    /// aucun contenu (le registre le rend d'ailleurs en `Launch` fixe quelle que soit l'erreur).
+    fn authorize_target(&self, _subagent: &str, target: &str) -> DelegationResult<()> {
+        let connue = self
+            .scope
+            .current()
+            .is_some_and(|scope| scope.targets.contains_key(target));
+        if connue {
+            Ok(())
+        } else {
             Err(DelegationError::Launch)
         }
     }
@@ -464,6 +495,22 @@ mod tests {
         AgentDefinition::new(id.to_owned(), AgentKind::Sub, prompt.to_owned())
             .with_profile("qwen".to_owned())
             .with_output_schema(verdict_schema())
+    }
+
+    /// Contexte de test marqué : le gabarit du prompt du sous-agent lit `context.params.marque` —
+    /// la marque prouve quel contexte a assemblé le run (amendement 0.11.0, `./launcher.sdd` :
+    /// « un sous-agent travaille sur la cible désignée »).
+    fn contexte_marque(marque: &str) -> ToolsetContext {
+        ToolsetContext::new(marque.to_owned(), ContextLevel::Session)
+            .expect("le contexte de test se construit")
+            .with_parameter("marque".to_owned(), json!(marque))
+            .expect("la marque de test est acceptée")
+    }
+
+    /// Sous-agent dont le gabarit du prompt rend la marque du contexte résolu — le prompt reçu au
+    /// fournisseur dit alors le contexte sur lequel le run a été assemblé.
+    fn sub_agent_marque(id: &str) -> AgentDefinition {
+        sub_agent(id, "marque : {{context.params.marque}}")
     }
 
     /// Toolset qui déclare `resources` en dépendance — module réservé posé par la couture dans le
@@ -929,6 +976,172 @@ mod tests {
             identifiants,
             vec![attendu.clone()],
             "le run a persisté sa session sous l'identifiant de la requête : {identifiants:?}"
+        );
+    }
+
+    // Amendement 0.11.0 : cibles de délégation (`./launcher.sdd`)
+
+    // Must : « authorize_target accepte exactement ces noms (portée non posée : refus) » — la
+    // portée non posée refuse. (Le défaut `lymaille` refuse déjà tout : ce test verrouille le
+    // contrat de l'implémentation, pas un comportement manquant.)
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn authorize_target_refuse_sans_portee() {
+        let db = test_db().await;
+        let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+        let step = build_step(db, Arc::new(ScriptFactory(Arc::clone(&provider))), None);
+        let lanceur = SessionSubagentLauncher::new(
+            Arc::new(step),
+            "alice".to_owned(),
+            parent("autorise-sans-portee"),
+            LauncherScope::default(),
+        );
+        assert!(
+            matches!(
+                lanceur.authorize_target("G_sub", "dev"),
+                Err(DelegationError::Launch)
+            ),
+            "sans portée de tour, la cible est refusée"
+        );
+        assert!(
+            provider.requests().is_empty(),
+            "l'autorisation n'assemble rien : aucune requête"
+        );
+    }
+
+    // Must : « authorize_target accepte exactement ces noms (portée non posée : refus) » — les
+    // noms de la portée seule sont acceptés, tout autre nom est refusé.
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn authorize_target_accepte_exactement_les_noms_de_la_portee() {
+        let db = test_db().await;
+        let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+        let step = build_step(db, Arc::new(ScriptFactory(Arc::clone(&provider))), None);
+        let scope = LauncherScope::default();
+        let lanceur = SessionSubagentLauncher::new(
+            Arc::new(step),
+            "alice".to_owned(),
+            parent("autorise-portee"),
+            scope.clone(),
+        );
+        let mut cibles = BTreeMap::new();
+        cibles.insert("dev".to_owned(), contexte_marque("H_b"));
+        scope.set(TurnScope::new(Some(contexte_marque("H_a")), None, cibles));
+        assert!(
+            lanceur.authorize_target("G_sub", "dev").is_ok(),
+            "la cible posée à la portée est acceptée"
+        );
+        assert!(
+            matches!(
+                lanceur.authorize_target("G_sub", "prod"),
+                Err(DelegationError::Launch)
+            ),
+            "une cible hors portée est refusée"
+        );
+        assert!(
+            provider.requests().is_empty(),
+            "l'autorisation n'assemble rien : aucune requête"
+        );
+    }
+
+    // Scenario: un sous-agent travaille sur la cible désignée
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn un_sous_agent_travaille_sur_la_cible_designee() {
+        let db = test_db().await;
+        user(&db, "alice", false).await;
+        user(&db, "root", true).await;
+        wire_catalog(&db).await;
+        put_catalog_agent(&db, &sub_agent_marque("G_sub")).await;
+        let provider = Arc::new(ScriptedProvider::new(vec![Ok(pad_call(SUBMIT_OK))]));
+        let step = build_step(db, Arc::new(ScriptFactory(Arc::clone(&provider))), None);
+        // La session est sur `H_a` ; la portée porte la cible `dev` et son contexte `H_b`.
+        let mut cibles = BTreeMap::new();
+        cibles.insert("dev".to_owned(), contexte_marque("H_b"));
+        let scope = LauncherScope::default();
+        scope.set(TurnScope::new(Some(contexte_marque("H_a")), None, cibles));
+        let lanceur = Arc::new(SessionSubagentLauncher::new(
+            Arc::new(step),
+            "alice".to_owned(),
+            parent("cible-designee"),
+            scope,
+        ));
+        let registre = registry(Arc::clone(&lanceur), "cible-designee");
+        // La cible `dev` est autorisée (portée posée) : le run démarre sur le contexte de la cible.
+        let handle = registre
+            .start("G_sub", "inspecter", &CancelHandle::new(), Some("dev"))
+            .expect("la cible désignée est autorisée : le run démarre");
+        let outcome = registre.wait(handle.run()).await.expect("le run se conclut");
+        assert!(
+            matches!(outcome.status(), SubagentStatus::Valid),
+            "le run mené sur la cible se conclut : {outcome:?}"
+        );
+        let requetes = provider.requests();
+        assert_eq!(requetes.len(), 1, "une seule requête d'inférence");
+        let systeme = requetes[0].system_prompt();
+        assert!(
+            systeme.contains("H_b"),
+            "le premier run est assemblé sur le contexte de la cible : {systeme}"
+        );
+        assert!(
+            !systeme.contains("H_a"),
+            "le contexte de la session n'est pas celui du run : {systeme}"
+        );
+        // La cible `prod` est hors portée : refus, sans assemblage.
+        let refuse = registre.start("G_sub", "inspecter", &CancelHandle::new(), Some("prod"));
+        assert!(
+            matches!(refuse, Err(DelegationError::Launch)),
+            "une cible hors portée échoue : {refuse:?}"
+        );
+        assert_eq!(
+            provider.requests().len(),
+            1,
+            "le second lancement n'envoie aucune requête : il échoue sans assemblage"
+        );
+    }
+
+    // Must : « une cible absente de la portée donne Err(Launch), jamais le contexte de la
+    // session » — la portée peut être remplacée entre l'autorisation (dans `start`, synchrone) et
+    // la lecture du lanceur. Runtime `current_thread` : la tâche lancée par le registre ne tourne
+    // qu'au premier await — la portée est remplacée entre les deux sans condition de course.
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn une_cible_absente_de_la_portee_ne_tombe_pas_sur_le_contexte_de_session() {
+        let db = test_db().await;
+        user(&db, "alice", false).await;
+        user(&db, "root", true).await;
+        wire_catalog(&db).await;
+        put_catalog_agent(&db, &sub_agent_marque("G_sub")).await;
+        let provider = Arc::new(ScriptedProvider::new(vec![Ok(pad_call(SUBMIT_OK))]));
+        let step = build_step(db, Arc::new(ScriptFactory(Arc::clone(&provider))), None);
+        let mut cibles = BTreeMap::new();
+        cibles.insert("dev".to_owned(), contexte_marque("H_b"));
+        let scope = LauncherScope::default();
+        scope.set(TurnScope::new(Some(contexte_marque("H_a")), None, cibles));
+        let lanceur = Arc::new(SessionSubagentLauncher::new(
+            Arc::new(step),
+            "alice".to_owned(),
+            parent("cible-volatil"),
+            scope.clone(),
+        ));
+        let registre = registry(Arc::clone(&lanceur), "cible-volatil");
+        let handle = registre
+            .start("G_sub", "inspecter", &CancelHandle::new(), Some("dev"))
+            .expect("la cible est autorisée tant que la portée la porte");
+        // La portée est remplacée par une portée sans la cible `dev`, avant que le run ne la lise.
+        scope.set(TurnScope::new(
+            Some(contexte_marque("H_a")),
+            None,
+            BTreeMap::new(),
+        ));
+        let outcome = registre.wait(handle.run()).await.expect("le run se conclut");
+        assert!(
+            matches!(outcome.status(), SubagentStatus::Failed),
+            "la cible absente de la portée refuse le run : {outcome:?}"
+        );
+        assert!(
+            provider.requests().is_empty(),
+            "jamais le contexte de la session : aucune requête au fournisseur"
         );
     }
 }

@@ -841,18 +841,12 @@ mod tests {
             .delegation_subagents("G_home", &caller())
             .await
             .expect("le défaut de delegation_subagents ne peut pas échouer");
-        assert!(
-            liste.is_none(),
-            "attendu None par défaut, obtenu : {liste:?}"
-        );
+        assert!(liste.is_none(), "attendu None par défaut, obtenu : {liste:?}");
         let cibles = host
             .delegation_targets("G_home", &caller())
             .await
             .expect("le défaut de delegation_targets ne peut pas échouer");
-        assert!(
-            cibles.is_empty(),
-            "aucune cible par défaut, obtenu : {cibles:?}"
-        );
+        assert!(cibles.is_empty(), "aucune cible par défaut, obtenu : {cibles:?}");
     }
 
     /// `Scenario` de la tâche « 0.11.0 » de ./host.sdd (moitié « liste remplacée ») : l'hôte
