@@ -936,6 +936,24 @@ mod tests {
         );
     }
 
+    /// Le dernier nom de @migrations / la dernière entrée du tracking sous `feeds` : la
+    /// migration des flux, ou celle qui la ferme en toute fin selon les features — types de
+    /// contexte personnels sous `lymaille` (amendement 2026-12-27, DSD
+    /// `miryad-core/lymaille#DEC-39`), clé propriétaire sous `dashboards` (issue #121), sinon
+    /// les flux. Sonde compacte (limite `too_many_lines` du harnais, même raison que les
+    /// sondes `has_table`/`has_column` des tests voisins). Gaté comme ses usages : sous
+    /// `embedding`, les deux verrous « dernière entrée » du test sont retirés.
+    #[cfg(all(feature = "feeds", not(feature = "embedding")))]
+    fn expected_last_under_feeds() -> &'static str {
+        if cfg!(feature = "lymaille") {
+            "m20261227_000001_lymaille_user_context_types"
+        } else if cfg!(feature = "dashboards") {
+            "m20261212_000002_dashboards_owner_fk"
+        } else {
+            "m20261129_000001_create_feeds"
+        }
+    }
+
     /// Scenario (amendement 2026-11-27, case F3 du lot 2) : « la migration des flux ferme la
     /// liste ». Sur les graphes `feeds` seul et `--all-features` : les noms de @migrations sont
     /// lus — `m20261129_000001_create_feeds` est le dernier nom, après `events`, `triggers` et,
@@ -973,25 +991,13 @@ mod tests {
         #[cfg(not(feature = "embedding"))]
         assert_eq!(
             files.last().map(sea_orm_migration::Migration::name),
-            Some(if cfg!(feature = "lymaille") {
-                "m20261227_000001_lymaille_user_context_types"
-            } else if cfg!(feature = "dashboards") {
-                "m20261212_000002_dashboards_owner_fk"
-            } else {
-                "m20261129_000001_create_feeds"
-            }),
+            Some(expected_last_under_feeds()),
             "le dernier nom de @migrations est celui des flux, ou celui des types de contexte personnels / de la clé propriétaire"
         );
         #[cfg(not(feature = "embedding"))]
         assert_eq!(
             dedicated_versions(&db).await.last().map(String::as_str),
-            Some(if cfg!(feature = "lymaille") {
-                "m20261227_000001_lymaille_user_context_types"
-            } else if cfg!(feature = "dashboards") {
-                "m20261212_000002_dashboards_owner_fk"
-            } else {
-                "m20261129_000001_create_feeds"
-            }),
+            Some(expected_last_under_feeds()),
             "la dernière entrée du tracking est la migration des flux, ou celle des types de contexte personnels / de la clé propriétaire"
         );
         // Amendement 2026-12-27 (DSD `miryad-core/lymaille#DEC-39`) : sous `lymaille`, la
@@ -1201,32 +1207,18 @@ mod tests {
         );
     }
 
-    /// Remonte les migrations des modules ajoutés en fin de liste après `lymaille`
-    /// (`dashboards`, `events`, `triggers` — amendements 2026-11-24, dans cet ordre d'ajout —
-    /// puis `notifications` — amendement 2026-11-27 — puis `feeds` — amendement 2026-11-27, case
-    /// F3 du lot 2, en toute fin de liste — puis la vectorisation des entrées de flux sous
-    /// `feeds` **et** `embedding` — amendement 2026-11-29, case V3 du lot 3, en toute fin de
-    /// liste — puis la relecture des définitions d'agents 0.3 (issue #119) et la clé
-    /// propriétaire des tableaux (issue #121) — amendement 2026-12-12 — puis les types de
-    /// contexte personnels — amendement 2026-12-27, DSD `miryad-core/lymaille#DEC-39`, en toute
-    /// fin de liste), une par une en ordre inverse, sans toucher au reste du module lymaille.
-    /// Func séparée pour la limite `too_many_lines` du harnais, même raison que les sondes
-    /// compactes ci-dessous.
+    /// La dernière entrée du tracking sous les modules ajoutés en fin de liste après `lymaille` :
+    /// la dernière ajoutée — types de contexte personnels (amendement 2026-12-27, DSD
+    /// `miryad-core/lymaille#DEC-39`), clé propriétaire (issue #121), vectorisation des entrées de
+    /// flux sous `feeds` **et** `embedding` (case V3 du lot 3), flux (case F3 du lot 2),
+    /// notifications, tirs, journal d'événements ou tableaux. Sonde compacte (limite
+    /// `too_many_lines` du harnais, même raison que la séparation de `undo_module_tails` ci-dessous).
     #[cfg(all(
         feature = "lymaille",
         any(feature = "dashboards", feature = "events", feature = "triggers")
     ))]
-    async fn undo_module_tails(db: &sea_orm::DatabaseConnection, manager: &SchemaManager<'_>) {
-        async fn has_table(manager: &SchemaManager<'_>, name: &str) -> bool {
-            manager.has_table(name).await.expect("has_table probe succeeds")
-        }
-        async fn has_column(manager: &SchemaManager<'_>, table: &str, column: &str) -> bool {
-            manager
-                .has_column(table, column)
-                .await
-                .expect("has_column probe succeeds")
-        }
-        let expected_last = if cfg!(feature = "lymaille") {
+    fn expected_module_tail_last() -> &'static str {
+        if cfg!(feature = "lymaille") {
             // Amendement 2026-12-27 (DSD `miryad-core/lymaille#DEC-39`) : les types de contexte
             // personnels ferment le tracking, ajoutés en toute fin de liste après l'entrée lymaille
             // et, le cas échéant, la clé propriétaire.
@@ -1257,10 +1249,37 @@ mod tests {
             "m20261124_000002_create_events"
         } else {
             "m20261124_000001_create_dashboards"
-        };
+        }
+    }
+
+    /// Remonte les migrations des modules ajoutés en fin de liste après `lymaille`
+    /// (`dashboards`, `events`, `triggers` — amendements 2026-11-24, dans cet ordre d'ajout —
+    /// puis `notifications` — amendement 2026-11-27 — puis `feeds` — amendement 2026-11-27, case
+    /// F3 du lot 2, en toute fin de liste — puis la vectorisation des entrées de flux sous
+    /// `feeds` **et** `embedding` — amendement 2026-11-29, case V3 du lot 3, en toute fin de
+    /// liste — puis la relecture des définitions d'agents 0.3 (issue #119) et la clé
+    /// propriétaire des tableaux (issue #121) — amendement 2026-12-12 — puis les types de
+    /// contexte personnels — amendement 2026-12-27, DSD `miryad-core/lymaille#DEC-39`, en toute
+    /// fin de liste), une par une en ordre inverse, sans toucher au reste du module lymaille.
+    /// Func séparée pour la limite `too_many_lines` du harnais, même raison que les sondes
+    /// compactes ci-dessous.
+    #[cfg(all(
+        feature = "lymaille",
+        any(feature = "dashboards", feature = "events", feature = "triggers")
+    ))]
+    async fn undo_module_tails(db: &sea_orm::DatabaseConnection, manager: &SchemaManager<'_>) {
+        async fn has_table(manager: &SchemaManager<'_>, name: &str) -> bool {
+            manager.has_table(name).await.expect("has_table probe succeeds")
+        }
+        async fn has_column(manager: &SchemaManager<'_>, table: &str, column: &str) -> bool {
+            manager
+                .has_column(table, column)
+                .await
+                .expect("has_column probe succeeds")
+        }
         assert_eq!(
             dedicated_versions(db).await.last().map(String::as_str),
-            Some(expected_last),
+            Some(expected_module_tail_last()),
             "sous les modules ajoutés après `lymaille`, c'est la dernière ajoutée en fin de \
              liste qui ferme le tracking"
         );
