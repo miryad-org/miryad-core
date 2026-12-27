@@ -501,6 +501,15 @@ fn score(requete: &[f64], vecteur: &[f64]) -> Result<f64, &'static str> {
 
 #[cfg(test)]
 mod tests {
+    /// `Must` étape 6 : hors du résultat vectoriel, les Memory au mot sortent par `memory_id`
+    /// croissant, quel que soit l'ordre rendu par la base.
+    #[test]
+    fn les_memory_au_mot_sans_rang_sortent_par_identifiant() {
+        let rendu = super::fusionner(Vec::new(), vec!["d".to_string(), "c".to_string()], 10);
+        let ids: Vec<&str> = rendu.iter().map(|(_, id)| id.as_str()).collect();
+        assert_eq!(ids, ["c", "d"]);
+    }
+
     /// Tests sans base : le fournisseur de test suffit (`SkillIndex`, `Scenario` de S5).
     mod sans_base {
         use super::super::CacheVecteurs;
@@ -1255,6 +1264,12 @@ mod tests {
             bob.put(&MemoryScope::user("alpha"), &b_utilisateur)
                 .await
                 .expect("la Memory de bob s'écrit");
+            let a_autre = Memory::new("a-autre-reference", "titre a autre reference", "corps canari")
+                .expect("une Memory valide");
+            alice
+                .put(&MemoryScope::user("beta"), &a_autre)
+                .await
+                .expect("la Memory d'une autre référence s'écrit");
 
             let fournisseur =
                 Arc::new(ScriptedProvider::nouveau("m1", 3).avec_vecteur("canari", vec![1.0, 0.0, 0.0]));

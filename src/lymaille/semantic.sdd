@@ -58,9 +58,11 @@ Depends on:
   /src/embedding/search.sdd, /src/embedding/reconcile.sdd, ./store/vector.sdd, `lymaille`, `vynil_core`.
 
 Tasks:
-  [ ] 0.11.0 tests des quatre Scenario « les mots ne sortent pas de la portée », « tous les mots… », « ordre entre les Memory au mot », « la requête par
+  [x] 0.11.0 tests des quatre Scenario « les mots ne sortent pas de la portée », « tous les mots… », « ordre entre les Memory au mot », « la requête par
       mots en échec » ; chacun doit mordre.
-  [ ] 0.11.0 recherche mixte des Memory (étapes 5 et 6 ; Scenario « un mot exact passe devant ») ; test d'abord (banc PostgreSQL).
+      Validé 2026-12-27 : validator Sonnet ; dernier écart (référence) corrigé selon sa vérification.
+  [x] 0.11.0 recherche mixte des Memory (étapes 5 et 6 ; Scenario « un mot exact passe devant ») ; test d'abord (banc PostgreSQL).
+      Validé 2026-12-27 : validator Sonnet ; dernier écart (référence) corrigé selon sa vérification.
   [x] Lot 7, case S4 (après /src/embedding/search.sdd S4a) : tests d'abord (`Scenario` « la recherche reste dans sa portée », « une Memory écrite est trouvée aussitôt », « un
     fournisseur en panne échoue sans repli » ; banc PostgreSQL, `banc_pg`), puis `MemoryIndex`.
     Validé le 2026-12-04 (validator, Claude Sonnet) : portée identique pour la réconciliation, la recherche et la relecture ; score 1 − d/2 ; None → SEARCH_UNAVAILABLE ; aucune trace porteuse de contenu ; block_on vérifié depuis un runtime multi_thread ; mutations portée, réconciliation, None→vide et score rouges ; relecture sans portée équivalente (vector_id UNIQUE) ; test ajouté « une panne de réconciliation n'empêche pas la recherche » (Must), mutation correspondante rouge ; banc lymaille::semantic 4/4 ; batterie de case verte.
@@ -77,7 +79,7 @@ Scenario: un mot exact passe devant
   Then la Memory d'`alice` qui contient le mot revient en premier au score 1, suivie de la plus proche ; rien de `bob`
 
 Scenario: les mots ne sortent pas de la portée
-  Given des Memory d'`alice` au niveau utilisateur, au niveau session `s1` et au niveau partagé, et de `bob`, toutes contenant le mot cherché
+  Given des Memory d'`alice` au niveau utilisateur (références `alpha` et `beta`), au niveau session `s1` et au niveau partagé, et de `bob`, toutes contenant le mot cherché
   When l'index utilisateur d'`alice` cherche ce mot
   Then seule sa Memory de niveau utilisateur revient
 
