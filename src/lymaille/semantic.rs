@@ -46,6 +46,11 @@ pub(crate) const SEARCH_UNAVAILABLE: &str = "semantic search unavailable";
 /// Texte fixe de l'erreur d'une requête invalide (`./semantic.sdd`, `Raises`).
 const REQUETE_INVALIDE: &str = "invalid query";
 
+/// Longueur minimale, en caractères, d'un mot de requête pour déclencher la recherche par
+/// les mots (`./semantic.sdd`, étape 5) : « de », « la » seuls feraient passer des notes
+/// sans rapport.
+const MIN_MOT_CARACTERES: usize = 3;
+
 /// Plafond de lignes réconciliées par une recherche (`./semantic.sdd`, `Exposes`, `OI-12`).
 pub(crate) const SCOPE_RECONCILE_MAX: u64 = 50;
 
@@ -98,8 +103,9 @@ impl SemanticSearch for MemoryIndex {
     /// requête, réconciliation de la portée (une panne ne l'empêche pas), voie vectorielle
     /// seule sous la même portée (aucun repli par mot-clé), relecture des `memory_id` sous la
     /// même portée, score `1 − distance / 2`, puis recherche par les mots sous la même portée
-    /// (`DEC-6`) et fusion : les Memory au mot d'abord au score 1.0, puis les autres résultats
-    /// vectoriels à leur score, sans doublon, `limit` au total.
+    /// (`DEC-6`, sautée si aucun mot n'a au moins trois caractères) et fusion : les Memory au
+    /// mot d'abord au score 1.0, puis les autres résultats vectoriels à leur score, sans
+    /// doublon, `limit` au total.
     fn search(&self, query: &str, limit: NonZeroUsize) -> Result<Vec<(f64, String)>, SemanticSearchError> {
         let limite = Ord::min(
             u64::try_from(limit.get()).unwrap_or(MAX_SEARCH_LIMIT),
@@ -175,14 +181,22 @@ impl SemanticSearch for MemoryIndex {
 
         // Étape 5 (`DEC-6`) : recherche par les mots sous la même portée. Ce n'est pas un
         // repli : le fournisseur absent ou en panne a déjà fait échouer la recherche (étape 3).
+        // L'étape est sautée quand aucun mot n'a au moins `MIN_MOT_CARACTERES` caractères :
+        // « de », « la » seuls feraient passer des notes sans rapport. La longueur se compte
+        // en caractères, pas en octets.
         let mots: Vec<String> = valide.query.split_whitespace().map(ToOwned::to_owned).collect();
-        let Ok(Ok(au_mot)) = block_on(mots_trouves(self.service.db(), self.condition(), &mots)) else {
-            tracing::warn!(
-                table = MEMORIES_TABLE,
-                categorie = "recherche_par_mots",
-                "recherche des Memory en échec"
-            );
-            return Err(SemanticSearchError::new(SEARCH_UNAVAILABLE));
+        let au_mot = if mots.iter().any(|mot| mot.chars().count() >= MIN_MOT_CARACTERES) {
+            let Ok(Ok(trouves)) = block_on(mots_trouves(self.service.db(), self.condition(), &mots)) else {
+                tracing::warn!(
+                    table = MEMORIES_TABLE,
+                    categorie = "recherche_par_mots",
+                    "recherche des Memory en échec"
+                );
+                return Err(SemanticSearchError::new(SEARCH_UNAVAILABLE));
+            };
+            trouves
+        } else {
+            Vec::new()
         };
 
         // Étape 6 : les Memory au mot d'abord, puis les autres résultats vectoriels.
@@ -1470,6 +1484,126 @@ mod tests {
             assert!(
                 !erreur.to_string().contains("canard"),
                 "l'erreur ne porte pas la requête"
+            );
+        }
+
+        /// Scenario « des mots courts seuls ne passent pas devant » (`./semantic.sdd`, étape 5) :
+        /// la plus éloignée de la requête contient « de ». La recherche « de » saute l'étape 5
+        /// (aucun mot d'au moins trois caractères) et rend l'ordre vectoriel seul ; « de
+        /// Tailwind » l'applique avec ses deux mots et fait passer la Memory au score 1.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[ignore = "exige PostgreSQL (MIRYAD_TEST_PG_URL)"]
+        async fn des_mots_courts_seuls_ne_passent_pas_devant() {
+            let db = base().await;
+            let alice = SeaMemoryStore::new(db.clone(), "alice".to_string());
+            let a_proche =
+                Memory::new("a-proche", "titre a proche", "corps a proche").expect("une Memory valide");
+            let a_milieu =
+                Memory::new("a-milieu", "titre a milieu", "corps a milieu").expect("une Memory valide");
+            let a_loin = Memory::new("a-loin", "titre a loin", "le corps parle de Tailwind")
+                .expect("une Memory valide");
+            for memoire in [&a_proche, &a_milieu, &a_loin] {
+                alice
+                    .put(&MemoryScope::user("alpha"), memoire)
+                    .await
+                    .expect("la Memory d'alice s'écrit");
+            }
+
+            let fournisseur = Arc::new(
+                ScriptedProvider::nouveau("m1", 3)
+                    .avec_vecteur("de", vec![1.0, 0.0, 0.0])
+                    .avec_vecteur("de Tailwind", vec![1.0, 0.0, 0.0])
+                    .avec_vecteur(&memory_embedding_text(&a_proche), vec![1.0, 0.1, 0.0])
+                    .avec_vecteur(&memory_embedding_text(&a_milieu), vec![0.9, 0.3, 0.0])
+                    .avec_vecteur(&memory_embedding_text(&a_loin), vec![0.0, 1.0, 0.0]),
+            );
+            let service = service(&db, fournisseur);
+            let rapport = reconcile(&service).await.expect("la vectorisation réussit");
+            assert_eq!(rapport.embedded, 3, "les trois Memory sont vectorisées");
+
+            let index = MemoryIndex::new(
+                service,
+                "alice".to_string(),
+                MemoryLevel::User,
+                "alpha".to_string(),
+            );
+            let limite = NonZeroUsize::new(10).expect("une limite non nulle");
+
+            // « de » seul : l'étape 5 est sautée, l'ordre vectoriel seul revient.
+            let rendu = index.search("de", limite).expect("la recherche réussit");
+            let identifiants: Vec<&str> = rendu.iter().map(|(_, id)| id.as_str()).collect();
+            assert_eq!(
+                identifiants,
+                vec!["a-proche", "a-milieu", "a-loin"],
+                "l'ordre vectoriel seul, sans passage au score 1 : {rendu:?}"
+            );
+            assert!(
+                rendu.iter().all(|(score, _)| *score < 1.0),
+                "aucun résultat par mot-clé pour un mot court seul : {rendu:?}"
+            );
+
+            // « de Tailwind » : « Tailwind » a au moins trois caractères, l'étape 5 s'applique
+            // avec ses deux mots.
+            let rendu = index.search("de Tailwind", limite).expect("la recherche réussit");
+            let identifiants: Vec<&str> = rendu.iter().map(|(_, id)| id.as_str()).collect();
+            assert_eq!(
+                identifiants,
+                vec!["a-loin", "a-proche", "a-milieu"],
+                "la Memory aux deux mots passe devant au score 1 : {rendu:?}"
+            );
+            assert_eq!(
+                rendu.first(),
+                Some(&(1.0, "a-loin".to_string())),
+                "la recherche par les mots s'applique avec ses deux mots : {rendu:?}"
+            );
+        }
+
+        /// La longueur d'un mot se compte en **caractères**, pas en octets (`./semantic.sdd`,
+        /// étape 5 : « au moins trois caractères ») : « éé » fait deux caractères pour quatre
+        /// octets et ne déclenche pas la recherche par les mots.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[ignore = "exige PostgreSQL (MIRYAD_TEST_PG_URL)"]
+        async fn la_longueur_des_mots_compte_en_caracteres() {
+            let db = base().await;
+            let alice = SeaMemoryStore::new(db.clone(), "alice".to_string());
+            let a_proche =
+                Memory::new("a-proche", "titre a proche", "corps a proche").expect("une Memory valide");
+            let a_accent = Memory::new("a-accent", "titre a accent", "note éé").expect("une Memory valide");
+            for memoire in [&a_proche, &a_accent] {
+                alice
+                    .put(&MemoryScope::user("alpha"), memoire)
+                    .await
+                    .expect("la Memory d'alice s'écrit");
+            }
+
+            let fournisseur = Arc::new(
+                ScriptedProvider::nouveau("m1", 3)
+                    .avec_vecteur("éé", vec![1.0, 0.0, 0.0])
+                    .avec_vecteur(&memory_embedding_text(&a_proche), vec![1.0, 0.1, 0.0])
+                    .avec_vecteur(&memory_embedding_text(&a_accent), vec![0.0, 1.0, 0.0]),
+            );
+            let service = service(&db, fournisseur);
+            let rapport = reconcile(&service).await.expect("la vectorisation réussit");
+            assert_eq!(rapport.embedded, 2, "les deux Memory sont vectorisées");
+
+            let index = MemoryIndex::new(
+                service,
+                "alice".to_string(),
+                MemoryLevel::User,
+                "alpha".to_string(),
+            );
+            let rendu = index
+                .search("éé", NonZeroUsize::new(10).expect("une limite non nulle"))
+                .expect("la recherche réussit");
+            let identifiants: Vec<&str> = rendu.iter().map(|(_, id)| id.as_str()).collect();
+            assert_eq!(
+                identifiants,
+                vec!["a-proche", "a-accent"],
+                "l'ordre vectoriel seul : « éé » vaut deux caractères, pas trois octets : {rendu:?}"
+            );
+            assert!(
+                rendu.iter().all(|(score, _)| *score < 1.0),
+                "aucun résultat par mot-clé : {rendu:?}"
             );
         }
     }
