@@ -108,7 +108,8 @@ Exposes:
   `SessionManager::{new, open, send, subscribe, cancel, resume, close, list}`, `ManagerDeps`, `SessionHandle`
 
 Tasks:
-  [ ] 0.11.0 types privés ; après ../definitions/private_context_type.sdd ; attend l'approbation ; test d'abord.
+  [x] 0.11.0 types privés ; après ../definitions/private_context_type.sdd ; attend l'approbation ; test d'abord.
+    Validé 2026-12-27 (validator Sonnet PASS, tests all-features et clippy verts).
   [x] Amendement 2026-12-26 : tests d'abord (les deux `Scenario` d'agent personnel), puis l'appel à `allows_agent` ; après ../host.sdd.
       Validé 2026-12-27 : validator Sonnet (deux passes, dernier écart `refresh` corrigé), CI et E2E réel verts sur feat/0.10.0.
   [x] Littéraux `AssembleDeps` (L1, modules amont, 2026-12-06, voir la tâche « Modules amont » de ./assemble.sdd) : dans les tests de ./manager.rs, chaque littéral `AssembleDeps { … }` gagne `upstream: Arc::default()` — mécanique, aucun comportement ne change ; après ./assemble.sdd (champ ajouté), même lot, branche `feat/upstream`.

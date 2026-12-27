@@ -77,7 +77,8 @@ Scenario: appel de skill
   Then `type` vaut `skill`, les champs sont repris tels quels, `agent` est vide
 
 Tasks:
-  [ ] 0.11.0 : le `Model` de `private_context_type` est exporté (`PrivateContextTypeModel.ts`) comme les autres ; onze `Model` ; test d'abord (liste attendue des exports).
+  [x] 0.11.0 : le `Model` de `private_context_type` est exporté (`PrivateContextTypeModel.ts`) comme les autres ; onze `Model` ; test d'abord (liste attendue des exports).
+    Validé 2026-12-27 (validator Sonnet PASS, tests all-features et clippy verts).
   [x] #151 : variante `Skill { agent, form, query, name, document, result, error }` (`form` ∈ `list`, `search`, `load`), issue de `EventKind::SkillCall` de `lymaille`, identique en direct et à la relecture hormis `agent`, exportée en TypeScript. Tests d'abord.
   [x] Alignement `lymaille` 0.2.0 (2026-11-05) — rouverte le 2026-11-06 : livrée au niveau du lot (commit fce0732), à refermer par un cycle qui la touche (un commit par case) : variante `EmptyResponse { will_retry }` (miroir de `EventKind::EmptyResponse`, sinon elle tomberait dans `Other { name }` et le client ne verrait pas le nouvel essai) ; la `From<&Event>` reste infaillible ; test d'abord (conversion + sérialisation `type` = `empty_response`), puis ./event.rs. Avant la tâche « historique complet ».
     Validé 2026-11-06 (validator PASS clôture : variante typée, conversion infaillible, test `une_reponse_vide_est_miroitee_en_empty_response` avec verrou « pas un Other » et `will_retry` des deux valeurs).

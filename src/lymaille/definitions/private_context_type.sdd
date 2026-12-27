@@ -32,7 +32,8 @@ Depends on:
   @sea_orm, @serde_json, `lymaille::ContextType`, ../identity.rs
 
 Tasks:
-  [ ] 0.11.0 : attend l'approbation ; tests d'abord.
+  [x] 0.11.0 : ressource, approuvée le 2026-12-27.
+    Validé 2026-12-27 (validator Sonnet PASS, tests all-features et clippy verts).
 
 Scenario: un utilisateur ordinaire crée son type
   Given un utilisateur non administrateur

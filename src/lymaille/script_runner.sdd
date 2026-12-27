@@ -63,7 +63,8 @@ Exposes:
   `ScriptRunner`, `ScriptDeps`, `ScriptLimits`
 
 Tasks:
-  [ ] 0.11.0 : règle ci-dessus ; test d'abord (vu échouer).
+  [x] 0.11.0 : règle ci-dessus ; test d'abord (vu échouer).
+    Validé 2026-12-27 (validator Sonnet PASS, tests all-features et clippy verts).
   [x] Cohérence #77 (1), appliquée 2026-11-14 par spec-dd, confirmée par Sébastien le 2026-11-16 : le Then du Scenario « un script agit sous les droits de son spectateur » attendait `ScriptFailed` (`forbidden`) pour l'`update` d'autrui ; la fixture
     `recipes` étant lecture `OwnerOnly`, l'arbitrage `./../rest/core.sdd` du 2026-11-13 rend le refus en `not found` (404 uniforme, pas d'oracle d'existence). Le Then est amendé en conséquence ; le rendu `forbidden` par le
     script reste verrouillé ailleurs dans le fichier (fixture `AdminOnly` du Scenario des modules d'hôte, `static_verdict` non affecté par #77). L'assertion du test suit l'amendement — seul le texte du motif change.
