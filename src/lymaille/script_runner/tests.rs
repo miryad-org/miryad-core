@@ -17,6 +17,7 @@ use crate::users::membership::sync_group_memberships;
 use crate::users::resolve_user;
 use ::lymaille::{ContextLevel, McpConnector, McpError, McpLister, McpTool, SystemClock, ToolsetContext};
 use sea_orm::entity::prelude::*;
+use sea_orm::sea_query::{Alias, Query};
 use sea_orm::{
     ActiveModelTrait,
     ActiveValue::{NotSet, Set},
@@ -1828,6 +1829,57 @@ impl SecretResolver for ResolveurParSujet {
             .expect("verrou du résolveur par sujet")
             .push(subject.to_owned());
         Ok(Zeroizing::new(format!("cle-{subject}")))
+    }
+}
+
+// ── Tâche 0.11.0 (amendement `DEC-39`) : un type privé n'emprunte pas les droits du catalogue ──
+
+/// Ligne de contexte privé `(owner, name)` désignant le type `context_type` (SQL brut, même
+/// motif que `../interactive/manager.rs` — les hooks ne sont pas sollicités).
+async fn inserer_contexte_prive(db: &DatabaseConnection, owner_id: i32, name: &str, context_type: &str) {
+    let context = ToolsetContext::new(name.to_owned(), ContextLevel::User)
+        .expect("le contexte de fixture se construit");
+    let value = serde_json::to_value(context).expect("le contexte se serialise");
+    let mut insert = Query::insert();
+    insert
+        .into_table(Alias::new("miryad_lymaille_user_contexts"))
+        .columns(["owner_id", "name", "context", "context_type", "created_at"])
+        .values(vec![
+            Expr::val(owner_id),
+            Expr::val(name),
+            Expr::val(value),
+            Expr::val(context_type.to_owned()),
+            Expr::val(chrono::Utc::now()),
+        ])
+        .expect("les colonnes et valeurs de fixture correspondent");
+    db.execute(&insert).await.expect("ligne de contexte inseree");
+}
+
+/// Scenario « un type privé n'emprunte pas les droits du catalogue » (amendement 0.11.0,
+/// DSD `DEC-39`) : un contexte personnel désignant `t` — un nom hors `G_…`, donc un type
+/// privé — n'emprunte pas les droits d'une ligne nue `t` au catalogue qui accorde le module
+/// d'hôte `view` : `run` échoue en `Forbidden("script grants unavailable")`, le catalogue
+/// n'étant jamais lu par ce nom.
+#[tokio::test(flavor = "multi_thread")]
+async fn un_type_prive_n_emprunte_pas_les_droits_du_catalogue() {
+    let db = db_test().await;
+    let alice = compte(&db, "alice", false).await;
+    // Ligne nue `t` au catalogue : accorde le module d'hôte `view`.
+    inserer_type(&db, "t", grants(&[], &["view"]), true).await;
+    // Contexte personnel de alice, désignant le type `t`.
+    inserer_contexte_prive(&db, alice.user_id, "perso", "t").await;
+    let deps = deps_with(db, empty_registry(), host_registry(), SpyFactory::new());
+    let runner = ScriptRunner::new(deps);
+
+    let refus = runner
+        .run("perso", "alice", "view::show(7)", &ScriptLimits::default(), None)
+        .await
+        .expect_err("un type privé n'accorde aucun droit de script (DEC-39)");
+    match &refus {
+        LymailleError::Forbidden(message) => {
+            assert_eq!(message, "script grants unavailable");
+        }
+        autre => panic!("`Forbidden` attendue, obtenu : {autre:?}"),
     }
 }
 
