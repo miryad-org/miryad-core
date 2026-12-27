@@ -88,6 +88,11 @@ Must:
     (#114) `pub(crate) async fn list_entries(&self, subject, filter, context: Option<&str>)` rend, pour chaque session, son résumé, son contexte et
     sa date de dernière activité ; `list` (public) est inchangée.
 
+  **Amendement 0.11.0 (`DEC-39`)** : à l'ouverture d'un contexte personnel, un `context_type` de nom `Private` est lu dans les types privés du
+  propriétaire du contexte, un `G_…` dans le catalogue ; le type d'un autre utilisateur est introuvable (« context has no usable type »). Un contexte du
+  catalogue ne référence que le catalogue. Un type privé n'apporte aucun droit de script ; le reste (`default_agent`, `session_kind`, `allowed_agents`)
+  s'applique, et `allowed_agents` n'élargit jamais ce que l'appelant peut lire.
+
 Must not:
   Attendre la fin d'un tour dans `send` ; lier un tour à la vie d'un client HTTP ou Matrix ; persister ou journaliser `token` ; révéler l'existence
     d'une session d'un autre utilisateur ; décider d'un droit de ressource (délégué à `rest::core`, ../resource_module.sdd) ; accepter `Sub`.
@@ -103,6 +108,7 @@ Exposes:
   `SessionManager::{new, open, send, subscribe, cancel, resume, close, list}`, `ManagerDeps`, `SessionHandle`
 
 Tasks:
+  [ ] 0.11.0 types privés ; après ../definitions/private_context_type.sdd ; attend l'approbation ; test d'abord.
   [x] Amendement 2026-12-26 : tests d'abord (les deux `Scenario` d'agent personnel), puis l'appel à `allows_agent` ; après ../host.sdd.
       Validé 2026-12-27 : validator Sonnet (deux passes, dernier écart `refresh` corrigé), CI et E2E réel verts sur feat/0.10.0.
   [x] Littéraux `AssembleDeps` (L1, modules amont, 2026-12-06, voir la tâche « Modules amont » de ./assemble.sdd) : dans les tests de ./manager.rs, chaque littéral `AssembleDeps { … }` gagne `upstream: Arc::default()` — mécanique, aucun comportement ne change ; après ./assemble.sdd (champ ajouté), même lot, branche `feat/upstream`.
@@ -369,3 +375,8 @@ Scenario: l'accord de l'hôte ne contourne rien
   Given le même type, un hôte qui accorde tout
   When `open` avec un agent d'une autre nature, puis avec l'agent privé d'un autre utilisateur
   Then les deux sont refusés comme sans accord
+
+Scenario: un type privé sert à son propriétaire seul
+  Given un contexte personnel dont le type privé a un agent par défaut, et un autre utilisateur portant un type du même nom
+  When chacun ouvre son contexte
+  Then chacun obtient l'agent de son propre type ; sans type chez lui, « context has no usable type »

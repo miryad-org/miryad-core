@@ -1,0 +1,45 @@
+Spec: private_context_type — entité `lymaille_context_types`, types de contexte d'un utilisateur
+
+Platform: Rust/miryad-core/lib — feature `lymaille`
+
+Purpose:
+  Seconde ressource de la paire des types de contexte (DSD `miryad-core/lymaille`, `DEC-39`) : tout utilisateur crée, lit, modifie et supprime ses
+  propres types par REST et MCP. Même forme que ./context_type.sdd, sans aucun droit de script. Fichier neuf.
+
+Owns:
+  ./private_context_type.rs
+
+References:
+  /dsd/miryad-core/lymaille.md — `DEC-20`, `DEC-28`, `DEC-39`
+  ./context_type.sdd — précédent exact des hooks ; ./private_agent.sdd — précédent de la porte `Private` ; ./user_context.sdd ; ../migration.sdd
+
+Exposes:
+  `Entity`, `Model`, `ActiveModel`, `Column`, `impl MiryadResource` — `resource_name()` = `"lymaille_context_types"`, table
+  `miryad_lymaille_user_context_types` : `id`, `owner_id`, `name`, `version`, `allowed_agents`, `active`, `draft`, `created_at`.
+
+Must:
+  Lecture et écriture `OwnerOnly` ; `owner_column()` = `owner_id` ; `label_column()` = `name` ; unicité (`owner_id`, `name`).
+  Hooks de ./context_type.sdd (`active`/`draft`, désérialisation en `lymaille::ContextType`, `default_agent` membre de `allowed_agents`, `name` et
+  `version` réécrits, `name` immuable), sauf : `classify(name)` = `Private` (préfixes `G_` et `H_` refusés, messages de ./private_agent.sdd adaptés) ;
+  `allowed_agents` accepte des agents privés comme de catalogue.
+  Aucune colonne `script_grants` : un type privé n'accorde aucun droit de script.
+  Facultatifs dans le corps : `id`, `owner_id`, `name`, `version`, `created_at` (issue #128).
+
+Must not:
+  Écrire au catalogue ; lire ou écrire la ligne d'un autre hors du moteur d'accès ; porter un secret.
+
+Depends on:
+  @sea_orm, @serde_json, `lymaille::ContextType`, ../identity.rs
+
+Tasks:
+  [ ] 0.11.0 : attend l'approbation ; tests d'abord.
+
+Scenario: un utilisateur ordinaire crée son type
+  Given un utilisateur non administrateur
+  When il crée le type `forge` avec un agent par défaut
+  Then la ligne est à son nom ; un autre utilisateur ne la voit pas
+
+Scenario: les préfixes réservés sont refusés
+  Given les noms `G_forge` et `H_forge`
+  When chacun est créé
+  Then refus, rien n'est écrit

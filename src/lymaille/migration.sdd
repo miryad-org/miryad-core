@@ -102,6 +102,8 @@ Exposes:
   `migrations`
 
 Tasks:
+  [ ] 0.11.0 (`DEC-39`) : migration additive `miryad_lymaille_user_context_types` (colonnes de ./definitions/private_context_type.sdd, unicité
+    (`owner_id`, `name`)), `down` symétrique ; attend l'approbation ; tests d'abord.
   [x] Réalignement R2 (DSD `DEC-28`, 2026-11-03) : Après R1 : ajouter les trois colonnes du type de contexte à la table de `m20261104_000001` (modification en place, migration non déployée) ;
     `Scenario` `has_column`. Exige d'actualiser les exceptions de /AGENTS.md (et `miryad-core#CON-5`) : amendement soumis au développeur principal avant
     d'y toucher, sinon migration suivante. Spec seule.

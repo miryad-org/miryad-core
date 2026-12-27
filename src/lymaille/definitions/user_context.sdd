@@ -36,6 +36,9 @@ Must:
   **Amendement 2026-12-13 (issue #128, ./mod.sdd)** : facultatifs dans le corps : `id`, `created_at`, et `owner_id`, `name`. `created_at` posé par le serveur à
     la création, repris de la ligne existante à la mise à jour, quelle que soit la valeur reçue.
 
+  **Amendement 0.11.0 (`DEC-39`)** — remplace la règle de `context_type` du 2026-11-13 : `context_type` posé désigne un type du catalogue (`G_…`) ou un type
+  privé (nom `Private`) ; un identifiant `H_…` reste refusé. L'existence, chez le propriétaire du contexte, est vérifiée à l'ouverture.
+
 Must not:
   Lire ou écrire la ligne d'un autre utilisateur par une voie autre que le moteur ; contrôler le serveur avant la validation de `context` ; mettre en cache un `CallerPrincipal` ; coder un `MRD-*`.
 
