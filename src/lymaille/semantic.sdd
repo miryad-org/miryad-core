@@ -59,7 +59,8 @@ Depends on:
   /src/embedding/search.sdd, /src/embedding/reconcile.sdd, ./store/vector.sdd, `lymaille`, `vynil_core`.
 
 Tasks:
-  [ ] 0.11.0 étape 5 sautée pour des mots courts seuls (Scenario « des mots courts seuls… ») ; test d'abord.
+  [x] 0.11.0 étape 5 sautée pour des mots courts seuls (Scenario « des mots courts seuls… ») ; test d'abord.
+      Validé 2026-12-27 : validator Sonnet ; borne de trois caractères verrouillée selon sa vérification.
   [x] 0.11.0 tests des quatre Scenario « les mots ne sortent pas de la portée », « tous les mots… », « ordre entre les Memory au mot », « la requête par
       mots en échec » ; chacun doit mordre.
       Validé 2026-12-27 : validator Sonnet ; dernier écart (référence) corrigé selon sa vérification.
@@ -101,8 +102,8 @@ Scenario: la requête par mots en échec
   Then `SEARCH_UNAVAILABLE`, aucun résultat partiel
 
 Scenario: des mots courts seuls ne passent pas devant
-  Given des Memory dont la plus éloignée de la requête contient « de »
-  When l'index cherche « de », puis « de Tailwind »
+  Given des Memory dont la plus éloignée de la requête contient « de » et « CSS », et une autre « CSS » sans « de »
+  When l'index cherche « de », puis « de CSS » (un mot d'exactement trois caractères)
   Then la première recherche rend l'ordre vectoriel seul ; la seconde applique la recherche par les mots avec ses deux mots
 
 Scenario: la recherche reste dans sa portée

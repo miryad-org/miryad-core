@@ -1490,7 +1490,7 @@ mod tests {
         /// Scenario « des mots courts seuls ne passent pas devant » (`./semantic.sdd`, étape 5) :
         /// la plus éloignée de la requête contient « de ». La recherche « de » saute l'étape 5
         /// (aucun mot d'au moins trois caractères) et rend l'ordre vectoriel seul ; « de
-        /// Tailwind » l'applique avec ses deux mots et fait passer la Memory au score 1.
+        /// CSS » l'applique avec ses deux mots et fait passer la Memory au score 1.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         #[ignore = "exige PostgreSQL (MIRYAD_TEST_PG_URL)"]
         async fn des_mots_courts_seuls_ne_passent_pas_devant() {
@@ -1499,9 +1499,9 @@ mod tests {
             let a_proche =
                 Memory::new("a-proche", "titre a proche", "corps a proche").expect("une Memory valide");
             let a_milieu =
-                Memory::new("a-milieu", "titre a milieu", "corps a milieu").expect("une Memory valide");
-            let a_loin = Memory::new("a-loin", "titre a loin", "le corps parle de Tailwind")
-                .expect("une Memory valide");
+                Memory::new("a-milieu", "titre a milieu", "corps a milieu CSS").expect("une Memory valide");
+            let a_loin =
+                Memory::new("a-loin", "titre a loin", "le corps parle de CSS").expect("une Memory valide");
             for memoire in [&a_proche, &a_milieu, &a_loin] {
                 alice
                     .put(&MemoryScope::user("alpha"), memoire)
@@ -1512,7 +1512,7 @@ mod tests {
             let fournisseur = Arc::new(
                 ScriptedProvider::nouveau("m1", 3)
                     .avec_vecteur("de", vec![1.0, 0.0, 0.0])
-                    .avec_vecteur("de Tailwind", vec![1.0, 0.0, 0.0])
+                    .avec_vecteur("de CSS", vec![1.0, 0.0, 0.0])
                     .avec_vecteur(&memory_embedding_text(&a_proche), vec![1.0, 0.1, 0.0])
                     .avec_vecteur(&memory_embedding_text(&a_milieu), vec![0.9, 0.3, 0.0])
                     .avec_vecteur(&memory_embedding_text(&a_loin), vec![0.0, 1.0, 0.0]),
@@ -1542,9 +1542,9 @@ mod tests {
                 "aucun résultat par mot-clé pour un mot court seul : {rendu:?}"
             );
 
-            // « de Tailwind » : « Tailwind » a au moins trois caractères, l'étape 5 s'applique
+            // « de CSS » : « CSS » a au moins trois caractères, l'étape 5 s'applique
             // avec ses deux mots.
-            let rendu = index.search("de Tailwind", limite).expect("la recherche réussit");
+            let rendu = index.search("de CSS", limite).expect("la recherche réussit");
             let identifiants: Vec<&str> = rendu.iter().map(|(_, id)| id.as_str()).collect();
             assert_eq!(
                 identifiants,
