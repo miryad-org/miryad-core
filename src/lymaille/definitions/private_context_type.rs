@@ -160,9 +160,7 @@ impl Entity {
             Ok(identity::IdKind::Catalog) => {
                 Err(HookError::new("context type name cannot use the catalog prefix"))
             }
-            Ok(identity::IdKind::Host) => {
-                Err(HookError::new("context type name cannot use the host prefix"))
-            }
+            Ok(identity::IdKind::Host) => Err(HookError::new("context type name cannot use the host prefix")),
             Err(crate::lymaille::error::LymailleError::ReservedPrefix(identifiant)) => {
                 if identifiant
                     .get(..2)
@@ -444,10 +442,7 @@ mod tests {
     async fn avant_creation_accepte_un_type_prive_valide_et_derive_les_colonnes() {
         let rendu = Entity::before_create(
             &hook_db(),
-            active_avec(
-                Some(type_json_avec_defaut("forge", "forge-agent")),
-                None,
-            ),
+            active_avec(Some(type_json_avec_defaut("forge", "forge-agent")), None),
             &principal(),
         )
         .await
@@ -525,10 +520,7 @@ mod tests {
         let marque = "SCHEMA-A-NE-JAMAIS-CITER-7c21";
         let rendu = Entity::before_create(
             &hook_db(),
-            active_avec(
-                Some(type_json("forge", "1.0.0", json!({"type": marque}))),
-                None,
-            ),
+            active_avec(Some(type_json("forge", "1.0.0", json!({"type": marque}))), None),
             &principal(),
         )
         .await;
@@ -600,8 +592,7 @@ mod tests {
                     "aucun code `MRD-*` sur un `HookError` : {erreur:?}"
                 );
                 assert_eq!(
-                    erreur.message,
-                    "context type default agent must be in the allowed agents",
+                    erreur.message, "context type default agent must be in the allowed agents",
                     "l'agent par défaut du JSON doit être membre de l'ensemble autorisé"
                 );
             }
@@ -624,10 +615,7 @@ mod tests {
         for (nom, message_attendu) in cas {
             let rendu = Entity::before_create(
                 &hook_db(),
-                active_avec(
-                    Some(type_json(nom, "1.0.0", json!({"type": "object"}))),
-                    None,
-                ),
+                active_avec(Some(type_json(nom, "1.0.0", json!({"type": "object"}))), None),
                 &principal(),
             )
             .await;
@@ -685,10 +673,7 @@ mod tests {
         let existing = modele("forge");
         let rendu = Entity::before_update(
             &hook_db(),
-            active_avec(
-                Some(type_json("forge", "1.1.0", json!({"type": "object"}))),
-                None,
-            ),
+            active_avec(Some(type_json("forge", "1.1.0", json!({"type": "object"}))), None),
             &existing,
             &principal(),
         )
@@ -867,16 +852,8 @@ mod tests {
             maintenant.signed_duration_since(cree).num_seconds() < 60,
             "`created_at` est l'instant de création : {cree}"
         );
-        assert_eq!(
-            rendu.name,
-            Set("forge".to_string()),
-            "colonne dérivée remplie"
-        );
-        assert_eq!(
-            rendu.version,
-            Set("1.0.0".to_string()),
-            "colonne dérivée remplie"
-        );
+        assert_eq!(rendu.name, Set("forge".to_string()), "colonne dérivée remplie");
+        assert_eq!(rendu.version, Set("1.0.0".to_string()), "colonne dérivée remplie");
         let mut corps_avec_date = corps;
         corps_avec_date["created_at"] = json!("2020-01-01T00:00:00Z");
         let modelee_avec_date: Model =

@@ -82,6 +82,10 @@ const USER_CONTEXTS_TABLE: &str = "miryad_lymaille_user_contexts";
 const CATALOG_CONTEXTS_TABLE: &str = "miryad_lymaille_catalog_contexts";
 /// Table des types de contexte (`../migration.rs`) — nature, agent par défaut, agents autorisés.
 const CATALOG_CONTEXT_TYPES_TABLE: &str = "miryad_lymaille_catalog_context_types";
+/// Table des types de contexte privés du propriétaire (`../migration.rs`, amendement 0.11.0
+/// `DEC-39`) — lecture à l'ouverture d'un contexte personnel dont le `context_type` est de nom
+/// `Private` (ressource `lymaille_context_types`, `../definitions/private_context_type.rs`).
+const USER_CONTEXT_TYPES_TABLE: &str = "miryad_lymaille_user_context_types";
 
 /// Texte de `NotFound` des sessions : absent et invisible rendent le **même** texte, l'existence
 /// d'une session d'un autre n'est jamais révélée (`Must not` de `./manager.sdd`).
@@ -953,11 +957,13 @@ impl SessionManager {
     /// Résolution (`DEC-28` révisé le 2026-11-05) d'un contexte non hôte pour `open` : référence
     /// visible du type, `ContextType` amont (colonne `active`) et colonne `allowed_agents`,
     /// `lymaille::resolve_start` contre le catalogue d'agents (0.2.0), agent retenu et nature de
-    /// la session. Référence absente ou type inexistant/inutilisable :
-    /// `InvalidDefinition("context has no usable type")` ; type sans défaut sans agent explicite :
-    /// `InvalidDefinition("agent required: the context type has no default agent")` ; agent hors
-    /// de l'ensemble autorisé ou de nature incompatible avec le `session_kind` du type :
-    /// `Forbidden`.
+    /// la session. Amendement 0.11.0 (`DEC-39`) : la table du type se choisit sur le nom de la
+    /// référence au contexte du propriétaire — un nom `Private` est lu dans les types privés du
+    /// propriétaire du contexte, un `G_…` dans le catalogue. Référence absente ou type
+    /// inexistant/inutilisable : `InvalidDefinition("context has no usable type")` ; type sans
+    /// défaut sans agent explicite : `InvalidDefinition("agent required: the context type has no
+    /// default agent")` ; agent hors de l'ensemble autorisé ou de nature incompatible avec le
+    /// `session_kind` du type : `Forbidden`.
     async fn resolve_type_start(
         &self,
         stores: &LymailleStores,
@@ -972,7 +978,11 @@ impl SessionManager {
                 "context has no usable type".to_string(),
             ));
         };
-        let Some((context_type, allowed)) = self.context_type(&reference).await? else {
+        // Amendement 0.11.0 (`DEC-39`) : un contexte personnel lit son `context_type` au
+        // propriétaire du contexte (le contexte privé n'est visible que du sien —
+        // `visible_context_type`) ; un contexte du catalogue ne référence que le catalogue.
+        let owner = (kind == IdKind::Private).then_some(caller.user_id);
+        let Some((context_type, allowed)) = self.context_type(&reference, owner).await? else {
             return Err(LymailleError::InvalidDefinition(
                 "context has no usable type".to_string(),
             ));
@@ -1088,17 +1098,34 @@ impl SessionManager {
             .map_err(|error| LymailleError::Store(crate::lymaille::store::db_text(&error)))
     }
 
-    /// Ligne du type de contexte (`DEC-28` révisé le 2026-11-05) : le `ContextType` amont (colonne
-    /// `active`), qui porte la nature (`session_kind`) et l'agent par défaut (`default_agent`),
-    /// plus la colonne miryad `allowed_agents`. Ligne absente, `active` nul ou JSON illisible —
-    /// type inexistant ou inutilisable : `Ok(None)`, le refus « aucun type exploitable » est posé
-    /// par l'appelant.
-    async fn context_type(&self, name: &str) -> Result<Option<(ContextType, Vec<String>)>, LymailleError> {
-        let select = Query::select()
+    /// Ligne du type de contexte (`DEC-28` révisé le 2026-11-05, amendement 0.11.0 `DEC-39`) : le
+    /// `ContextType` amont (colonne `active`), qui porte la nature (`session_kind`) et l'agent par
+    /// défaut (`default_agent`), plus la colonne miryad `allowed_agents`. Amendement 0.11.0 : la
+    /// table se choisit sur le nom de la référence — un nom `Private` est lu dans les types privés
+    /// du `owner` (table `miryad_lymaille_user_context_types`, filtrée par `owner_id`), un `G_…`
+    /// dans le catalogue ; le type d'un autre utilisateur est donc introuvable. Un nom qui ne se
+    /// classe pas (préfixe réservé, identifiant invalide) reste lu au catalogue — comportement
+    /// inchangé, le refus « aucun type exploitable » le couvre. Ligne absente, `active` nul ou JSON
+    /// illisible — type inexistant ou inutilisable : `Ok(None)`, le refus « aucun type exploitable »
+    /// est posé par l'appelant.
+    async fn context_type(
+        &self,
+        name: &str,
+        owner: Option<i32>,
+    ) -> Result<Option<(ContextType, Vec<String>)>, LymailleError> {
+        let prive = owner.is_some() && matches!(classify(name), Ok(IdKind::Private));
+        let mut select = Query::select();
+        select
             .columns([Alias::new("active"), Alias::new("allowed_agents")])
-            .from(Alias::new(CATALOG_CONTEXT_TYPES_TABLE))
-            .and_where(Expr::col(Alias::new("name")).eq(name))
-            .to_owned();
+            .from(Alias::new(if prive {
+                USER_CONTEXT_TYPES_TABLE
+            } else {
+                CATALOG_CONTEXT_TYPES_TABLE
+            }));
+        select.and_where(Expr::col(Alias::new("name")).eq(name));
+        if let Some(owner) = owner.filter(|_| prive) {
+            select.and_where(Expr::col(Alias::new("owner_id")).eq(owner));
+        }
         let row = self
             .inner
             .deps

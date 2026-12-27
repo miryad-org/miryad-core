@@ -251,19 +251,73 @@ async fn put_type(
     insert_type(db, name, allowed, Expr::val(active), Expr::null()).await;
 }
 
-/// Écrit une ligne de `catalog_context_types` au **seul brouillon** (troisième cas du
-/// `Scenario` « un contexte sans type exploitable est refusé », arbitrage du 2026-11-06) :
-/// `active` nul, `draft` porteur d'un type par ailleurs exploitable — c'est le refus du
-/// repli sur le brouillon qui se joue ici, pas la forme du type.
-async fn put_type_au_seul_draft(
+/// Pose une ligne de `miryad_lymaille_user_context_types` (types de contexte privés du
+/// propriétaire, amendement 0.11.0 `DEC-39`) avec la colonne `owner_id` : même forme que
+/// [`insert_type`] au catalogue, sans colonne `script_grants` (la table ne la porte pas).
+async fn insert_type_prive(
     db: &DatabaseConnection,
+    owner_id: i32,
+    name: &str,
+    allowed: &[&str],
+    active: sea_orm::sea_query::SimpleExpr,
+    draft: sea_orm::sea_query::SimpleExpr,
+) {
+    let mut insert = Query::insert();
+    insert
+        .into_table(Alias::new(super::USER_CONTEXT_TYPES_TABLE))
+        .columns([
+            "owner_id",
+            "name",
+            "version",
+            "allowed_agents",
+            "active",
+            "draft",
+            "created_at",
+        ])
+        .values(vec![
+            Expr::val(owner_id),
+            Expr::val(name),
+            Expr::val("1.0.0"),
+            Expr::val(serde_json::Value::Array(
+                allowed.iter().map(|agent| json!(*agent)).collect(),
+            )),
+            active,
+            draft,
+            Expr::val(chrono::Utc::now()),
+        ])
+        .expect("les colonnes et valeurs de fixture correspondent");
+    db.execute(&insert).await.expect("ligne de type privé insérée");
+}
+
+/// Écrit une ligne de type privé active au nom du `owner_id` (amendement 0.11.0 `DEC-39`) :
+/// même forme que [`put_type`], lue à l'ouverture d'un contexte personnel par le type du
+/// propriétaire du contexte.
+async fn put_type_prive(
+    db: &DatabaseConnection,
+    owner_id: i32,
+    name: &str,
+    session_kind: Option<SessionKind>,
+    default_agent: Option<&str>,
+    allowed: &[&str],
+) {
+    let active = brut_type(name, session_kind, default_agent);
+    insert_type_prive(db, owner_id, name, allowed, Expr::val(active), Expr::null()).await;
+}
+
+/// Variante au seul brouillon de [`put_type_prive`] : `active` nul, `draft` porteur d'un type
+/// par ailleurs exploitable — même motif que le troisième cas du `Scenario` « un contexte sans
+/// type exploitable est refusé » (arbitrage du 2026-11-06), lu au propriétaire du contexte
+/// (amendement 0.11.0 `DEC-39`).
+async fn put_type_prive_au_seul_draft(
+    db: &DatabaseConnection,
+    owner_id: i32,
     name: &str,
     session_kind: Option<SessionKind>,
     default_agent: Option<&str>,
     allowed: &[&str],
 ) {
     let draft = brut_type(name, session_kind, default_agent);
-    insert_type(db, name, allowed, Expr::null(), Expr::val(draft)).await;
+    insert_type_prive(db, owner_id, name, allowed, Expr::null(), Expr::val(draft)).await;
 }
 
 /// Ligne de contexte privé `(owner, name)` de type `context_type` (`None` : colonne non
@@ -593,7 +647,15 @@ async fn setup_work(db: &DatabaseConnection) -> CallerPrincipal {
     wire_catalog(db).await;
     let alice = compte(db, "alice", false).await;
     put_agent(db, &alice, &agent("dev", AgentKind::Work)).await;
-    put_type(db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    put_type_prive(
+        db,
+        alice.user_id,
+        "t",
+        Some(SessionKind::Work),
+        Some("dev"),
+        &["dev"],
+    )
+    .await;
     inserer_contexte_prive(db, alice.user_id, "c1", Some("t")).await;
     alice
 }
@@ -971,7 +1033,15 @@ async fn un_echec_dassemblage_termine_le_tour_en_echec_visible() {
     )
     .with_profile("qwen".to_owned());
     inserer_agent_brut(&db, alice.user_id, &gabarit).await;
-    put_type(&db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    put_type_prive(
+        &db,
+        alice.user_id,
+        "t",
+        Some(SessionKind::Work),
+        Some("dev"),
+        &["dev"],
+    )
+    .await;
     inserer_contexte_prive(&db, alice.user_id, "c1", Some("t")).await;
 
     let provider = Arc::new(ScriptedProvider::new(vec![Ok(final_text("jamais rendu"))]));
@@ -1037,7 +1107,15 @@ async fn l_echec_d_assemblage_nomme_son_etape_profil() {
     // Agent SANS profil (pas de `.with_profile`) : `definition.profile()` est `None`.
     let sans_profil = AgentDefinition::new("dev".to_owned(), AgentKind::Work, "le prompt".to_owned());
     inserer_agent_brut(&db, alice.user_id, &sans_profil).await;
-    put_type(&db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    put_type_prive(
+        &db,
+        alice.user_id,
+        "t",
+        Some(SessionKind::Work),
+        Some("dev"),
+        &["dev"],
+    )
+    .await;
     inserer_contexte_prive(&db, alice.user_id, "c1", Some("t")).await;
 
     let provider = Arc::new(ScriptedProvider::new(Vec::new()));
@@ -1101,7 +1179,15 @@ async fn l_echec_d_assemblage_nomme_son_etape_toolset() {
     put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
     // Toolset `G_watch` ACTIF à l'ouverture.
     put_active_toolset(&db, &toolset_watch()).await;
-    put_type(&db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    put_type_prive(
+        &db,
+        alice.user_id,
+        "t",
+        Some(SessionKind::Work),
+        Some("dev"),
+        &["dev"],
+    )
+    .await;
     inserer_contexte_prive_avec_toolsets(&db, alice.user_id, "c1", Some("t"), &["G_watch"]).await;
 
     let provider = Arc::new(ScriptedProvider::new(Vec::new()));
@@ -1181,7 +1267,15 @@ async fn l_echec_d_assemblage_nomme_son_etape_provider() {
     let orphelin = AgentDefinition::new("dev".to_owned(), AgentKind::Work, "le prompt".to_owned())
         .with_profile("p2".to_owned());
     inserer_agent_brut(&db, alice.user_id, &orphelin).await;
-    put_type(&db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    put_type_prive(
+        &db,
+        alice.user_id,
+        "t",
+        Some(SessionKind::Work),
+        Some("dev"),
+        &["dev"],
+    )
+    .await;
     inserer_contexte_prive(&db, alice.user_id, "c1", Some("t")).await;
 
     let provider = Arc::new(ScriptedProvider::new(Vec::new()));
@@ -1239,7 +1333,15 @@ async fn l_echec_d_assemblage_nomme_son_etape_interne() {
     wire_catalog(&db).await;
     let alice = compte(&db, "alice", false).await;
     put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
-    put_type(&db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    put_type_prive(
+        &db,
+        alice.user_id,
+        "t",
+        Some(SessionKind::Work),
+        Some("dev"),
+        &["dev"],
+    )
+    .await;
     inserer_contexte_prive(&db, alice.user_id, "c1", Some("t")).await;
 
     let provider = Arc::new(ScriptedProvider::new(Vec::new()));
@@ -1305,7 +1407,15 @@ async fn l_echec_d_assemblage_nomme_son_etape_mcp() {
     put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
     // Toolset privé déclarant le rôle requis `srv` (aucune dépendance).
     put_toolset_prive_actif(&db, alice.user_id, &toolset_avec_role("srv_outil", "srv")).await;
-    put_type(&db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    put_type_prive(
+        &db,
+        alice.user_id,
+        "t",
+        Some(SessionKind::Work),
+        Some("dev"),
+        &["dev"],
+    )
+    .await;
     inserer_contexte_prive_avec_toolsets(&db, alice.user_id, "c1", Some("t"), &["srv_outil"]).await;
 
     let provider = Arc::new(ScriptedProvider::new(Vec::new()));
@@ -1362,7 +1472,15 @@ async fn une_panne_de_lhote_echoue_louverture() {
     wire_catalog(&db).await;
     let alice = compte(&db, "alice", false).await;
     put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
-    put_type(&db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    put_type_prive(
+        &db,
+        alice.user_id,
+        "t",
+        Some(SessionKind::Work),
+        Some("dev"),
+        &["dev"],
+    )
+    .await;
     inserer_contexte_prive(&db, alice.user_id, "c1", Some("t")).await;
     let provider = Arc::new(ScriptedProvider::new(Vec::new()));
     // Hôte en panne dès le départ : `context_toolsets` échoue.
@@ -1398,7 +1516,15 @@ async fn une_panne_de_lhote_echoue_le_tour() {
     wire_catalog(&db).await;
     let alice = compte(&db, "alice", false).await;
     put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
-    put_type(&db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    put_type_prive(
+        &db,
+        alice.user_id,
+        "t",
+        Some(SessionKind::Work),
+        Some("dev"),
+        &["dev"],
+    )
+    .await;
     inserer_contexte_prive(&db, alice.user_id, "c1", Some("t")).await;
     let provider = Arc::new(ScriptedProvider::new(Vec::new()));
     // Hôte sain à l'ouverture, en panne au tour.
@@ -1457,7 +1583,15 @@ async fn une_panne_de_lhote_echoue_la_reprise() {
     wire_catalog(&db).await;
     let alice = compte(&db, "alice", false).await;
     put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
-    put_type(&db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    put_type_prive(
+        &db,
+        alice.user_id,
+        "t",
+        Some(SessionKind::Work),
+        Some("dev"),
+        &["dev"],
+    )
+    .await;
     inserer_contexte_prive(&db, alice.user_id, "c1", Some("t")).await;
     let provider = Arc::new(ScriptedProvider::new(Vec::new()));
     let hote = HoteToolsetsPanne::new(false);
@@ -1782,8 +1916,9 @@ async fn la_nature_vient_du_type_l_agent_doit_etre_autorise() {
     let alice = compte(&db, "alice", false).await;
     put_agent(&db, &alice, &agent("a_config", AgentKind::Config)).await;
     put_agent(&db, &alice, &agent("a_work", AgentKind::Work)).await;
-    put_type(
+    put_type_prive(
         &db,
+        alice.user_id,
         "t",
         Some(SessionKind::Config),
         Some("a_config"),
@@ -1837,7 +1972,15 @@ async fn un_agent_personnel_accorde_par_l_hote_souvre() {
     let alice = compte(&db, "alice", false).await;
     put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
     put_agent(&db, &alice, &agent("perso", AgentKind::Work)).await;
-    put_type(&db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    put_type_prive(
+        &db,
+        alice.user_id,
+        "t",
+        Some(SessionKind::Work),
+        Some("dev"),
+        &["dev"],
+    )
+    .await;
     inserer_contexte_prive(&db, alice.user_id, "c1", Some("t")).await;
 
     let host: SharedHost = Arc::new(HoteAccordePersonnel);
@@ -1870,7 +2013,15 @@ async fn un_hote_en_panne_refuse_l_agent_explicite() {
     let alice = compte(&db, "alice", false).await;
     put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
     put_agent(&db, &alice, &agent("perso", AgentKind::Work)).await;
-    put_type(&db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    put_type_prive(
+        &db,
+        alice.user_id,
+        "t",
+        Some(SessionKind::Work),
+        Some("dev"),
+        &["dev"],
+    )
+    .await;
     inserer_contexte_prive(&db, alice.user_id, "c1", Some("t")).await;
 
     let (host, appels) = HoteCompteAccords::new(true);
@@ -1915,7 +2066,15 @@ async fn un_agent_deja_permis_ne_consulte_pas_l_hote() {
     wire_catalog(&db).await;
     let alice = compte(&db, "alice", false).await;
     put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
-    put_type(&db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    put_type_prive(
+        &db,
+        alice.user_id,
+        "t",
+        Some(SessionKind::Work),
+        Some("dev"),
+        &["dev"],
+    )
+    .await;
     inserer_contexte_prive(&db, alice.user_id, "c1", Some("t")).await;
 
     let (host, appels) = HoteCompteAccords::new(false);
@@ -1950,7 +2109,7 @@ async fn un_agent_par_defaut_hors_liste_rest_refuse() {
     let alice = compte(&db, "alice", false).await;
     put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
     // Type dont le `default_agent` (`dev`) n'est pas nommé par `allowed_agents` (liste vide).
-    put_type(&db, "t", Some(SessionKind::Work), Some("dev"), &[]).await;
+    put_type_prive(&db, alice.user_id, "t", Some(SessionKind::Work), Some("dev"), &[]).await;
     inserer_contexte_prive(&db, alice.user_id, "c1", Some("t")).await;
 
     let (host, appels) = HoteCompteAccords::new(false);
@@ -1996,7 +2155,15 @@ async fn l_accord_de_l_hote_ne_contourne_rien() {
     put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
     put_agent(&db, &alice, &agent("a_config", AgentKind::Config)).await;
     put_agent(&db, &bob, &agent("perso", AgentKind::Work)).await;
-    put_type(&db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    put_type_prive(
+        &db,
+        alice.user_id,
+        "t",
+        Some(SessionKind::Work),
+        Some("dev"),
+        &["dev"],
+    )
+    .await;
     inserer_contexte_prive(&db, alice.user_id, "c1", Some("t")).await;
 
     let host: SharedHost = Arc::new(HoteAccordeTout);
@@ -2046,7 +2213,7 @@ async fn un_type_sans_defaut_exige_un_agent_explicite() {
     wire_catalog(&db).await;
     let alice = compte(&db, "alice", false).await;
     put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
-    put_type(&db, "t", None, None, &["dev"]).await;
+    put_type_prive(&db, alice.user_id, "t", None, None, &["dev"]).await;
     inserer_contexte_prive(&db, alice.user_id, "c1", Some("t")).await;
 
     let provider = Arc::new(ScriptedProvider::new(Vec::new()));
@@ -2091,7 +2258,15 @@ async fn un_defaut_de_type_introuvable_refuse_l_ouverture() {
     let db = test_db().await;
     wire_catalog(&db).await;
     let alice = compte(&db, "alice", false).await;
-    put_type(&db, "t", Some(SessionKind::Work), Some("ghost"), &["ghost"]).await;
+    put_type_prive(
+        &db,
+        alice.user_id,
+        "t",
+        Some(SessionKind::Work),
+        Some("ghost"),
+        &["ghost"],
+    )
+    .await;
     inserer_contexte_prive(&db, alice.user_id, "c1", Some("t")).await;
 
     let provider = Arc::new(ScriptedProvider::new(Vec::new()));
@@ -2136,7 +2311,15 @@ async fn un_default_agent_introuvable_refuse_meme_avec_agent_explicite() {
     wire_catalog(&db).await;
     let alice = compte(&db, "alice", false).await;
     put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
-    put_type(&db, "t", Some(SessionKind::Work), Some("ghost"), &["dev"]).await;
+    put_type_prive(
+        &db,
+        alice.user_id,
+        "t",
+        Some(SessionKind::Work),
+        Some("ghost"),
+        &["dev"],
+    )
+    .await;
     inserer_contexte_prive(&db, alice.user_id, "c1", Some("t")).await;
 
     let provider = Arc::new(ScriptedProvider::new(Vec::new()));
@@ -2233,7 +2416,15 @@ async fn un_contexte_de_type_au_seul_draft_est_refuse() {
     wire_catalog(&db).await;
     let alice = compte(&db, "alice", false).await;
     put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
-    put_type_au_seul_draft(&db, "t_brouillon", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    put_type_prive_au_seul_draft(
+        &db,
+        alice.user_id,
+        "t_brouillon",
+        Some(SessionKind::Work),
+        Some("dev"),
+        &["dev"],
+    )
+    .await;
     inserer_contexte_prive(&db, alice.user_id, "c_brouillon", Some("t_brouillon")).await;
 
     let provider = Arc::new(ScriptedProvider::new(Vec::new()));
@@ -2256,6 +2447,90 @@ async fn un_contexte_de_type_au_seul_draft_est_refuse() {
         autre => panic!("un `InvalidDefinition` est attendu : {autre:?}"),
     }
     assert_eq!(session_count(&db).await, 0, "aucune session creee");
+}
+
+/// Amendement 0.11.0 (`DEC-39`, `./manager.sdd`) : `Scenario` « un type privé sert à son
+/// propriétaire seul » — un contexte personnel dont le type privé a un agent par défaut, et un
+/// autre utilisateur portant un type du même nom : chacun ouvre **son** contexte et obtient
+/// l'agent de son propre type ; un utilisateur sans type chez lui est refusé par le même
+/// `InvalidDefinition("context has no usable type")` qu'un type inexistant.
+#[tokio::test(flavor = "multi_thread")]
+async fn un_type_prive_sert_a_son_proprietaire_seul() {
+    let db = test_db().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    let bob = compte(&db, "bob", false).await;
+    let carole = compte(&db, "carole", false).await;
+    put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
+    put_agent(&db, &bob, &agent("autre", AgentKind::Work)).await;
+    // Type du même nom `forge` chez deux propriétaires, agents par défaut distincts : la
+    // lecture se fait au propriétaire du contexte, jamais chez un autre.
+    put_type_prive(
+        &db,
+        alice.user_id,
+        "forge",
+        Some(SessionKind::Work),
+        Some("dev"),
+        &["dev"],
+    )
+    .await;
+    put_type_prive(
+        &db,
+        bob.user_id,
+        "forge",
+        Some(SessionKind::Work),
+        Some("autre"),
+        &["autre"],
+    )
+    .await;
+    inserer_contexte_prive(&db, alice.user_id, "c1", Some("forge")).await;
+    inserer_contexte_prive(&db, bob.user_id, "c1", Some("forge")).await;
+    inserer_contexte_prive(&db, carole.user_id, "c1", Some("forge")).await;
+
+    let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+    let manager = SessionManager::new(deps_with(
+        db.clone(),
+        Arc::new(ScriptFactory(Arc::clone(&provider))),
+        None,
+        Limits::default(),
+    ));
+
+    let alice_handle = manager
+        .open("alice", "c1", None)
+        .await
+        .expect("alice ouvre son contexte sur son propre type privé");
+    assert_eq!(
+        alice_handle.agent_id, "dev",
+        "alice obtient l'agent de son propre type"
+    );
+    assert_eq!(alice_handle.kind, SessionKind::Work, "la nature vient du type");
+    let bob_handle = manager
+        .open("bob", "c1", None)
+        .await
+        .expect("bob ouvre son contexte sur son propre type privé");
+    assert_eq!(
+        bob_handle.agent_id, "autre",
+        "bob obtient l'agent de son propre type, pas celui d'alice"
+    );
+
+    // Carole porte le même contexte mais pas de type chez elle : le type d'un autre est
+    // introuvable — même refus qu'un type inexistant, aucune session créée.
+    let refus = manager
+        .open("carole", "c1", None)
+        .await
+        .expect_err("sans son propre type, carole n'ouvre pas");
+    match refus {
+        crate::lymaille::error::LymailleError::InvalidDefinition(message) => assert_eq!(
+            message, "context has no usable type",
+            "le refus nomme la regle : {message}"
+        ),
+        autre => panic!("un `InvalidDefinition` est attendu : {autre:?}"),
+    }
+    assert_eq!(
+        session_count(&db).await,
+        2,
+        "seuls les deux propriétaires ont ouvert une session"
+    );
 }
 
 /// Scenario « un contexte créé par le CRUD s'ouvre » (issue #74) : cohérence hooks ↔
@@ -2375,7 +2650,15 @@ async fn louverture_seme_les_versions_de_la_liste_completee() {
     wire_catalog(&db).await;
     let alice = compte(&db, "alice", false).await;
     put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
-    put_type(&db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    put_type_prive(
+        &db,
+        alice.user_id,
+        "t",
+        Some(SessionKind::Work),
+        Some("dev"),
+        &["dev"],
+    )
+    .await;
     put_toolset_prive_actif(&db, alice.user_id, &toolset_de_test("base")).await;
     put_toolset_prive_actif(&db, alice.user_id, &toolset_de_test("perso")).await;
     inserer_contexte_prive_avec_toolsets(&db, alice.user_id, "c1", Some("t"), &["base"]).await;
@@ -2689,6 +2972,17 @@ async fn list_resume_les_sessions_de_l_appelant() {
     setup_work(&db).await;
     let bob = compte(&db, "bob", false).await;
     put_agent(&db, &bob, &agent("dev", AgentKind::Work)).await;
+    // Amendement 0.11.0 (`DEC-39`) : le type `t` de bob est lu dans SES types privés — le type
+    // d'alice (même nom) ne lui est pas visible.
+    put_type_prive(
+        &db,
+        bob.user_id,
+        "t",
+        Some(SessionKind::Work),
+        Some("dev"),
+        &["dev"],
+    )
+    .await;
     inserer_contexte_prive(&db, bob.user_id, "c1", Some("t")).await;
 
     let provider = Arc::new(ScriptedProvider::new(vec![
@@ -3547,7 +3841,15 @@ async fn setup_work_delegation(db: &DatabaseConnection) {
         &sous_agent_avec_schema("reviewer", json!({"type": "object"})),
     )
     .await;
-    put_type(db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    put_type_prive(
+        db,
+        alice.user_id,
+        "t",
+        Some(SessionKind::Work),
+        Some("dev"),
+        &["dev"],
+    )
+    .await;
     inserer_contexte_prive_avec_toolsets(db, alice.user_id, "c1", Some("t"), &["G_watch"]).await;
 }
 
@@ -4911,7 +5213,15 @@ async fn un_watcher_d_une_session_epinglee_relance_le_tour_de_l_agent() {
         &sous_agent_avec_schema("reviewer", json!({"type": "object"})),
     )
     .await;
-    put_type(&db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    put_type_prive(
+        &db,
+        alice.user_id,
+        "t",
+        Some(SessionKind::Work),
+        Some("dev"),
+        &["dev"],
+    )
+    .await;
     inserer_contexte_prive_avec_toolsets(&db, alice.user_id, "c1", Some("t"), &["G_h9"]).await;
     let horloge = Arc::new(ManualClock::new(Timestamp::from_millis(1_000_000)));
     // Le run de sous-agent lit sa réponse dans le provider scripté : `result::submit` conclut

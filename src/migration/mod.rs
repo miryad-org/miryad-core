@@ -851,9 +851,9 @@ mod tests {
         // Amendement 2026-12-27 (DSD `miryad-core/lymaille#DEC-39`) : sous `lymaille`, la
         // migration des types de contexte personnels se défait en tête — no-op hors PostgreSQL.
         #[cfg(feature = "lymaille")]
-        Migrator::down(&db, Some(1))
-            .await
-            .expect("down Some(1) défait la migration des types de contexte personnels (amendement 2026-12-27)");
+        Migrator::down(&db, Some(1)).await.expect(
+            "down Some(1) défait la migration des types de contexte personnels (amendement 2026-12-27)",
+        );
         // Amendement 2026-12-12 (issue #121) : sous `dashboards`, la migration de la clé
         // propriétaire ferme la liste (avec ou sans `lymaille`) : elle se défait en tête, no-op
         // hors PostgreSQL.
@@ -997,9 +997,9 @@ mod tests {
         // Amendement 2026-12-27 (DSD `miryad-core/lymaille#DEC-39`) : sous `lymaille`, la
         // migration des types de contexte personnels se défait en tête — no-op hors PostgreSQL.
         #[cfg(feature = "lymaille")]
-        Migrator::down(&db, Some(1))
-            .await
-            .expect("down Some(1) défait la migration des types de contexte personnels (amendement 2026-12-27)");
+        Migrator::down(&db, Some(1)).await.expect(
+            "down Some(1) défait la migration des types de contexte personnels (amendement 2026-12-27)",
+        );
         // Amendement 2026-12-12 (issue #121) : sous `dashboards`, la migration de la clé
         // propriétaire ferme la liste (avec ou sans `lymaille`) : elle se défait en tête, no-op
         // hors PostgreSQL.
@@ -1163,9 +1163,9 @@ mod tests {
         // Amendement 2026-12-27 (DSD `miryad-core/lymaille#DEC-39`) : sous `lymaille`, la
         // migration des types de contexte personnels se défait en tête.
         #[cfg(feature = "lymaille")]
-        Migrator::down(&db, Some(1))
-            .await
-            .expect("down Some(1) défait la migration des types de contexte personnels (amendement 2026-12-27)");
+        Migrator::down(&db, Some(1)).await.expect(
+            "down Some(1) défait la migration des types de contexte personnels (amendement 2026-12-27)",
+        );
         #[cfg(feature = "dashboards")]
         Migrator::down(&db, Some(1)).await.expect(
             "down Some(1) défait d'abord la migration de la clé propriétaire (amendement 2026-12-12)",
@@ -1268,7 +1268,10 @@ mod tests {
             // Amendement 2026-12-27 (DSD `miryad-core/lymaille#DEC-39`) : sous `lymaille`, la
             // migration des types de contexte personnels ferme la liste (après la clé propriétaire
             // sous `dashboards`) et se défait en tête. Sa sonde de table est la table qu'elle crée.
-            ("m20261227_000001_lymaille_user_context_types", Some("miryad_lymaille_user_context_types")),
+            (
+                "m20261227_000001_lymaille_user_context_types",
+                Some("miryad_lymaille_user_context_types"),
+            ),
             // Amendement 2026-12-12 (issue #121) : sous `dashboards`, la migration de la clé
             // propriétaire ferme la liste et se défait en tête. Sa sonde de table est `None` :
             // no-op hors PostgreSQL.
@@ -1522,9 +1525,9 @@ mod tests {
         // Amendement 2026-12-27 (DSD `miryad-core/lymaille#DEC-39`) : sous `lymaille`, la
         // migration des types de contexte personnels se défait en tête.
         #[cfg(feature = "lymaille")]
-        Migrator::down(&db, Some(1))
-            .await
-            .expect("down Some(1) défait la migration des types de contexte personnels (amendement 2026-12-27)");
+        Migrator::down(&db, Some(1)).await.expect(
+            "down Some(1) défait la migration des types de contexte personnels (amendement 2026-12-27)",
+        );
         // Amendement 2026-12-12 (issue #121) : la migration de la clé propriétaire se défait en
         // tête, no-op hors PostgreSQL.
         Migrator::down(&db, Some(1)).await.expect(

@@ -39,9 +39,7 @@ pub fn migrations() -> Vec<Box<dyn sea_orm_migration::MigrationTrait>> {
 /// dédiée, enchaînée en fin de liste par le `Migrator` central.
 #[must_use]
 pub(crate) fn user_context_types_migrations() -> Vec<Box<dyn sea_orm_migration::MigrationTrait>> {
-    vec![Box::new(
-        m20261227_000001_lymaille_user_context_types::Migration,
-    )]
+    vec![Box::new(m20261227_000001_lymaille_user_context_types::Migration)]
 }
 
 /// Première migration du module (lot 1) : pose les huit tables puis les index. Les tables
