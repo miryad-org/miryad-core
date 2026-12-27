@@ -26,6 +26,7 @@ References:
   `lymaille::{ScratchpadEngine, EngineBuilder, assemble, TurnRunner, TurnConfig, config_registration, ConfigStores, ConfigEnv, InspectionSlot}`
 
 Must:
+  **Amendement 0.11.0 (délégation, `lymaille` `agent-sessions/delegation#FR-19`)** — les sous-agents candidats sont `delegation_subagents` de l'hôte quand il rend `Some`, sinon `delegable()` de la définition ; un nom illisible pour l'appelant n'est pas déclaré (avis fixe inchangé). Les `delegation_targets` de l'hôte sont lus à chaque tour et remis à la portée de tour du pilote avec, pour chaque cible, son contexte obtenu par `resolve_context` (cible dont le contexte n'est pas rendu : écartée). Un sous-agent est déclaré s'il est compatible avec le contexte de la session OU avec au moins un contexte de cible. Une panne de l'hôte fait échouer le tour, comme pour `context_toolsets`.
   **Amendement du 2026-12-03 (lot 7, DSD `memoire-semantique`)**, sous `embedding` : `AssembleDeps` gagne `pub embedding: Option<EmbeddingService>` (rupture du littéral, notée au CHANGELOG) ; il est passé à `MemoryEnv` et à `SessionSkills::into_tool` (../natives.sdd ou ../lymaille/natives.sdd).
   **Amendement du 2026-12-03 (lot 6 « assemblage », DSD `lymaille` `OI-17`, `OI-18`)** :
     (a) prompt système : le `SegmentContext` porte `redactor.redact(render_prompt(gabarit de la définition, contexte résolu, session_meta))`, où
@@ -132,6 +133,7 @@ Scenario: une session de configuration persistée gagne l'outil
   Then un segment `Restore` s'ouvre avec `rhai_prod_inspect`
 
 Tasks:
+  [ ] 0.11.0 : liste de l'hôte et cibles ; après host.sdd ; tests d'abord.
   [x] Session de configuration à trois tools (2026-12-24, `lymaille` `agent-sessions#FR-1`, `AC-6bis`) : quand `kind == Config`, les définitions du segment sont `session_tool_definitions(Config)` (`rhai_pad`, `skill`, `rhai_prod_inspect`) et `InspectTool` est enregistré, sur les mêmes stores et le même `InspectionSlot` que les modules de configuration ; l'`InspectionHost` décrit les rôles MCP par un listage seul (aucun tool de serveur appelé, aucun secret dans ses erreurs). Les autres natures sont inchangées. Une session déjà persistée gagne un segment `Restore`. Tests d'abord.
   [x] Réalignement R9 (DSD `DEC-27, DEC-28`, 2026-11-03) : Après R1, R5, R6, R8 : résoudre contexte (`G_`, privé, `H_` par `resolve_context`) et rôles MCP (`resolve_mcp` puis repli) à l'assemblage ; nature et agent
     par défaut issus du type de contexte ; la session `Config` voit les liaisons de l'hôte en lecture seule, sans client MCP. Spec seule.
@@ -644,3 +646,8 @@ Scenario: la configuration reçoit rhai_prod_inspect
   Given un tour d'une session de nature `Config`, puis d'une session `Work`
   When les requêtes d'inférence sont observées
   Then la première annonce `rhai_pad`, `skill`, `rhai_prod_inspect` et l'appel de `rhai_prod_inspect` répond (jamais « unknown tool ») ; la seconde n'annonce que `rhai_pad` et `skill`
+
+Scenario: la liste de l'hôte remplace celle de la définition
+  Given un agent dont la définition autorise `a`, un hôte qui rend `b`, puis une liste vide
+  When un tour est lancé
+  Then `b` seul est déclaré ; avec la liste vide, le module `delegate` n'existe pas

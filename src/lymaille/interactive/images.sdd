@@ -1,0 +1,26 @@
+Spec: images — les octets des images des conversations
+
+Platform: Rust/SeaORM — feature `lymaille`
+
+Purpose:
+  Le port `ImageStore` de `lymaille` 0.8.0 sur la base de l'hôte : les octets des images jointes aux messages (`lymaille` `agent-sessions/vision#DEC-1`).
+
+Owns:
+  ./images.rs
+
+Depends on:
+  ../migration.rs, `lymaille::{ImageStore, ImageData, ImageRef, SessionId}`, @sea_orm, @uuid
+
+Must:
+  `SeaImageStore` implémente `lymaille::ImageStore` : `put` range les octets sous un identifiant aléatoire avec la session, le type et la taille ; `get` rend les octets seulement pour la session qui les a rangés (autre session ou identifiant inconnu : même erreur).
+  Une session supprimée perd ses images (`delete_session(session)`, appelé par ./manager.sdd).
+  L'assemblage d'une session pose ce port sur le `TurnRunner`.
+  Aucune erreur, trace ni `Debug` ne porte d'octet.
+
+Tasks:
+  [ ] 0.11.0 : table (../migration.sdd), port, montage à l'assemblage ; dépendance `lymaille` 0.8.0 ; tests d'abord.
+
+Scenario: les octets reviennent à leur seule session
+  Given une image rangée pour la session `a`
+  When elle est relue par `a`, puis par `b`, puis après la suppression de `a`
+  Then les octets ; puis deux erreurs

@@ -17,6 +17,7 @@ References:
   `lymaille::{TurnRunner, TurnOutput, CancelHandle, TurnGate, SessionId, SessionKind, SessionError, restore_session}`
 
 Must:
+  **Amendement 0.11.0 (images)** — `send_with_images(subject, id, text, token, Vec<ImageData>)` : comme `send`, le tour passant par `run_turn_with_images` ; un refus d'image de `lymaille` sort en `InvalidDefinition` avant tout événement, avec son identifiant. Les contrôles qui refusent sont faits avant la réponse à l'appelant. La suppression d'une session efface ses images.
   **Amendement du 2026-12-03 (lot 6, case A7)** : quand l'assemblage échoue au début d'un tour (gabarit invalide, contexte incompatible, fournisseur introuvable…), le gestionnaire ne se contente plus de la trace : il publie sur le hub de la session un `TurnEnded` d'issue `Failed` dont la réponse est le texte fixe `session assembly failed` (rang : celui du tour tenté s'il est connu, sinon 0), puis libère le tour. Le détail de l'erreur reste dans la trace serveur seulement. Le client SSE et le pont Matrix voient ainsi l'échec.
   `pub struct SessionManager` — `Clone` (état partagé), créé par `SessionManager::new(deps: ManagerDeps)` où `ManagerDeps` regroupe : la connexion,
     @EventHub, `Arc<ResourceReaders>` / écrivains, `Arc<dyn SecretResolver>`, la fabrique d'inférence (`InferenceFactory` de ../workflow/subagent_step.sdd
@@ -108,6 +109,7 @@ Exposes:
   `SessionManager::{new, open, send, subscribe, cancel, resume, close, list}`, `ManagerDeps`, `SessionHandle`
 
 Tasks:
+  [ ] 0.11.0 images : après images.sdd ; tests d'abord.
   [x] 0.11.0 types privés ; après ../definitions/private_context_type.sdd ; attend l'approbation ; test d'abord.
     Validé 2026-12-27 (validator Sonnet PASS, tests all-features et clippy verts).
   [x] Amendement 2026-12-26 : tests d'abord (les deux `Scenario` d'agent personnel), puis l'appel à `allows_agent` ; après ../host.sdd.
@@ -381,3 +383,8 @@ Scenario: un type privé sert à son propriétaire seul
   Given un contexte personnel dont le type privé a un agent par défaut, et un autre utilisateur portant un type du même nom
   When chacun ouvre son contexte
   Then chacun obtient l'agent de son propre type ; sans type chez lui, « context has no usable type »
+
+Scenario: une image refusée est dite à l'appelant
+  Given une session dont le profil ne voit pas
+  When un message avec image est envoyé
+  Then l'envoi est refusé avec l'identifiant du refus, et aucun tour n'a commencé

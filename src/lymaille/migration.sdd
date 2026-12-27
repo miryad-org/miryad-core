@@ -17,6 +17,7 @@ References:
   ./definitions/mod.sdd, ./store/mod.sdd — consommateurs des tables
 
 Must:
+  **0.11.0 images** — table `miryad_lymaille_images` (`id`, `session_id`, `media_type`, `bytes` binaire, `created_at`), index sur `session_id`, migration additive en fin de liste.
   `pub fn migrations() -> Vec<Box<dyn sea_orm_migration::MigrationTrait>>` rend `[Box::new(m20261103_000001_create_lymaille_tables::Migration)]`.
   `up` crée les huit tables suivantes (préfixe `miryad_lymaille_`), `IF NOT EXISTS` comme les migrations existantes, types portables
     SQLite/Postgres (`ColumnDef`, jamais de SQL brut spécifique à un backend), JSON en `ColumnDef::json()` (jamais `json_binary()`),
@@ -102,6 +103,7 @@ Exposes:
   `migrations`
 
 Tasks:
+  [ ] 0.11.0 images : la table ci-dessus ; avec interactive/images.sdd ; tests d'abord.
   [x] 0.11.0 (`DEC-39`) : migration additive `miryad_lymaille_user_context_types` (colonnes de ./definitions/private_context_type.sdd, unicité
     Validé 2026-12-27 (validator Sonnet PASS, tests all-features et clippy verts).
     (`owner_id`, `name`)), `down` symétrique ; attend l'approbation ; tests d'abord.
