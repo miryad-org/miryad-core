@@ -87,7 +87,7 @@ Scenario: tous les mots, dans le titre ou le corps
   Then la première et la troisième sont au score 1 ; celle qui n'a qu'un mot garde son score vectoriel
 
 Scenario: ordre entre les Memory au mot
-  Given trois Memory contenant le mot, dont deux dans le résultat vectoriel dans l'ordre inverse de leurs identifiants, et deux hors de ce résultat
+  Given quatre Memory contenant le mot : deux dans le résultat vectoriel, dans l'ordre inverse de leurs identifiants, et deux hors de ce résultat
   When l'index cherche avec une limite qui les rend toutes
   Then d'abord celles du résultat vectoriel dans leur rang, puis les autres par `memory_id` croissant
 
