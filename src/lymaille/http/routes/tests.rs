@@ -1568,15 +1568,16 @@ async fn la_liste_dit_si_une_session_est_epinglee() {
         &sous_agent_avec_schema("reviewer", json!({"type": "object"})),
     )
     .await;
-    put_type(
+    let alice = user_id(&db, "alice").await;
+    put_type_prive(
         &db,
+        alice,
         "t",
         Some(::lymaille::SessionKind::Work),
         Some("dev"),
         &["dev"],
     )
     .await;
-    let alice = user_id(&db, "alice").await;
     inserer_contexte_prive_avec_toolsets(&db, alice, "c1", Some("t"), &["G_watch"]).await;
     let hub = Arc::new(crate::lymaille::interactive::hub::EventHub::new(None, 256));
     let table = Arc::new(

@@ -336,8 +336,14 @@ mod tests {
             .expect("le proprietaire ecrit son agent");
     }
 
-    async fn put_type(
+    /// Écrit une ligne de type privé active au nom du `owner_id` dans
+    /// `miryad_lymaille_user_context_types` (types de contexte privés du propriétaire,
+    /// amendement 0.11.0 `DEC-39`) : lue à l'ouverture d'un contexte personnel dont le
+    /// `context_type` est de nom `Private`. Même forme que le catalogue, sans colonne
+    /// `script_grants` (la table ne la porte pas).
+    async fn put_type_prive(
         db: &DatabaseConnection,
+        owner_id: i32,
         name: &str,
         session_kind: Option<::lymaille::SessionKind>,
         default_agent: Option<&str>,
@@ -364,8 +370,9 @@ mod tests {
         let active = serde_json::to_value(context_type).expect("le type se serialise");
         let mut insert = Query::insert();
         insert
-            .into_table(Alias::new("miryad_lymaille_catalog_context_types"))
+            .into_table(Alias::new("miryad_lymaille_user_context_types"))
             .columns([
+                "owner_id",
                 "name",
                 "version",
                 "allowed_agents",
@@ -374,6 +381,7 @@ mod tests {
                 "created_at",
             ])
             .values(vec![
+                Expr::val(owner_id),
                 Expr::val(name),
                 Expr::val("1.0.0"),
                 Expr::val(serde_json::Value::Array(
@@ -384,7 +392,7 @@ mod tests {
                 Expr::val(chrono::Utc::now()),
             ])
             .expect("les colonnes et valeurs de fixture correspondent");
-        db.execute(&insert).await.expect("ligne de type inseree");
+        db.execute(&insert).await.expect("ligne de type privé insérée");
     }
 
     async fn inserer_contexte_prive(
@@ -611,25 +619,26 @@ mod tests {
         }
     }
 
-    /// L'installation d'un scénario type : catalogue, agent `dev` (`work`) d'alice, type `t`,
-    /// contexte privé `c1`.
+    /// L'installation d'un scénario type : catalogue, agent `dev` (`work`) d'alice, type `t`
+    /// (type privé d'alice, amendement 0.11.0 `DEC-39`), contexte privé `c1`.
     async fn install(db: &DatabaseConnection) {
         wire_catalog(db).await;
         compte(db, "alice", false).await;
         compte(db, "bob", false).await;
         put_agent(db, "alice", &agent("dev", AgentKind::Work)).await;
-        put_type(
+        let alice = crate::lymaille::identity::Identity::new(db.clone())
+            .resolve("alice")
+            .await
+            .expect("alice est un compte local");
+        put_type_prive(
             db,
+            alice.user_id,
             "t",
             Some(::lymaille::SessionKind::Work),
             Some("dev"),
             &["dev"],
         )
         .await;
-        let alice = crate::lymaille::identity::Identity::new(db.clone())
-            .resolve("alice")
-            .await
-            .expect("alice est un compte local");
         inserer_contexte_prive(db, alice.user_id, "c1", Some("t")).await;
     }
 

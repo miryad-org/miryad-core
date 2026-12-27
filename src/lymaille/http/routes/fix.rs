@@ -141,8 +141,14 @@ pub async fn put_agent(db: &DatabaseConnection, owner: &str, definition: &AgentD
         .expect("le proprietaire ecrit son agent");
 }
 
-pub async fn put_type(
+/// Écrit une ligne de type privé active au nom du `owner_id` dans
+/// `miryad_lymaille_user_context_types` (types de contexte privés du propriétaire,
+/// amendement 0.11.0 `DEC-39`) : lue à l'ouverture d'un contexte personnel dont le
+/// `context_type` est de nom `Private`. Même forme que le catalogue, sans colonne
+/// `script_grants` (la table ne la porte pas).
+pub async fn put_type_prive(
     db: &DatabaseConnection,
+    owner_id: i32,
     name: &str,
     session_kind: Option<::lymaille::SessionKind>,
     default_agent: Option<&str>,
@@ -169,8 +175,9 @@ pub async fn put_type(
     let active = serde_json::to_value(context_type).expect("le type se serialise");
     let mut insert = Query::insert();
     insert
-        .into_table(Alias::new("miryad_lymaille_catalog_context_types"))
+        .into_table(Alias::new("miryad_lymaille_user_context_types"))
         .columns([
+            "owner_id",
             "name",
             "version",
             "allowed_agents",
@@ -179,6 +186,7 @@ pub async fn put_type(
             "created_at",
         ])
         .values(vec![
+            Expr::val(owner_id),
             Expr::val(name),
             Expr::val("1.0.0"),
             Expr::val(serde_json::Value::Array(
@@ -189,7 +197,7 @@ pub async fn put_type(
             Expr::val(chrono::Utc::now()),
         ])
         .expect("les colonnes et valeurs de fixture correspondent");
-    db.execute(&insert).await.expect("ligne de type inseree");
+    db.execute(&insert).await.expect("ligne de type privé insérée");
 }
 
 pub async fn inserer_contexte_prive(
@@ -453,15 +461,16 @@ pub async fn setup() -> (DatabaseConnection, Arc<EventHub>, SessionManager) {
     compte(&db, "alice", false).await;
     compte(&db, "bob", false).await;
     put_agent(&db, "alice", &agent("dev", AgentKind::Work)).await;
-    put_type(
+    let alice = user_id(&db, "alice").await;
+    put_type_prive(
         &db,
+        alice,
         "t",
         Some(::lymaille::SessionKind::Work),
         Some("dev"),
         &["dev"],
     )
     .await;
-    let alice = user_id(&db, "alice").await;
     inserer_contexte_prive(&db, alice, "c1", Some("t")).await;
     let hub = Arc::new(EventHub::new(None, 256));
     let provider = Arc::new(ScriptedProvider::new(vec![
@@ -483,15 +492,16 @@ pub async fn setup_with(hang: Arc<Hang>) -> (DatabaseConnection, Arc<EventHub>, 
     compte(&db, "alice", false).await;
     compte(&db, "bob", false).await;
     put_agent(&db, "alice", &agent("dev", AgentKind::Work)).await;
-    put_type(
+    let alice = user_id(&db, "alice").await;
+    put_type_prive(
         &db,
+        alice,
         "t",
         Some(::lymaille::SessionKind::Work),
         Some("dev"),
         &["dev"],
     )
     .await;
-    let alice = user_id(&db, "alice").await;
     inserer_contexte_prive(&db, alice, "c1", Some("t")).await;
     let hub = Arc::new(EventHub::new(None, 256));
     let manager = SessionManager::new(deps_with(
