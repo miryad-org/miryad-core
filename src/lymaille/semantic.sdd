@@ -38,6 +38,7 @@ Must:
     4. relire le `memory_id` des `vector_id` trouvés, sous la même condition, avec `score = 1 − distance / 2` (croissant avec la proximité) ;
     5. recherche par les mots (`DEC-6`) : sous la même condition, les Memory dont le titre et le corps réunis contiennent TOUS les mots de la requête
       (découpée aux blancs), sans tenir compte de la casse, `%`, `_` et `\` pris littéralement (échappement de /src/embedding/search.sdd) ;
+      L'étape 5 est sautée quand aucun mot de la requête n'a au moins trois caractères : « de », « la » seuls feraient passer des notes sans rapport.
     6. rendre d'abord les Memory de l'étape 5, au score `1.0`, ordonnées entre elles par leur rang vectoriel puis par `memory_id` pour celles que
       l'étape 2 n'a pas rendues, puis les autres résultats vectoriels à leur score ; sans doublon, `limit` au total.
       Une requête par mots en échec échoue la recherche (`SEARCH_UNAVAILABLE`), sans rendre un résultat partiel.
@@ -58,6 +59,7 @@ Depends on:
   /src/embedding/search.sdd, /src/embedding/reconcile.sdd, ./store/vector.sdd, `lymaille`, `vynil_core`.
 
 Tasks:
+  [ ] 0.11.0 étape 5 sautée pour des mots courts seuls (Scenario « des mots courts seuls… ») ; test d'abord.
   [x] 0.11.0 tests des quatre Scenario « les mots ne sortent pas de la portée », « tous les mots… », « ordre entre les Memory au mot », « la requête par
       mots en échec » ; chacun doit mordre.
       Validé 2026-12-27 : validator Sonnet ; dernier écart (référence) corrigé selon sa vérification.
@@ -97,6 +99,11 @@ Scenario: la requête par mots en échec
   Given une requête par mots que la base refuse (la voie vectorielle ayant réussi)
   When l'index cherche
   Then `SEARCH_UNAVAILABLE`, aucun résultat partiel
+
+Scenario: des mots courts seuls ne passent pas devant
+  Given des Memory dont la plus éloignée de la requête contient « de »
+  When l'index cherche « de », puis « de Tailwind »
+  Then la première recherche rend l'ordre vectoriel seul ; la seconde applique la recherche par les mots avec ses deux mots
 
 Scenario: la recherche reste dans sa portée
   Given des Memory vectorisées d'`alice` au niveau utilisateur, d'`alice` au niveau session `s1`, et de `bob` au niveau utilisateur, la plus proche de la requête étant celle de `bob`
