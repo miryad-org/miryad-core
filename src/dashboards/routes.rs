@@ -47,7 +47,8 @@ pub struct RouteRefusal;
 
 /// Crochets de l'hôte pour les routes de tableaux de bord (`Exposes` de ./routes.sdd, DSD
 /// `dashboards#DEC-7`) : traduction des paramètres de la requête en `screen` et contexte de
-/// script d'un widget. Le contrôle d'accès aux objets nommés appartient à l'hôte : la route
+/// script d'un widget. L'exécution d'un widget ne consulte que `widget_context`, jamais `screen` :
+/// un hôte qui restreint des écrans applique la même règle dans les deux. Le contrôle d'accès aux objets nommés appartient à l'hôte : la route
 /// ne lit jamais un `screen`, un contexte ni une identité dans la requête (`Must not`).
 #[async_trait::async_trait]
 pub trait DashboardRouteHost: Send + Sync + 'static {
@@ -142,11 +143,13 @@ async fn resolve_handler(
 /// Aucun script, aucun contexte, aucun écran ni aucune identité n'entre par la requête
 /// (`Must not`) : un champ inattendu atterrit dans `params`, jamais sur le fil de l'exécution.
 /// L'export TypeScript (./export.sdd, issue #156) écrit la forme à plat
-/// `{ dashboard: number, widget: string, [param: string]: string | number }` : l'intersection
+/// `{ dashboard: number, widget: string, refresh?: boolean, [param: string]: string | number | boolean | undefined }` : l'intersection
 /// produite par `flatten` refuse tout littéral sous `tsc --strict`.
 #[cfg(feature = "lymaille")]
 #[derive(Clone, Debug, Deserialize, TS)]
-#[ts(type = "{ dashboard: number, widget: string, [param: string]: string | number }")]
+#[ts(
+    type = "{ dashboard: number, widget: string, refresh?: boolean, [param: string]: string | number | boolean | undefined }"
+)]
 pub struct RunRequest {
     /// Identifiant du tableau de bord visé — la ligne est relue bornée à l'appelant.
     pub dashboard: i32,

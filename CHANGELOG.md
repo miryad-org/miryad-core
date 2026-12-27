@@ -3,7 +3,7 @@
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/). L'API reste
 instable avant `1.0` : un changement de version mineure peut être cassant.
 
-## [0.10.0] — 2026-12-26
+## [0.10.0] — 2026-12-27
 
 Embedding sans `pgvector` et modèle remplaçable à chaud, cross-signing du bot Matrix, agents personnels, routes de tableaux de bord.
 
@@ -14,7 +14,7 @@ Embedding sans `pgvector` et modèle remplaçable à chaud, cross-signing du bot
 
 ### Ajouts
 
-- **Embedding** : une base sans l'extension `vector` migre et démarre ; `ensure_vector_schema` pose les colonnes une fois l'extension installée ; `EmbeddingService::set_provider` et `pending`.
+- **Embedding** : une base sans l'extension `vector` migre et démarre ; `ensure_vector_schema` pose les colonnes une fois l'extension installée ; `EmbeddingService::set_provider` et `pending`. Seul un super-utilisateur fait créer `vector` par la crate : tout autre rôle, même autorisé (services managés), crée l'extension à la main, puis l'hôte appelle `ensure_vector_schema`.
 - **#155** : le bot crée son identité de cross-signing et signe son appareil, sans jamais remplacer une identité existante (`MRD-MATRIX-019` si ses clés manquent).
 - **#156** : `dashboard_routes` et `dashboard_widget_routes`, montées par l'hôte ; `WidgetService::execute_in`.
 - `LymailleHost::allows_agent` : l'hôte peut accorder un agent personnel à l'ouverture d'une session.

@@ -14,8 +14,8 @@ References:
 Exposes:
   `pub async fn add_embedding_columns<C: ConnectionTrait>(db: &C, table: &str, source_columns: &[&str]) -> Result<(), DbErr>`.
   `pub async fn drop_embedding_columns<C: ConnectionTrait>(db: &C, table: &str) -> Result<(), DbErr>`.
-  `pub async fn vector_available<C: ConnectionTrait>(db: &C) -> Result<bool, DbErr>` — vrai si l'extension `vector` est installée, ou créée à l'instant Une extension que le serveur ne propose pas (`pg_available_extensions`) rend `false`, sans `CREATE EXTENSION`, quel que soit le rôle.
-    parce que le rôle courant est super-utilisateur ; faux sinon, sans instruction en échec (la transaction de l'appelant reste utilisable).
+  `pub async fn vector_available<C: ConnectionTrait>(db: &C) -> Result<bool, DbErr>` — vrai si l'extension `vector` est installée, ou créée à l'instant
+    parce que le rôle courant est super-utilisateur ; faux sinon, sans instruction en échec (la transaction de l'appelant reste utilisable). Une extension que le serveur ne propose pas (`pg_available_extensions`) rend `false`, sans `CREATE EXTENSION`, quel que soit le rôle.
   `pub async fn ensure_embedding_columns<C: ConnectionTrait>(db: &C, table: &str, source_columns: &[&str]) -> Result<bool, DbErr>` — `false` si
     `vector` est indisponible ; sinon pose les colonnes si la table ne les a pas encore (idempotent) et rend `true`. Amendement 2026-12-26 (`FR-10`).
 

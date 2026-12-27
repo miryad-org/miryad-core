@@ -404,6 +404,95 @@ async fn run_sync_never_delivers_own_messages_and_stops_cleanly() {
     result.expect("run_sync doit rendre Ok(()) après shutdown");
 }
 
+/// Délai maximal accordé à la publication de l'identité de cross-signing sur le homeserver
+/// (`master_keys`), pas de 1 s entre deux interrogations du serveur.
+const CROSS_SIGNING_WAIT: Duration = Duration::from_secs(60);
+
+/// Pas entre deux interrogations du serveur (`POST /_matrix/client/v3/keys/query`).
+const CROSS_SIGNING_POLL_STEP: Duration = Duration::from_secs(1);
+
+/// Interroge le homeserver en HTTP brut au nom du bot (`POST
+/// /_matrix/client/v3/keys/query`, corps `{"device_keys": {"<user_id>": []}}`) : `true` dès que
+/// la réponse porte `master_keys[<user_id>]`. Un refus HTTP ou une réponse sans la clé maîtresse
+/// rend `false` (l'appelant rejoue la requête). Le jeton d'accès n'est jamais affiché : il ne
+/// figure ni dans l'URL ni dans le corps, et seul le statut HTTP est cité.
+async fn master_keys_published(homeserver: &str, access_token: &str, user_id: &str) -> bool {
+    let body = serde_json::json!({"device_keys": {user_id: []}});
+    let response = reqwest::Client::new()
+        .post(format!("{homeserver}/_matrix/client/v3/keys/query"))
+        .bearer_auth(access_token)
+        .json(&body)
+        .send()
+        .await
+        .expect("keys/query : requête émise");
+    let status = response.status();
+    if !status.is_success() {
+        return false;
+    }
+    let text = response.text().await.expect("keys/query : corps lu");
+    let parsed: serde_json::Value = serde_json::from_str(&text)
+        .unwrap_or_else(|_| panic!("keys/query : JSON inattendu du corps (non affiché)"));
+    parsed
+        .get("master_keys")
+        .and_then(|master_keys| master_keys.get(user_id))
+        .is_some()
+}
+
+/// L'identité de cross-signing du bot doit être publiée sur le homeserver : après connexion par
+/// `import_session` et lancement de `run_sync` (comme
+/// `run_sync_never_delivers_own_messages_and_stops_cleanly`), une interrogation HTTP brute de
+/// `POST /_matrix/client/v3/keys/query` doit finir par contenir `master_keys[<user_id>]` — au
+/// plus 60 s, un pas de 1 s entre deux interrogations. Le jeton d'accès n'est jamais affiché.
+#[ignore = "nécessite un homeserver Matrix réel : voir les variables MIRYAD_MATRIX_*"]
+#[tokio::test]
+async fn cross_signing_identity_is_published() {
+    let live = live_env();
+    let client = connect(&live).await;
+    let user_id = client.user_id();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let handler: Arc<dyn MatrixEventHandler> = Arc::new(Recorder {
+        calls: Arc::clone(&calls),
+    });
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let runner = client.clone();
+    let task = tokio::spawn(async move {
+        runner
+            .run_sync(handler, async move {
+                let _ = stop_rx.await;
+            })
+            .await
+    });
+
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        !task.is_finished(),
+        "run_sync s'est terminé avant l'interrogation des clés (bail refusé ou erreur de sync)"
+    );
+
+    // Au plus 60 s, un pas de 1 s : la réponse de `keys/query` doit finir par contenir
+    // `master_keys[<user_id>]`.
+    let deadline = Instant::now() + CROSS_SIGNING_WAIT;
+    let mut published = false;
+    while Instant::now() < deadline {
+        if master_keys_published(&live.homeserver, &live.session.access_token, &user_id).await {
+            published = true;
+            break;
+        }
+        tokio::time::sleep(CROSS_SIGNING_POLL_STEP).await;
+    }
+
+    // Arrêt de la boucle de sync comme le test modèle, puis jugement.
+    let _ = stop_tx.send(());
+    let result = task.await.expect("tâche run_sync jointe");
+    assert!(
+        published,
+        "master_keys[{user_id}] absent de toutes les réponses de keys/query pendant {} s",
+        CROSS_SIGNING_WAIT.as_secs()
+    );
+    result.expect("run_sync doit rendre Ok(()) après shutdown");
+}
+
 // ---------------------------------------------------------------------------
 // Tâche D bis (2026-11-16, issue #87) : relation de fil, réponse, édition — chacun avec
 // rejeu immédiat du même `txn_id` (aucun doublon) — et mesure du comportement de Palpo face

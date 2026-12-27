@@ -249,7 +249,7 @@ mod tests {
     }
 
     /// Amendement 2026-12-26 (issue #156, ./export.sdd) : `RunRequest.ts` écrit la forme à plat
-    /// `{ dashboard: number, widget: string, [param: string]: string | number }` — l'intersection
+    /// `{ dashboard: number, widget: string, refresh?: boolean, [param: string]: string | number | boolean | undefined }` — l'intersection
     /// produite par `flatten` (`{ … } & { … }`) refuse tout littéral sous `tsc --strict`.
     #[cfg(feature = "lymaille")]
     #[test]
@@ -264,13 +264,13 @@ mod tests {
         let text = std::fs::read_to_string(&path).expect("RunRequest.ts se relit");
         assert!(
             text.contains(
-                "export type RunRequest = { dashboard: number, widget: string, [param: string]: string | number };"
+                "export type RunRequest = { dashboard: number, widget: string, refresh?: boolean, [param: string]: string | number | boolean | undefined };"
             ),
             "RunRequest est écrit en forme à plat, pas en intersection : {text}"
         );
         assert!(
-            !text.contains("refresh") && !text.contains('&'),
-            "ni `refresh` ni intersection dans la forme publiée : {text}"
+            !text.contains('&'),
+            "pas d'intersection dans la forme publiée : {text}"
         );
         std::fs::remove_dir_all(&dir).expect("le répertoire de test se nettoie");
     }
