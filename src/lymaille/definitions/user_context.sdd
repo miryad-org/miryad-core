@@ -49,6 +49,7 @@ Exposes:
   `Entity`, `Model`, `ActiveModel`, `Column`, `impl MiryadResource`
 
 Tasks:
+  [ ] 0.11.0 (`DEC-39`) : le hook accepte un `context_type` de forme privée ou catalogue, refuse `H_…` ; les tests qui exigeaient la forme catalogue seule suivent ; tests d'abord.
   [x] Réalignement R4 (DSD `DEC-27, DEC-28`, 2026-11-03) : Renommer `Project` en `Shared` ; un identifiant `H_…` n'est jamais écrit par cette ressource (`Scenario` de refus ajouté) ;
     contrat inchangé pour le reste. Approuvé le 2026-11-04.
   [x] Tests d'abord (hooks purs, politiques sur SQLite mémoire), puis ./user_context.rs. Validé 2026-11-04 (validator PASS checkpoint R1–R5).
