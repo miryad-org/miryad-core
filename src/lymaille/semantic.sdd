@@ -11,6 +11,7 @@ Owns:
 
 Can modify:
   ./mod.rs — déclaration du module seulement.
+  ../embedding/search.rs — visibilité `pub(crate)` de l'échappement ILIKE seulement.
 
 References:
   /dsd/miryad-core/memoire-semantique.md ; /dsd/miryad-core/embedding.md — `DEC-14` ; /src/embedding/search.sdd — `validate`, `vector_ids` ;
@@ -57,6 +58,8 @@ Depends on:
   /src/embedding/search.sdd, /src/embedding/reconcile.sdd, ./store/vector.sdd, `lymaille`, `vynil_core`.
 
 Tasks:
+  [ ] 0.11.0 tests des quatre Scenario « les mots ne sortent pas de la portée », « tous les mots… », « ordre entre les Memory au mot », « la requête par
+      mots en échec » ; chacun doit mordre.
   [ ] 0.11.0 recherche mixte des Memory (étapes 5 et 6 ; Scenario « un mot exact passe devant ») ; test d'abord (banc PostgreSQL).
   [x] Lot 7, case S4 (après /src/embedding/search.sdd S4a) : tests d'abord (`Scenario` « la recherche reste dans sa portée », « une Memory écrite est trouvée aussitôt », « un
     fournisseur en panne échoue sans repli » ; banc PostgreSQL, `banc_pg`), puis `MemoryIndex`.
@@ -72,6 +75,26 @@ Scenario: un mot exact passe devant
   Given trois Memory d'`alice` dont la plus éloignée de la requête contient « Tailwind » dans son corps, et une Memory de `bob` qui le contient aussi
   When l'index d'`alice` cherche « tailwind » avec une limite de 2
   Then la Memory d'`alice` qui contient le mot revient en premier au score 1, suivie de la plus proche ; rien de `bob`
+
+Scenario: les mots ne sortent pas de la portée
+  Given des Memory d'`alice` au niveau utilisateur, au niveau session `s1` et au niveau partagé, et de `bob`, toutes contenant le mot cherché
+  When l'index utilisateur d'`alice` cherche ce mot
+  Then seule sa Memory de niveau utilisateur revient
+
+Scenario: tous les mots, dans le titre ou le corps
+  Given une Memory avec les deux mots répartis entre titre et corps, une avec un seul des deux, et une dont seul le titre contient les deux
+  When l'index cherche les deux mots
+  Then la première et la troisième sont au score 1 ; celle qui n'a qu'un mot garde son score vectoriel
+
+Scenario: ordre entre les Memory au mot
+  Given trois Memory contenant le mot, dont deux dans le résultat vectoriel dans l'ordre inverse de leurs identifiants, et deux hors de ce résultat
+  When l'index cherche avec une limite qui les rend toutes
+  Then d'abord celles du résultat vectoriel dans leur rang, puis les autres par `memory_id` croissant
+
+Scenario: la requête par mots en échec
+  Given une requête par mots que la base refuse (la voie vectorielle ayant réussi)
+  When l'index cherche
+  Then `SEARCH_UNAVAILABLE`, aucun résultat partiel
 
 Scenario: la recherche reste dans sa portée
   Given des Memory vectorisées d'`alice` au niveau utilisateur, d'`alice` au niveau session `s1`, et de `bob` au niveau utilisateur, la plus proche de la requête étant celle de `bob`

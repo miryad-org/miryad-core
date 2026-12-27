@@ -39,7 +39,7 @@ Donner aux agents des sessions assemblées par la crate une mémoire qu'ils peuv
     - **Source:** user instruction, 2026-12-01 (skills inclus)
     - **Verified by:** `AC-3`
 
-- **FR-3 - MUST:** Avec un fournisseur d'embedding monté, la recherche d'un niveau de mémoire rend les `Memory` de la seule portée de ce niveau (`subject`, niveau, référence), classées par proximité de sens, le score croissant avec la proximité. Le filtre de portée et la recherche sont une seule requête.
+- **FR-3 - MUST:** Avec un fournisseur d'embedding monté, la recherche d'un niveau de mémoire rend les `Memory` de la seule portée de ce niveau (`subject`, niveau, référence), classées par proximité de sens, le score croissant avec la proximité ; les `Memory` contenant tous les mots de la requête passent devant (`DEC-6`). Le filtre de portée s'applique à chaque requête.
     - **Source:** `miryad-core/lymaille#DEC-7` ; `miryad-core/embedding#DEC-1` ; user instruction, 2026-11-24
     - **Verified by:** `AC-4`
 
