@@ -39,7 +39,8 @@ Depends on:
   ./provider.sdd, ./target.sdd, ./source.sdd, ./error.sdd, @sea_orm.
 
 Tasks:
-  [ ] Amendement 2026-12-26 : tests d'abord (`Scenario` de remplacement), puis l'emplacement partagé, `set_provider` et `pending`.
+  [x] Amendement 2026-12-26 : tests d'abord (`Scenario` de remplacement), puis l'emplacement partagé, `set_provider` et `pending`.
+      Validé 2026-12-27 : validator Sonnet (deux passes, dernier écart `refresh` corrigé), CI et E2E réel verts sur feat/0.10.0.
   [x] Lot 3, case E8 : tests d'abord (un par `Scenario`, `MockDatabase` PostgreSQL), puis ./config.rs ; déclarer `pub mod config;` dans ./mod.rs.
     Validé 2026-11-29 (synthèse validator PASS : bornes et @InvalidConfig nommant le champ au @source, @défauts @32/@20/@600/@60/@3_600/@10 mordus tuple par tuple, @backend refusé sans @requête (journal @PG vide + retours structurels), @tri @targets croissant mordu en ordre inverse, @target() @None sur table inconnue, @Debug manuel @tables/@modèle/@limites sans base ni fournisseur (@grep @MockDatabase/@DatabaseConnection/@ScriptedProvider/sqlx/Postgres absents du rendu), @grep aucun @std::env ; cinq @tests un par @Scenario ; @allow(@dead_code) citant @E9/@E12 vérifiés ; batterie ciblée rc @0 partout).
     [?] La couture @register_target (invoquée par ../feeds/vector.sdd) n'est mordue que via @register à cette case — le @validator la reporte à la case consommatrice de la couture (V5), à tracer là-bas. Choix provisoire : chemin unique déjà mordu, pas de test direct ici.

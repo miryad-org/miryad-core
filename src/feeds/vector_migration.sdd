@@ -38,7 +38,8 @@ Depends on:
   /src/embedding/migration.sdd, @sea_orm_migration.
 
 Tasks:
-  [ ] Amendement 2026-12-26 : test d'abord (migrateur central sur une base sans `vector`, au banc), puis l'appel à `ensure_embedding_columns`.
+  [x] Amendement 2026-12-26 : test d'abord (migrateur central sur une base sans `vector`, au banc), puis l'appel à `ensure_embedding_columns`.
+      Validé 2026-12-27 : validator Sonnet (deux passes, dernier écart `refresh` corrigé), CI et E2E réel verts sur feat/0.10.0.
   [x] Lot 3, case V1 : les assistants de test (`search_path` complété d'`public`) ; tests seuls, aucun comportement de production. Preuve : les tests PostgreSQL de ces fichiers verts sur le banc.
       Validé 2026-11-30 (synthèse validator PASS, banc rejoué par le validator :
       `le_search_path_de_test_resout_le_type_vector` 4 passed, scénarios PG des fichiers

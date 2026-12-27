@@ -65,7 +65,8 @@ Exposes:
   `LymailleHost`, `McpRequest`, `McpDecision`, `McpGrant`, `ScriptGrants`, `HostError`, `SharedHost`
 
 Tasks:
-  [ ] Amendement 2026-12-26 : test d'abord (défaut `false`, hôte qui accorde), puis la méthode.
+  [x] Amendement 2026-12-26 : test d'abord (défaut `false`, hôte qui accorde), puis la méthode.
+      Validé 2026-12-27 : validator Sonnet (deux passes, dernier écart `refresh` corrigé), CI et E2E réel verts sur feat/0.10.0.
   [x] Tests d'abord (hôte factice : défauts, `is_expired`, `Debug` opaque), puis ./host.rs. Spec approuvée le 2026-11-04 ; validé 2026-11-04 (validator PASS checkpoint 2 — les 4 `Scenario` verrouillés, objet-trait prouvé).
   [x] Issue #70 (DSD `scripts-hote#OI-6`) — `script_grants` fourni par l'hôte pour ses contextes `H_…`. Spec d'abord (amendement à faire approuver) : ajouter au `Must` une troisième méthode à
     Validé 2026-11-15 (batterie complète verte — hors `lymaille-pg`, tâche #81 lot 2 ; relecture `spec-dd` + batterie tenue par le primary). Troisième méthode à défaut @LymailleHost::script_grants (`ScriptGrants` déjà posé au cycle #73).

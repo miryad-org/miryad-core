@@ -239,8 +239,10 @@ Handles:
     de chiffrement et les appareils à la demande ; non garanti sans test live — voir `Tasks`.
 
 Tasks:
-  [ ] Amendement 2026-12-26 (issue #155) : tests d'abord (les trois `Scenario` de cross-signing, faux serveur ./testing.rs étendu), puis le réglage de chiffrement et l'avertissement.
-  [ ] Amendement 2026-12-26 (validation 0.10.0, B4) : test d'abord (`Scenario` « un envoi raté est retenté au démarrage suivant »), puis la republication.
+  [x] Amendement 2026-12-26 (issue #155) : tests d'abord (les trois `Scenario` de cross-signing, faux serveur ./testing.rs étendu), puis le réglage de chiffrement et l'avertissement.
+      Validé 2026-12-27 : validator Sonnet (deux passes, dernier écart `refresh` corrigé), CI et E2E réel verts sur feat/0.10.0.
+  [x] Amendement 2026-12-26 (validation 0.10.0, B4) : test d'abord (`Scenario` « un envoi raté est retenté au démarrage suivant »), puis la republication.
+      Validé 2026-12-27 : validator Sonnet (deux passes, dernier écart `refresh` corrigé), CI et E2E réel verts sur feat/0.10.0.
   [x] Tâche A (découpage du 2026-10-18) : `MessageKind`, `SessionImport` (+ `Debug`), `build_content`, `MatrixClient`/`Inner`
     (champs requis par ./sync.sdd : drapeau atomique « sync démarré »), `connect`, `import_session`, tâche de
     persistance des rotations, `user_id` — tests unitaires d'abord (Scenario `build_content`, `SessionImport`,

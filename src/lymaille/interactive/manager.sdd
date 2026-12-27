@@ -103,7 +103,8 @@ Exposes:
   `SessionManager::{new, open, send, subscribe, cancel, resume, close, list}`, `ManagerDeps`, `SessionHandle`
 
 Tasks:
-  [ ] Amendement 2026-12-26 : tests d'abord (les deux `Scenario` d'agent personnel), puis l'appel à `allows_agent` ; après ../host.sdd.
+  [x] Amendement 2026-12-26 : tests d'abord (les deux `Scenario` d'agent personnel), puis l'appel à `allows_agent` ; après ../host.sdd.
+      Validé 2026-12-27 : validator Sonnet (deux passes, dernier écart `refresh` corrigé), CI et E2E réel verts sur feat/0.10.0.
   [x] Littéraux `AssembleDeps` (L1, modules amont, 2026-12-06, voir la tâche « Modules amont » de ./assemble.sdd) : dans les tests de ./manager.rs, chaque littéral `AssembleDeps { … }` gagne `upstream: Arc::default()` — mécanique, aucun comportement ne change ; après ./assemble.sdd (champ ajouté), même lot, branche `feat/upstream`.
     Validé 2026-12-06 (synthèse validator PASS, aucun écart bloquant : fmt ; tests `lymaille::` sur `complet` (624 passés) et `vanyline` (607) ; clippy `--all-targets -D warnings` rc 0 sur `complet`, `vanyline`, `defaut`, `socle`, `lymaille` seule et chaque sous-feature seule ; `cargo doc` sans erreur dans les fichiers touchés ; `specdd lint` 0 erreur ; aucun `dead_code`). Un littéral par `upstream: Arc::default()`, aucun autre changement ; `grep -rn 'AssembleDeps {' src tests` ne laisse aucun littéral sans le champ.
   [x] Réalignement R10 (DSD `DEC-24, DEC-28`, 2026-11-03) : Après R9 : ouverture `(contexte, agent optionnel)`, contexte persisté et immuable, erreur typée pour un agent hors ensemble, droit d'ouvrir une session

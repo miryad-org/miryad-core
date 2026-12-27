@@ -48,7 +48,8 @@ Depends on:
   ./resolve.sdd, ./scripted/service.sdd, ./error.sdd, /src/auth, /src/users, @axum, @async_trait
 
 Tasks:
-  [ ] Issue #156 : tests d'abord (un par `Scenario`, SQLite mémoire, exécuteur factice, requêtes HTTP sur le routeur), puis ./routes.rs, `execute_in`
+  [x] Issue #156 : tests d'abord (un par `Scenario`, SQLite mémoire, exécuteur factice, requêtes HTTP sur le routeur), puis ./routes.rs, `execute_in`
+      Validé 2026-12-27 : validator Sonnet (deux passes), CI et E2E réel verts sur feat/0.10.0.
     (./scripted/service.sdd), les deux variantes d'erreur (./error.sdd), la déclaration (./mod.sdd) et l'export TypeScript.
 
 Scenario: une application sans écran de domaine
