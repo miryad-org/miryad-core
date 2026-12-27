@@ -1,5 +1,5 @@
-use super::{Migration, TABLE_PREFIX, migrations, user_context_types_migrations};
-use sea_orm::{ConnectionTrait, Database, DatabaseConnection};
+use super::{Migration, TABLE_PREFIX, images_migrations, migrations, user_context_types_migrations};
+use sea_orm::{ConnectionTrait, Database, DatabaseConnection, DbBackend, Statement, Value};
 use sea_orm_migration::prelude::*;
 
 /// Les huit tables du `Must` du lot 1, suffixe + colonnes déclarées, dans l'ordre de `up`. Les
@@ -1428,5 +1428,143 @@ async fn user_context_types_down_supprime_sa_table() {
             .await
             .expect("has_index probe succeeds"),
         "l'index {USER_CONTEXT_TYPES_INDEX} n'existe plus avec sa table"
+    );
+}
+
+/// Dispatch de la fonction dédiée `images_migrations()` (tâche 0.11.0 images, amendement du
+/// 2026-12-28) — même motif effectif que [`lot2`], pour que les rejeux `up`/`down` émettent
+/// réellement leur DDL. Appelable avant implémentation : l'assertion de longueur échoue sur
+/// l'entrée manquante — comportement absent, pas erreur de construction.
+fn images() -> Box<dyn MigrationTrait> {
+    let entries = images_migrations();
+    assert_eq!(
+        entries.len(),
+        1,
+        "la fonction dédiée rend l'entrée de la table des images"
+    );
+    entries
+        .into_iter()
+        .next()
+        .expect("la liste dédiée n'est jamais vide")
+}
+
+/// Design de la tâche images (`src/lymaille/migration.sdd`, `Must` « 0.11.0 images ») :
+/// `migrations()` du module reste les **cinq** entrées assemblées en milieu de chaîne centrale —
+/// la migration des images n'y figure pas (sinon l'ordre chronologique de la chaîne centrale
+/// serait rompu : elle est postérieure à toutes, comme [`user_context_types`]).
+#[test]
+fn la_migration_des_images_n_est_pas_dans_migrations() {
+    assert!(
+        !migrations()
+            .iter()
+            .any(|entree| entree.name() == "m20261228_000001_lymaille_images"),
+        "migrations() du module reste les cinq entrées du `Must` (lot 1, lot 2, provenance #73, \
+         journal #81, provenance des toolsets 0.4.0)"
+    );
+}
+
+/// Colonnes de `miryad_lymaille_images` (`Must` de `../migration.sdd`, « 0.11.0 images ») :
+/// `id`, `session_id`, `media_type`, `bytes` binaire, `created_at`.
+const IMAGES_COLUMNS: [&str; 5] = ["id", "session_id", "media_type", "bytes", "created_at"];
+
+/// L'index sur `session_id` — sondé comme les autres par `has_index`.
+const IMAGES_INDEX: &str = "idx_miryad_lymaille_images_session";
+
+/// Scenario (tâche 0.11.0 images, `Must` de `../migration.sdd`) : « up crée la table des
+/// images » — `has_table`/`has_column`/`has_index` sur la table, les cinq colonnes du contrat et
+/// l'index sur `session_id` ; le type déclaré de `bytes` est binaire (le backend SQLite rend
+/// `ColumnDef::binary()` en `blob`). Le rejeu du `up` est idempotent (`if_not_exists`, règle du
+/// `Must` parent).
+#[tokio::test]
+async fn images_up_cree_sa_table_et_son_index() {
+    let db = fresh_db().await;
+    let manager = SchemaManager::new(&db);
+    images()
+        .up(&manager)
+        .await
+        .expect("le up retourne Ok(()) sur une base vide");
+    let name = table("images");
+    assert!(
+        manager
+            .has_table(name.as_str())
+            .await
+            .expect("has_table probe succeeds"),
+        "la table {name} existe après up"
+    );
+    for colonne in IMAGES_COLUMNS {
+        assert!(
+            manager
+                .has_column(name.as_str(), colonne)
+                .await
+                .expect("has_column probe succeeds"),
+            "la table {name} porte la colonne {colonne}"
+        );
+    }
+    // Le type déclaré de `bytes` est binaire : la sonde lit la déclaration rendue par le schéma.
+    let rows = db
+        .query_all_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            format!("SELECT type FROM pragma_table_info('{name}') WHERE name = 'bytes'"),
+            Vec::<Value>::new(),
+        ))
+        .await
+        .expect("pragma_table_info succeeds");
+    let type_bytes = rows
+        .first()
+        .and_then(|row| row.try_get::<String>("", "type").ok())
+        .unwrap_or_default();
+    assert!(
+        type_bytes.to_ascii_lowercase().contains("blob"),
+        "la colonne bytes est déclarée binaire (déclaration SQLite : {type_bytes})"
+    );
+    assert!(
+        manager
+            .has_index(name.as_str(), IMAGES_INDEX)
+            .await
+            .expect("has_index probe succeeds"),
+        "l'index sur session_id {IMAGES_INDEX} existe sur {name}"
+    );
+    images()
+        .up(&manager)
+        .await
+        .expect("le up rejoué retourne Ok(()) — if_not_exists sur la création");
+    assert!(
+        manager
+            .has_table(name.as_str())
+            .await
+            .expect("has_table probe succeeds"),
+        "{name} subsiste au rejeu du up (up idempotent)"
+    );
+}
+
+/// Scenario (tâche 0.11.0 images) : « down strict » — le `down` strict retire la table (et son
+/// index avec elle, les deux backends lient l'index à sa table), comme le `down` du journal
+/// d'événements.
+#[tokio::test]
+async fn images_down_supprime_sa_table() {
+    let db = fresh_db().await;
+    let manager = SchemaManager::new(&db);
+    images()
+        .up(&manager)
+        .await
+        .expect("le up pose la table");
+    images()
+        .down(&manager)
+        .await
+        .expect("le down retourne Ok(())");
+    let name = table("images");
+    assert!(
+        !manager
+            .has_table(name.as_str())
+            .await
+            .expect("has_table probe succeeds"),
+        "le down supprime {name}"
+    );
+    assert!(
+        !manager
+            .has_index(name.as_str(), IMAGES_INDEX)
+            .await
+            .expect("has_index probe succeeds"),
+        "l'index {IMAGES_INDEX} n'existe plus avec sa table"
     );
 }

@@ -34,6 +34,12 @@ pub mod pg_relay;
 /// Assemblage du moteur d'une session interactive (`src/lymaille/interactive/assemble.sdd`).
 pub mod assemble;
 
+/// Les octets des images des conversations — port `ImageStore` de `lymaille` sur la base de
+/// l'hôte (`src/lymaille/interactive/images.sdd`, amendement du 2026-12-28, tâche 0.11.0).
+/// Montage à l'assemblage (`./assemble.rs`) ; aucun ré-export à plat : la liste fermée du `Must`
+/// de ./mod.sdd ne le porte pas.
+pub(crate) mod images;
+
 // Ré-exports à plat — exactement la liste fermée du `Must` de ./mod.sdd (ordre des sous-modules
 // tels que déclarés ci-dessus). `event::export_typescript` est promis par ../mod.sdd (amendement
 // DEC-30) par son chemin, non à plat.

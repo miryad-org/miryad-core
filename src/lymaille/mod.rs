@@ -191,6 +191,7 @@ pub use migration::migrations;
 // la migration dédiée des types de contexte d'utilisateur — `mod migration` est privé, le ré-export
 // porte la fonction, enchaînée en toute fin de liste par `crate::migration::Migrator`
 // (`../migration/mod.rs`) et jamais par `migrations`, assemblée en milieu de chaîne.
+pub(crate) use migration::images_migrations;
 pub(crate) use migration::user_context_types_migrations;
 pub use reasoning::{DEFAULT_REASONING_CAP_CHARS, configure_reasoning};
 pub use script_runner::{ScriptLimits, ScriptRunner};

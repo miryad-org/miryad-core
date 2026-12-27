@@ -42,6 +42,16 @@ pub(crate) fn user_context_types_migrations() -> Vec<Box<dyn sea_orm_migration::
     vec![Box::new(m20261227_000001_lymaille_user_context_types::Migration)]
 }
 
+/// Septième migration du module — « Amendement du 2026-12-28 (tâche 0.11.0 images de
+/// `src/lymaille/migration.sdd`, `src/lymaille/interactive/images.sdd`) » : les octets des
+/// images des conversations (`miryad_lymaille_images`). Rendue **séparément** de [`migrations`],
+/// même motif que [`user_context_types_migrations`] : enchaînée en **toute fin de liste** par le
+/// `Migrator` central.
+#[must_use]
+pub(crate) fn images_migrations() -> Vec<Box<dyn sea_orm_migration::MigrationTrait>> {
+    vec![Box::new(m20261228_000001_lymaille_images::Migration)]
+}
+
 /// Première migration du module (lot 1) : pose les huit tables puis les index. Les tables
 /// internes `context_types` et `contexts` ne sont plus dans sa liste : exception du 2026-11-04
 /// (`/AGENTS.md`, feature jamais déployée), amendement en place autorisé, remplacées par les
@@ -1009,6 +1019,96 @@ mod m20261227_000001_lymaille_user_context_types {
                 .table(Alias::new(table_name("user_context_types")));
             index.col(Alias::new("owner_id"));
             index.col(Alias::new("name"));
+            manager.create_index(index.take()).await?;
+            Ok(())
+        }
+
+        /// Remontée stricte, non idempotent (règle de `src/migration/mod.sdd`) : `drop_table` sans
+        /// `if_exists` — la table tombe avec son index (les deux backends lient l'index à sa
+        /// table).
+        async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+            for spec in table_specs().iter().rev() {
+                manager
+                    .drop_table(
+                        Table::drop()
+                            .table(Alias::new(table_name(spec.suffix)))
+                            .to_owned(),
+                    )
+                    .await?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Septième migration du module — « Amendement du 2026-12-28 (tâche 0.11.0 images de
+/// `src/lymaille/migration.sdd`, `src/lymaille/interactive/images.sdd`) » : les octets des images
+/// jointes aux messages (`miryad_lymaille_images`). Rendue **séparément** de [`super::migrations`],
+/// assemblée en milieu de chaîne — enchaînée en **toute fin de liste** par le `Migrator` central
+/// (`crate::migration::Migrator`), après la migration des types de contexte personnels.
+mod m20261228_000001_lymaille_images {
+    use sea_orm_migration::prelude::*;
+
+    use super::{TableSpec, id, table_name, text, timestamp};
+
+    /// Nom de migration (`src/lymaille/migration.sdd`, tâche 0.11.0 images), explicite : le
+    /// `DeriveMigrationName` donnerait le stem du fichier parent (`migration`).
+    const NAME: &str = "m20261228_000001_lymaille_images";
+
+    /// Index sur `session_id` (`Must` : « index sur `session_id` ») — lecture par session, même
+    /// motif que `idx_miryad_lymaille_script_errors_session` du lot 2.
+    const SESSION_INDEX: &str = "idx_miryad_lymaille_images_session";
+
+    /// Septième migration du module, rendue par `super::images_migrations()`.
+    pub(crate) struct Migration;
+
+    /// La table unique de l'amendement : colonnes du contrat `Must` de
+    /// `src/lymaille/migration.sdd` — `id`, `session_id`, `media_type`, `bytes` binaire,
+    /// `created_at`. Aucune `FOREIGN KEY` (couplage lâche, comme les autres tables du module).
+    fn table_specs() -> Vec<TableSpec> {
+        vec![TableSpec {
+            suffix: "images",
+            columns: vec![
+                id(),
+                text("session_id"),
+                text("media_type"),
+                ColumnDef::new(Alias::new("bytes"))
+                    .binary()
+                    .not_null()
+                    .to_owned(),
+                timestamp("created_at"),
+            ],
+            primary_key: &[],
+        }]
+    }
+
+    impl MigrationName for Migration {
+        fn name(&self) -> &str {
+            NAME
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl MigrationTrait for Migration {
+        /// Création `IF NOT EXISTS` de la table et de son index : le rejeu ne fait rien
+        /// (règle du `Must` parent).
+        async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+            for spec in table_specs() {
+                let mut statement = Table::create();
+                statement
+                    .table(Alias::new(table_name(spec.suffix)))
+                    .if_not_exists();
+                for column in spec.columns {
+                    statement.col(column);
+                }
+                manager.create_table(statement.take()).await?;
+            }
+            let mut index = Index::create();
+            index
+                .if_not_exists()
+                .name(SESSION_INDEX)
+                .table(Alias::new(table_name("images")));
+            index.col(Alias::new("session_id"));
             manager.create_index(index.take()).await?;
             Ok(())
         }
