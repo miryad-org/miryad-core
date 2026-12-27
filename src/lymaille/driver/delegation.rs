@@ -657,7 +657,7 @@ mod tests {
         assert!(!driver.is_armed(), "le départ est neutre");
 
         let handle = registry
-            .start("worker", "tâche de test", &CancelHandle::new())
+            .start("worker", "tâche de test", &CancelHandle::new(), None)
             .expect("le run démarre");
         assert!(driver.is_armed(), "un run en cours arme le pilote");
 
@@ -690,7 +690,7 @@ mod tests {
             .add(Timer::deadline("t1", at(T0 + 60_000)))
             .expect("le minuteur s'ajoute");
         let _handle = registry
-            .start("worker", "tâche de test", &CancelHandle::new())
+            .start("worker", "tâche de test", &CancelHandle::new(), None)
             .expect("le run démarre");
 
         let values = driver.values();
@@ -1245,7 +1245,7 @@ mod tests {
             .add(Timer::deadline("t1", at(T0)))
             .expect("le minuteur s'ajoute");
         let handle = registry
-            .start("worker", "tâche de test", &CancelHandle::new())
+            .start("worker", "tâche de test", &CancelHandle::new(), None)
             .expect("le run démarre");
         let values = source.values();
         let handles = values
@@ -1524,7 +1524,7 @@ mod tests {
             .add(Timer::deadline("t1", at(T0 + 600_000)))
             .expect("le minuteur s'ajoute");
         let _handle = registry
-            .start("worker", "tâche de test", &CancelHandle::new())
+            .start("worker", "tâche de test", &CancelHandle::new(), None)
             .expect("le run démarre");
 
         let values = source.values();

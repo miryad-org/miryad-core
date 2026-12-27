@@ -510,7 +510,7 @@ mod tests {
             .add(Timer::deadline("t1", at(T0 + 60_000)))
             .expect("le minuteur s'ajoute");
         let _run = registry
-            .start("worker", "tâche de test", &CancelHandle::new())
+            .start("worker", "tâche de test", &CancelHandle::new(), None)
             .expect("le run démarre");
 
         let driver = DelegationDriver::new(deps).expect("un pilote neuf se construit");

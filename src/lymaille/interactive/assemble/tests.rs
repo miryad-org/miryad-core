@@ -2351,7 +2351,7 @@ async fn la_portee_de_tour_est_posée_puis_effacee() {
     // contexte résolu de la session.
     let registre = pilote.driver.registry();
     let handle = registre
-        .start("reviewer", "inspecter", &CancelHandle::new())
+        .start("reviewer", "inspecter", &CancelHandle::new(), None)
         .expect("le run démarre");
     let outcome = registre.wait(handle.run()).await.expect("le run se conclut");
     assert!(
@@ -2370,7 +2370,7 @@ async fn la_portee_de_tour_est_posée_puis_effacee() {
         "la portée effacée ne porte plus de jeton"
     );
     let handle = registre
-        .start("reviewer", "inspecter", &CancelHandle::new())
+        .start("reviewer", "inspecter", &CancelHandle::new(), None)
         .expect("le run démarre");
     let outcome = registre.wait(handle.run()).await.expect("le run se conclut");
     assert!(
@@ -3944,7 +3944,7 @@ async fn un_run_delegue_survient_quand_lhote_ajoute_un_nom_introuvable() {
     let lance = pilote
         .driver
         .registry()
-        .start("reviewer", "inspecter", &CancelHandle::new())
+        .start("reviewer", "inspecter", &CancelHandle::new(), None)
         .expect("le run délégué démarre");
     let outcome = pilote
         .driver
@@ -4021,7 +4021,7 @@ async fn un_run_delegue_sans_contexte_ne_recoit_aucun_ajout_de_lhote() {
     let lance = pilote
         .driver
         .registry()
-        .start("reviewer", "inspecter", &CancelHandle::new())
+        .start("reviewer", "inspecter", &CancelHandle::new(), None)
         .expect("le run délégué démarre");
     let outcome = pilote
         .driver
@@ -4100,7 +4100,7 @@ async fn un_sous_agent_restreint_a_un_toolset_ajoute_par_lhote_est_declare() {
     // Le run délégué voit le toolset : son pad l'appelle et se mène à son terme.
     let registre = pilote.driver.registry();
     let lance = registre
-        .start("reviewer", "inspecter", &CancelHandle::new())
+        .start("reviewer", "inspecter", &CancelHandle::new(), None)
         .expect("le run délégué démarre");
     let outcome = registre.wait(lance.run()).await.expect("le run se conclut");
     assert!(

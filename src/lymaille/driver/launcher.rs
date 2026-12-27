@@ -584,7 +584,7 @@ mod tests {
         ));
         let registry = registry(Arc::clone(&launcher), "sans-portee");
         let handle = registry
-            .start("G_sub", "inspecter", &CancelHandle::new())
+            .start("G_sub", "inspecter", &CancelHandle::new(), None)
             .expect("le run démarre");
         let outcome = registry.wait(handle.run()).await.expect("le run se conclut");
         assert!(
@@ -623,7 +623,7 @@ mod tests {
         ));
         let registry = registry(Arc::clone(&launcher), "droits");
         let handle = registry
-            .start("G_sub", "inspecter", &CancelHandle::new())
+            .start("G_sub", "inspecter", &CancelHandle::new(), None)
             .expect("le run démarre");
         let outcome = registry.wait(handle.run()).await.expect("le run se conclut");
         assert!(
@@ -674,7 +674,7 @@ mod tests {
         ));
         let registry = registry(Arc::clone(&launcher), "reserve");
         let handle = registry
-            .start("G_sub", "inspecter", &CancelHandle::new())
+            .start("G_sub", "inspecter", &CancelHandle::new(), None)
             .expect("le run démarre");
         let outcome = registry.wait(handle.run()).await.expect("le run se conclut");
         assert!(
@@ -711,7 +711,7 @@ mod tests {
         ));
         let registry = registry(Arc::clone(&launcher), "annulation");
         let handle = registry
-            .start("G_sub", "inspecter", &CancelHandle::new())
+            .start("G_sub", "inspecter", &CancelHandle::new(), None)
             .expect("le run démarre");
         // L'annulation passe par le registre : la `CancelHandle` de la requête (enfant de celle de
         // l'appelant) est celle que le lanceur passe au run — l'annulation du parent se propage
@@ -772,7 +772,7 @@ mod tests {
         let registry = registry(Arc::clone(&launcher), "jeton");
         // Run 1 : lancé portée posée — il garde sa copie du jeton.
         let handle_un = registry
-            .start("G_sub", "inspecter", &CancelHandle::new())
+            .start("G_sub", "inspecter", &CancelHandle::new(), None)
             .expect("le premier run démarre");
         // Attendre, sans polling, que le run 1 soit EN PLEIN RUN (arrivé à l'inférence, qu'une
         // porte retient) avant d'effacer : l'effacement tombe pendant le run, jamais avant son
@@ -792,7 +792,7 @@ mod tests {
         );
         // Un nouveau lancement après l'effacement échoue : le lanceur lit la portée vivante.
         let handle_deux = registry
-            .start("G_sub", "inspecter", &CancelHandle::new())
+            .start("G_sub", "inspecter", &CancelHandle::new(), None)
             .expect("le second run démarre");
         let outcome_deux = registry
             .wait(handle_deux.run())
@@ -873,7 +873,7 @@ mod tests {
         ));
         let registre = registry(Arc::clone(&lanceur), "requete-identifiant-x");
         let handle = registre
-            .start("G_sub", "inspecter", &CancelHandle::new())
+            .start("G_sub", "inspecter", &CancelHandle::new(), None)
             .expect("le run démarre");
         started.notified().await;
         // Retenu, le registre porte la session qu'il a dérivée : `<parent>-x-run-1` — l'identifiant
