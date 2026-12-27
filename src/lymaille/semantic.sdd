@@ -39,6 +39,7 @@ Must:
       (découpée aux blancs), sans tenir compte de la casse, `%`, `_` et `\` pris littéralement (échappement de /src/embedding/search.sdd) ;
     6. rendre d'abord les Memory de l'étape 5, au score `1.0`, ordonnées entre elles par leur rang vectoriel puis par `memory_id` pour celles que
       l'étape 2 n'a pas rendues, puis les autres résultats vectoriels à leur score ; sans doublon, `limit` au total.
+      Une requête par mots en échec échoue la recherche (`SEARCH_UNAVAILABLE`), sans rendre un résultat partiel.
   `SkillIndex::search(query, limit)` : vectoriser la requête, puis les textes des skills de l'index **absents du cache** ; le cache est global au
     processus, LRU de `SKILL_CACHE_MAX` entrées, clé (empreinte `sha256` du texte, modèle, dimension) ; rendre au plus `limit` couples
     `(score, nom)` par similarité cosinus décroissante, `score` dans `[0, 1]` comme ci-dessus. Fournisseur absent ou en panne :
