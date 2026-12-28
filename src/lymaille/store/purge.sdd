@@ -31,6 +31,8 @@ Must:
     4. rend le nombre de lignes supprimées par table ; idempotente (un second appel immédiat rend des zéros).
   L'heure `now` est **un paramètre** (jamais `Utc::now()` dans la fonction) : tests déterministes.
   **Amendement du 2026-11-14 (issue #81, DSD `DEC-31`)** : `PurgeReport` porte en plus `session_events: u64` et `purge_sessions` supprime aussi les événements du journal (./events.sdd) antérieurs au même `cutoff` (étape 3, dans sa propre requête) ; rétention propre au journal : `[?]` de ./events.sdd.
+  **Amendement 0.11.0 (images)** : `PurgeReport` porte en plus `session_images: u64` et `purge_sessions` supprime, avant les sessions, les lignes de
+    `miryad_lymaille_images` dont `session_id` désigne une session au `updated_at < cutoff`, en une requête (patron des Memory de session).
   Compiler sous `#[cfg(feature = "lymaille")]`.
   **Amendement du 2026-12-01 (DSD `miryad-core/memoire-semantique`, `FR-7`, `DEC-5`)** : `PurgeReport` porte en plus `session_memories: u64`.
     Entre les étapes 2 et 3, avant de supprimer les sessions, `purge_sessions` supprime les lignes de `miryad_lymaille_memories` de niveau `session`
@@ -50,6 +52,7 @@ Exposes:
   `purge_sessions`, `PurgeReport`, `DEFAULT_RETENTION`
 
 Tasks:
+  [ ] 0.11.0 images : la purge efface les images des sessions purgées ; test d'abord.
   [x] Tests d'abord (SQLite mémoire), puis ./purge.rs.
   [x] Issue #81 lot 3 — la purge couvre le journal d'événements (./events.sdd, DSD `DEC-31`) : `PurgeReport` gagne `session_events: u64` ; `purge_sessions` appelle `SeaEventLog::purge_before(cutoff)` avec le **même** seuil que les autres traces (chaque suppression dans sa
     Validé 2026-11-16 (batterie COMPLÈTE verte `BATTERY_FAIL=0`, 17 combinaisons tests + clippy, fmt, `cargo tree` ; relecture `spec-dd` + batterie tenue par le primary). `PurgeReport.session_events: u64` ; `purge_sessions` appelle `SeaEventLog::purge_before(cutoff)` au même seuil, dans sa propre requête (étape 3). Scenario « la purge supprime les événements anciens » verrouillé.

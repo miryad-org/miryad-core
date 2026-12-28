@@ -26,6 +26,8 @@ References:
   `lymaille::{ScratchpadEngine, EngineBuilder, assemble, TurnRunner, TurnConfig, config_registration, ConfigStores, ConfigEnv, InspectionSlot}`
 
 Must:
+  **Amendement 0.11.0 (images)** — `TurnConfig::with_image_store(SeaImageStore)` sur chaque session assemblée ; `AssembledSession` gagne
+  `check_images(&[ImageData])` et `run_turn_with_images(text, Vec<ImageData>)`, qui relaient le `TurnRunner` (./images.sdd).
   **Amendement 0.11.0 (délégation, `lymaille` `agent-sessions/delegation#FR-19`)** — les sous-agents candidats sont `delegation_subagents` de l'hôte quand il rend `Some`, sinon `delegable()` de la définition ; un nom illisible pour l'appelant n'est pas déclaré (avis fixe inchangé). Les `delegation_targets` de l'hôte sont lus à chaque tour et remis à la portée de tour du pilote avec, pour chaque cible, son contexte obtenu par `resolve_context` (cible dont le contexte n'est pas rendu : écartée). Un sous-agent est déclaré s'il est compatible avec le contexte de la session OU avec au moins un contexte de cible. Une panne de l'hôte fait échouer le tour, comme pour `context_toolsets`.
   **Amendement du 2026-12-03 (lot 7, DSD `memoire-semantique`)**, sous `embedding` : `AssembleDeps` gagne `pub embedding: Option<EmbeddingService>` (rupture du littéral, notée au CHANGELOG) ; il est passé à `MemoryEnv` et à `SessionSkills::into_tool` (../natives.sdd ou ../lymaille/natives.sdd).
   **Amendement du 2026-12-03 (lot 6 « assemblage », DSD `lymaille` `OI-17`, `OI-18`)** :
