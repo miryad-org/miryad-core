@@ -1104,7 +1104,8 @@ struct EngineParts {
     skills: SessionSkills,
     /// Contexte résolu du run : le gabarit du prompt système le lit (étape 9, amendement du 2026-12-03 (a)).
     contexte: ResolvedContext,
-    /// Avis des toolsets écartés à l'assemblage pour un skill réservé, qui ouvrent la tâche.
+    /// Avis des toolsets écartés (skill réservé, ou dépendance absente du registre en run
+    /// délégué — tâche 0.11.1), qui ouvrent la tâche.
     avis: Vec<String>,
 }
 
@@ -1114,7 +1115,11 @@ struct EngineParts {
 /// `Presentation`, puis moteur `ScratchpadEngine::builder(limits, presentation)` avec les modules
 /// natifs de la nature `Sub` — dont le `result_module(collector)`. Une panne d'assemblage d'un
 /// toolset est non retryable : le run ne commence pas (parité avec l'interactif écartée par cette
-/// spec, qui rend l'avis fatal — écart signalé au rapport).
+/// spec, qui rend l'avis fatal — écart signalé au rapport). Exception — run délégué (tâche 0.11.1) :
+/// un toolset dont une dépendance est absente du registre est retiré de la liste avant `assemble`,
+/// avec un avis « toolset omitted » nommant le toolset et le module ; le pas de workflow
+/// (`ContextSource::SubagentType`) reste fatal. `check_grants` (`prepare_run`, qui précède) reste
+/// un refus dans les deux cas : un module réservé n'est jamais omit.
 fn assemble_and_engine(
     host: &ModuleHost<'_>,
     definition: &AgentDefinition,
@@ -1125,12 +1130,24 @@ fn assemble_and_engine(
 ) -> Result<EngineParts, StepError> {
     // Un nom de dépendance absent du registre → échec non retryable nommant le module, avant
     // l'assemblage (`Must` étape 7, amendement DEC-32) — jamais le repli « toolset monté à
-    // moitié » de l'avis d'assemblage.
+    // moitié » de l'avis d'assemblage. Exception — run délégué (tâche 0.11.1) : le toolset est
+    // retiré de la liste avant `assemble`, avec un avis « toolset omitted » nommant le toolset et
+    // le module (un humain lit l'avis, comme en interactif) ; le pas de workflow reste fatal.
+    let omit_missing = matches!(request.context_source, ContextSource::Given(_));
+    let mut avis: Vec<String> = Vec::new();
+    let mut retained: Vec<Toolset> = Vec::with_capacity(toolsets.len());
     for toolset in toolsets {
-        for dependency in toolset.dependencies() {
-            if capabilities.get(dependency).is_none() {
-                return Err(permanent(format!("unknown module: {dependency}")));
-            }
+        match toolset
+            .dependencies()
+            .iter()
+            .find(|dependency| capabilities.get(dependency).is_none())
+        {
+            Some(dependency) if omit_missing => avis.push(format!(
+                "toolset omitted: {} (unknown module: {dependency})",
+                toolset.name()
+            )),
+            Some(dependency) => return Err(permanent(format!("unknown module: {dependency}"))),
+            None => retained.push(toolset.clone()),
         }
     }
     let limits = ScratchpadLimits::new();
@@ -1142,11 +1159,10 @@ fn assemble_and_engine(
             .resolve(std::iter::empty::<(String, String, Value)>())
             .map_err(from_toolsets)?,
     };
-    let assembled = assemble(toolsets, capabilities, &resolved_context, &limits);
+    let assembled = assemble(&retained, capabilities, &resolved_context, &limits);
     // Un toolset au skill réservé `rhai-pad` tombe seul : il rejoint les avis qui ouvrent la tâche
     // (amendement du 2026-12-01, (d)). Tout autre échec d'assemblage reste fatal en batch
     // (arbitrage du 2026-11-23).
-    let mut avis = Vec::new();
     for failure in assembled.failures() {
         if matches!(failure, ::lymaille::ToolsetsError::InvalidToolset { reason, .. } if *reason == SKILL_NAME_RESERVED)
         {
@@ -1156,7 +1172,7 @@ fn assemble_and_engine(
         }
     }
     // Les skills des seuls toolsets présentés, lus avant que la présentation ne parte au moteur.
-    let skills = SessionSkills::collect(toolsets, assembled.presentation(), resolved_context.clone());
+    let skills = SessionSkills::collect(&retained, assembled.presentation(), resolved_context.clone());
     // Le collecteur des valeurs soumises : celui de la requête de délégation quand il est donné
     // (amendement 2026-12-06, case 2/4 — `run_delegated` branche le collecteur de la requête au
     // lieu d'en construire un depuis le schéma), sinon construit ici depuis le schéma de sortie.
@@ -1190,7 +1206,7 @@ fn assemble_and_engine(
             .build()
             .map_err(|error| permanent(format!("agent run failed: {error}")))?,
     );
-    let toolset_versions: BTreeMap<String, String> = toolsets
+    let toolset_versions: BTreeMap<String, String> = retained
         .iter()
         .map(|toolset| (toolset.name().to_owned(), toolset.version().to_string()))
         .collect();
