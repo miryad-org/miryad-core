@@ -629,6 +629,12 @@ impl SessionManager {
             // `check_images` ne rend que `Run` (refus) ou `Store` (panne) — le `Run` devient
             // `InvalidDefinition`, toute autre erreur passe telle quelle.
             if let Err(error) = assembled.check_images(&images) {
+                // La portée de tour posée par l'assemblage (jeton et cibles) est close comme à
+                // la fin d'un tour, quelle qu'ait été l'issue des contrôles : aucun jeton ne
+                // reste dans la session (`Scenario` « un refus d'image ne laisse pas le jeton
+                // dans la session »).
+                #[cfg(feature = "workflow")]
+                refresh_pin(&inner, &session, &assembled);
                 drop(shared);
                 drop(permit);
                 return Err(match error {

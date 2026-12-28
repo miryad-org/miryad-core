@@ -5498,3 +5498,62 @@ async fn une_image_refusee_est_dite_a_l_appelant() {
         "aucun octet n'est range apres un refus"
     );
 }
+
+/// Scenario « un refus d'image ne laisse pas le jeton dans la session » (`./manager.sdd`,
+/// amendement 0.11.0) : l'assemblage d'un envoi d'images pose la portée de tour du pilote
+/// (jeton et cibles) ; quand `check_images` refuse, la portée est close comme à la fin d'un
+/// tour — aucun jeton ne reste posé.
+#[cfg(feature = "workflow")]
+#[tokio::test(flavor = "multi_thread")]
+async fn un_refus_image_ne_laisse_pas_le_jeton_dans_la_session() {
+    let db = test_db().await;
+    setup_work_delegation(&db).await;
+    let table = table_pilotes_avec(db.clone(), DelegationLimits::default());
+    let provider = Arc::new(ScriptedProvider::new(vec![Ok(final_text("jamais rendu"))]));
+    let deps = deps_delegation(
+        db.clone(),
+        Arc::new(ScriptFactory(Arc::clone(&provider))),
+        Arc::new(SystemClock::new()),
+        TurnGate::new(),
+        Some(Arc::clone(&table)),
+        Limits::default(),
+    );
+    let manager = SessionManager::new(deps);
+    let handle = manager
+        .open("alice", "c1", None)
+        .await
+        .expect("la session s'ouvre sur le contexte de type work");
+    let erreur = manager
+        .send_with_images(
+            "alice",
+            &handle.id,
+            "regarde".to_owned(),
+            Some(Zeroizing::new("JETON-REFUS-IMAGE".to_owned())),
+            vec![image_png()],
+        )
+        .await
+        .expect_err("le refus d'image sort a l'appelant");
+    assert!(
+        matches!(
+            &erreur,
+            crate::lymaille::error::LymailleError::InvalidDefinition(texte)
+                if texte == "the model profile does not declare vision"
+        ),
+        "le refus porte l'identifiant fixe du refus : {erreur:?}"
+    );
+    // La portée de tour posée par l'assemblage est close : aucun jeton ne reste posé, comme à
+    // la fin d'un tour.
+    let pilote = table.get(&handle.id).expect("le pilote est dans la table");
+    assert!(
+        !pilote.scope.is_set(),
+        "la portee de tour est close apres un refus d'image"
+    );
+    assert!(
+        !pilote.scope.token_pose(),
+        "aucun jeton ne reste pose dans la session apres un refus d'image"
+    );
+    assert!(
+        provider.requests().is_empty(),
+        "le fournisseur n'a jamais ete appele"
+    );
+}
