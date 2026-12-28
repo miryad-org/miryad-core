@@ -653,3 +653,4 @@ Scenario: la liste de l'hôte remplace celle de la définition
   Given un agent dont la définition autorise `a`, un hôte qui rend `b`, puis une liste vide
   When un tour est lancé
   Then `b` seul est déclaré ; avec la liste vide, le module `delegate` n'existe pas
+  And avec `b`, `delegate::agents()` ne rend que `b`, `delegate::start("b", …)` lance un run et `start("a", …)` est refusé

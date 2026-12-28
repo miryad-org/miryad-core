@@ -388,3 +388,13 @@ Scenario: une image refusée est dite à l'appelant
   Given une session dont le profil ne voit pas
   When un message avec image est envoyé
   Then l'envoi est refusé avec l'identifiant du refus, et aucun tour n'a commencé
+
+Scenario: un refus d'image ne laisse pas le jeton dans la session
+  Given un envoi avec image et jeton, refusé par les contrôles
+  Then la portée du tour est close : aucun jeton ne reste posé, comme à la fin d'un tour
+
+Scenario: une panne d'assemblage d'un envoi avec image ne sort pas vers le client
+  Given un envoi avec image dont l'assemblage échoue en `InvalidDefinition`
+  When il passe par la route des messages
+  Then la réponse est celle de `send` pour cette erreur, sans son détail ; seul un refus des contrôles d'image porte son identifiant
+

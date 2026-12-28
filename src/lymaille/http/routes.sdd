@@ -19,7 +19,7 @@ References:
   ../../rest/error.sdd — @RestError ; /dsd/miryad-core/lymaille.md — `FR-12`, `DEC-25`, `AC-16`
 
 Must:
-  **Amendement 0.11.0 (images)** — le corps d'un message accepte `images` (facultatif) : `[{ "mediaType": "image/png" | "image/jpeg" | "image/webp", "data": base64 }]`. Le plafond du corps de CETTE route passe à 32 Mio ; le texte reste à 32 Ko. Base64 ou type invalides : `422` à texte fixe. Un refus de `lymaille` : `422` portant son identifiant. Le type TypeScript du corps est exporté avec le champ.
+  **Amendement 0.11.0 (images)** — le corps d'un message accepte `images` (facultatif) : `[{ "mediaType": "image/png" | "image/jpeg" | "image/webp", "data": base64 }]`. Le plafond du corps de CETTE route passe à 32 Mio ; le texte reste à 32 Ko. Base64 ou type invalides : `422` à texte fixe. Un refus des contrôles d'image de `lymaille` : `422` portant son identifiant ; toute autre erreur, assemblage compris, sort à texte fixe. Le type TypeScript du corps est exporté avec le champ.
   `POST /conversations` : corps `{ "context": "…", "agent": "…" }` — `context` obligatoire (nom de contexte : `G_…`, privé ou `H_…`), `agent`
     optionnel (sinon l'agent par défaut du type du contexte, `../interactive/manager.sdd`) → `201` `{ "id", "kind", "agent_id", "context" }`
     (`SessionHandle`, nature résolue par le type — DEC-28) ; corps sans `context` ou avec un champ inconnu → `422` ; les erreurs d'ouverture
