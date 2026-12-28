@@ -9,7 +9,6 @@ Images dans les conversations, sous-agents réglés par l'hôte, types de contex
 
 ### Ruptures
 
-- **Types de contexte** : un contexte personnel désigne un type privé par son nom seul, ou un type du catalogue par son nom préfixé `G_`. Un contexte qui désignait un type du catalogue par son nom seul, sans `G_`, ne s'ouvre plus. Un type privé ne donne aucun droit de script.
 - **`PurgeReport`** gagne `session_images` (structure littérale à compléter).
 - **`lymaille`** 0.8.0.
 
@@ -19,6 +18,10 @@ Images dans les conversations, sous-agents réglés par l'hôte, types de contex
 - **Délégation** : l'hôte fournit la liste des sous-agents et les cibles désignables ; un sous-agent peut travailler sur une cible désignée.
 - **Types de contexte privés** : chacun crée les siens.
 - **Mémoire** : recherche mixte, les mots exacts passent devant le sens ; les mots de moins de trois lettres ne déclenchent pas seuls la recherche par mots.
+
+### Corrections
+
+- **Types de contexte** : un type du catalogue se désigne par `G_<nom>`, le nom seul désigne un type privé, comme prévu à la conception. Un contexte personnel qui désignait un type du catalogue par son nom seul ne s'ouvre plus : écrire `G_<nom>`. Un type privé ne donne aucun droit de script.
 
 ## [0.10.0] — 2026-12-27
 

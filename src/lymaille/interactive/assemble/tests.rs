@@ -18,10 +18,12 @@ use crate::users::membership::sync_group_memberships;
 use crate::users::resolve_user;
 #[cfg(feature = "workflow")]
 use crate::workflow::subagent_step::{SubagentDeps, SubagentStep};
+#[cfg(feature = "workflow")]
+use ::lymaille::RunOutcome;
 use ::lymaille::rhai_pad_definition;
 use ::lymaille::{
-    AgentKind, ContextLevel, ModelProfile, ProviderLevel, Redactor, RunEnv, RunOutcome, RunStatus,
-    ScriptedProvider, ToolsetContext,
+    AgentKind, ContextLevel, ModelProfile, ProviderLevel, Redactor, RunEnv, RunStatus, ScriptedProvider,
+    ToolsetContext,
 };
 use ::lymaille::{BoundaryKind, ManualClock, Presentation, Skill, ToolCall, builtin_rhai_pad_skill};
 use ::lymaille::{ImageData, ImageMediaType};
