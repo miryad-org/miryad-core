@@ -3,6 +3,12 @@
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/). L'API reste
 instable avant `1.0` : un changement de version mineure peut être cassant.
 
+## [0.11.1] — 2026-12-28
+
+### Corrections
+
+- **Sous-agents délégués** : un toolset dont un module n'existe pas dans le sous-agent (`delegate`, module d'hôte) est omis avec un avis en tête de tâche, au lieu de faire échouer le lancement. Le pas de workflow reste strict.
+
 ## [0.11.0] — 2026-12-28
 
 Images dans les conversations, sous-agents réglés par l'hôte, types de contexte privés, recherche mixte des mémoires.
