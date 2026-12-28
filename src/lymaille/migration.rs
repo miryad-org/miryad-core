@@ -1049,7 +1049,7 @@ mod m20261227_000001_lymaille_user_context_types {
 mod m20261228_000001_lymaille_images {
     use sea_orm_migration::prelude::*;
 
-    use super::{TableSpec, id, table_name, text, timestamp};
+    use super::{TableSpec, table_name, text, timestamp};
 
     /// Nom de migration (`src/lymaille/migration.sdd`, tâche 0.11.0 images), explicite : le
     /// `DeriveMigrationName` donnerait le stem du fichier parent (`migration`).
@@ -1062,9 +1062,22 @@ mod m20261228_000001_lymaille_images {
     /// Septième migration du module, rendue par `super::images_migrations()`.
     pub(crate) struct Migration;
 
+    /// Colonne `id` **TEXT clé primaire** (`Must` de `src/lymaille/migration.sdd`, « 0.11.0
+    /// images », amendement du 2026-12-28) : l'identifiant est un uuid v4 généré par le port
+    /// (`../interactive/images.sdd`), jamais un entier auto-incrémenté — d'où une colonne dédiée
+    /// plutôt que le [`super::id`] INTEGER des autres tables du module.
+    fn id() -> ColumnDef {
+        ColumnDef::new(Alias::new("id"))
+            .text()
+            .not_null()
+            .primary_key()
+            .to_owned()
+    }
+
     /// La table unique de l'amendement : colonnes du contrat `Must` de
-    /// `src/lymaille/migration.sdd` — `id`, `session_id`, `media_type`, `bytes` binaire,
-    /// `created_at`. Aucune `FOREIGN KEY` (couplage lâche, comme les autres tables du module).
+    /// `src/lymaille/migration.sdd` — `id` TEXT clé primaire (uuid v4), `session_id`,
+    /// `media_type`, `bytes` binaire, `created_at`. Aucune `FOREIGN KEY` (couplage lâche, comme
+    /// les autres tables du module).
     fn table_specs() -> Vec<TableSpec> {
         vec![TableSpec {
             suffix: "images",

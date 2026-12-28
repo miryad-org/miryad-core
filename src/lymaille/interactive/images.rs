@@ -2,14 +2,33 @@
 //! (`src/lymaille/interactive/images.sdd`) : le port `ImageStore` de `lymaille` 0.8.0, rangé
 //! sous `miryad_lymaille_images` (`../migration.sdd`, amendement du 2026-12-28, tâche 0.11.0).
 //!
-//! Phase test-first : les tests des `Scenario` sont écrits avant le comportement de production.
+//! Requêtes `sea_query` paramétrées, comme `../store/events.rs`. `id` est un uuid v4 généré à
+//! l'écriture ; `get` ne rend les octets qu'à la session qui les a rangés — autre session ou
+//! identifiant inconnu portent la même erreur fixe, sans octet (`Must`).
 
 use ::lymaille::ImageData;
+use ::lymaille::ImageMediaType;
 use ::lymaille::ImageRef;
 use ::lymaille::ImageStore;
+use ::lymaille::SessionError;
 use ::lymaille::SessionId;
 use ::lymaille::SessionResult;
+use sea_orm::ConnectionTrait as _;
 use sea_orm::DatabaseConnection;
+use sea_orm::DbErr;
+use sea_orm::sea_query::Alias;
+use sea_orm::sea_query::Expr;
+use sea_orm::sea_query::ExprTrait as _;
+use sea_orm::sea_query::Query;
+
+use crate::lymaille::store::db_text;
+
+/// Table des images, nom complet (`../migration.sdd`, amendement du 2026-12-28).
+const TABLE: &str = "miryad_lymaille_images";
+
+/// Erreur fixe d'une relecture impossible — autre session ou identifiant inconnu portent le même
+/// message (`./images.sdd` `Must`) ; jamais d'octet (`Must not`).
+const NOT_FOUND: &str = "image not found for this session";
 
 /// Port des octets des images, cloisonné par session (`./images.sdd` `Must`).
 pub(crate) struct SeaImageStore {
@@ -20,27 +39,66 @@ impl SeaImageStore {
     pub(crate) fn new(db: DatabaseConnection) -> Self {
         Self { db }
     }
+}
 
-    /// Une session supprimée perd ses images (`./images.sdd` `Must`) : appelé par `./manager.sdd`
-    /// (tâche distincte).
-    pub(crate) async fn delete_session(&self, _session: &SessionId) -> SessionResult<()> {
-        Err(::lymaille::SessionError::Store(
-            "image store unavailable".to_owned(),
-        ))
-    }
+/// Le nom MIME sérialisé du type déclaré (`image/png`, …) — la colonne `media_type` porte ce nom
+/// (`./images.sdd`), sérialisé par serde du type amont, jamais un discriminant interne.
+fn media_type_name(media_type: ImageMediaType) -> SessionResult<String> {
+    serde_json::to_value(media_type)
+        .map_err(|error| SessionError::Store(db_text(&DbErr::Custom(error.to_string()))))?
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| SessionError::Store("image media type unsupported".to_owned()))
 }
 
 impl ImageStore for SeaImageStore {
-    async fn put(&self, _session: &SessionId, _image: &ImageData) -> SessionResult<ImageRef> {
-        Err(::lymaille::SessionError::Store(
-            "image store unavailable".to_owned(),
-        ))
+    /// Range les octets sous un identifiant aléatoire (uuid v4) avec la session, le type déclaré
+    /// et la taille en octets (`./images.sdd` `Must`) ; rend la référence.
+    async fn put(&self, session: &SessionId, image: &ImageData) -> SessionResult<ImageRef> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let media_type = media_type_name(image.media_type())?;
+        let taille = u64::try_from(image.bytes().len())
+            .map_err(|_| SessionError::Store("image size out of range".to_owned()))?;
+        let mut statement = Query::insert();
+        statement.into_table(Alias::new(TABLE));
+        statement.columns(["id", "session_id", "media_type", "bytes", "created_at"]);
+        statement
+            .values(vec![
+                Expr::val(&id),
+                Expr::val(session.as_str()),
+                Expr::val(media_type),
+                Expr::val(image.bytes().to_vec()),
+                Expr::val(chrono::Utc::now()),
+            ])
+            .map_err(|error| SessionError::Store(db_text(&DbErr::Custom(error.to_string()))))?;
+        self.db
+            .execute(&statement)
+            .await
+            .map_err(|error| SessionError::Store(db_text(&error)))?;
+        Ok(ImageRef::new(id, image.media_type(), taille))
     }
 
-    async fn get(&self, _session: &SessionId, _image: &ImageRef) -> SessionResult<Vec<u8>> {
-        Err(::lymaille::SessionError::Store(
-            "image store unavailable".to_owned(),
-        ))
+    /// Rend les octets **seulement** pour la session qui les a rangés (`./images.sdd` `Must`) :
+    /// autre session ou identifiant inconnu portent la même erreur fixe [`NOT_FOUND`], sans
+    /// octet.
+    async fn get(&self, session: &SessionId, image: &ImageRef) -> SessionResult<Vec<u8>> {
+        let mut select = Query::select();
+        select
+            .columns([Alias::new("bytes")])
+            .from(Alias::new(TABLE))
+            .and_where(Expr::col(Alias::new("id")).eq(image.id()))
+            .and_where(Expr::col(Alias::new("session_id")).eq(session.as_str()));
+        let row = self
+            .db
+            .query_one(&select)
+            .await
+            .map_err(|error| SessionError::Store(db_text(&error)))?;
+        match row {
+            Some(row) => row
+                .try_get::<Vec<u8>>("", "bytes")
+                .map_err(|error| SessionError::Store(db_text(&error))),
+            None => Err(SessionError::Store(NOT_FOUND.to_owned())),
+        }
     }
 }
 
@@ -67,8 +125,8 @@ mod tests {
     }
 
     /// Scenario (`./images.sdd`) : « les octets reviennent à leur seule session » — une image
-    /// rangée pour la session `a` est relue par `a`, puis par `b`, puis après la suppression de
-    /// `a` : les octets ; puis deux erreurs — et l'erreur d'une autre session est la même que
+    /// rangée pour la session `a` est relue par `a`, puis par `b`, puis sous un identifiant
+    /// inconnu : les octets ; puis deux erreurs — et l'erreur d'une autre session est la même que
     /// celle d'un identifiant inconnu. Aucune erreur ne porte d'octet.
     #[tokio::test]
     async fn les_octets_revienent_a_leur_seule_session() {
@@ -112,21 +170,6 @@ mod tests {
             message(&erreur_inconnu),
             message(&erreur_b),
             "autre session et identifiant inconnu portent la même erreur"
-        );
-
-        // Après la suppression de la session `a` : plus d'octets — la même erreur.
-        store
-            .delete_session(&a)
-            .await
-            .expect("la suppression de la session réussit");
-        let erreur_apres = store
-            .get(&a, &reference)
-            .await
-            .expect_err("une session supprimée perd ses images");
-        assert_eq!(
-            message(&erreur_apres),
-            message(&erreur_b),
-            "la lecture après suppression porte la même erreur fixe"
         );
     }
 

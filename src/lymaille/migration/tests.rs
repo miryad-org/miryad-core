@@ -1537,6 +1537,42 @@ async fn images_up_cree_sa_table_et_son_index() {
     );
 }
 
+/// `Must` (`../migration.sdd`, « 0.11.0 images », amendement du 2026-12-28) : l'`id` de
+/// `miryad_lymaille_images` est une **clé primaire TEXT** (uuid v4 généré par le port,
+/// `../interactive/images.sdd`), pas un entier auto-incrémenté. Sonde sur `pragma_table_info` :
+/// le type déclaré est `TEXT` et la colonne porte le rang de clé primaire.
+#[tokio::test]
+async fn l_id_des_images_est_text_cle_primaire() {
+    let db = fresh_db().await;
+    let manager = SchemaManager::new(&db);
+    images().up(&manager).await.expect("le up pose la table");
+    let name = table("images");
+    let rows = db
+        .query_all_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            format!("SELECT type, pk FROM pragma_table_info('{name}') WHERE name = 'id'"),
+            Vec::<Value>::new(),
+        ))
+        .await
+        .expect("pragma_table_info succeeds");
+    let row = rows.first().expect("la colonne id de la table des images existe");
+    let type_id = row
+        .try_get::<String>("", "type")
+        .expect("le type déclaré se lit en texte");
+    assert_eq!(
+        type_id.to_ascii_uppercase(),
+        "TEXT",
+        "l'id des images est déclaré TEXT (uuid v4), pas un entier auto-incrémenté"
+    );
+    let pk = row
+        .try_get::<i64>("", "pk")
+        .expect("le rang de clé primaire se lit");
+    assert_eq!(
+        pk, 1,
+        "l'id des images est la clé primaire de {name} (rang 1 dans pragma_table_info)"
+    );
+}
+
 /// Scenario (tâche 0.11.0 images) : « down strict » — le `down` strict retire la table (et son
 /// index avec elle, les deux backends lient l'index à sa table), comme le `down` du journal
 /// d'événements.
