@@ -7,7 +7,7 @@ instable avant `1.0` : un changement de version mineure peut être cassant.
 
 ### Corrections
 
-- **Sous-agents délégués** : un toolset dont un module n'existe pas dans le sous-agent (`delegate`, module d'hôte) est omis avec un avis en tête de tâche, au lieu de faire échouer le lancement. Le pas de workflow reste strict.
+- **Sous-agents délégués** : un toolset dont un module n'existe pas dans le sous-agent (`delegate`, module d'hôte) est omis avec un avis en tête de tâche, au lieu de faire échouer le lancement ; de même pour un rôle MCP retiré faute de jeton ou un module amont non configuré. Les droits ne changent pas. Le pas de workflow reste strict.
 
 ## [0.11.0] — 2026-12-28
 
