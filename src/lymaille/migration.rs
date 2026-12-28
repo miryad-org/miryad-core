@@ -1072,10 +1072,7 @@ mod m20261228_000001_lymaille_images {
                 id(),
                 text("session_id"),
                 text("media_type"),
-                ColumnDef::new(Alias::new("bytes"))
-                    .binary()
-                    .not_null()
-                    .to_owned(),
+                ColumnDef::new(Alias::new("bytes")).binary().not_null().to_owned(),
                 timestamp("created_at"),
             ],
             primary_key: &[],

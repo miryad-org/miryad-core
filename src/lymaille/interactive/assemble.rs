@@ -737,7 +737,7 @@ async fn assemble_with(
     // (`deps.delegation` = `None`), session `Config` ou sous-agent : rien, le comportement reste
     // celui de l'avant-lot. Les avis du pilote rejoignent ceux de l'assemblage.
     #[cfg(feature = "workflow")]
-    let (delegation_entry, delegation_notices) =
+    let (delegation_entry, delegation_notices, delegation_cibles, delegation_candidats) =
         session_delegation(deps, caller, kind, session, &resolved, &scope).await?;
     // Lot 9, run G-b (case G3, `Must` (c)) et run W (case W2, `Must` (c2)) : les modules
     // `delegate`, `todo` et `watch` entrent dans le registre brut avant `assemble(...)`, leurs
@@ -753,6 +753,7 @@ async fn assemble_with(
         delegation_entry.as_deref(),
         &cancel,
         token.as_ref(),
+        &delegation_candidats,
     )
     .await?;
     // Étapes 4 bis, 4 ter et 5 (jusqu'au montage des rôles) : droit sur les dépendances, registre
@@ -928,13 +929,15 @@ async fn assemble_with(
         runner.with_native_tool(inspection).map_err(from_session)?;
     }
     // Lot 9, run G-b (case G4, `Must` (d)) : la portée de tour du pilote porte le contexte stocké
-    // et un clone du jeton du tour ; la pompe suit les rôles montés à ce tour (remplacement,
-    // `DEC-8` (d)) ; la boîte du pilote est donnée au coureur. Sans pilote, rien ne change.
+    // et un clone du jeton du tour ; amendement 0.11.0 : elle porte aussi les cibles de
+    // délégation relues de l'hôte à ce tour. La pompe suit les rôles montés à ce tour
+    // (remplacement, `DEC-8` (d)) ; la boîte du pilote est donnée au coureur. Sans pilote, rien
+    // ne change.
     #[cfg(feature = "workflow")]
     if let Some(entry) = delegation_entry.as_ref() {
         entry
             .scope
-            .set(delegation_du_tour(&scope, token.as_ref(), BTreeMap::new()));
+            .set(delegation_du_tour(&scope, token.as_ref(), delegation_cibles));
         entry.pump.set_sources(sources);
         runner.with_inbox(entry.driver.inbox());
     }
@@ -1499,6 +1502,13 @@ async fn gather_capabilities(
     #[cfg(feature = "workflow")]
     if delegation_active && !registry_names.contains(&"watch") {
         registry_names.push("watch");
+    }
+    // Amendement 0.11.0 (`agent-sessions/delegation#FR-19`) : même motif pour `delegate` — la
+    // liste de candidats vide de ce tour ne monte pas le module (`Must` (c) du lot 9 inchangé),
+    // mais son nom reste pris dès qu'un pilote existe.
+    #[cfg(feature = "workflow")]
+    if delegation_active && !registry_names.contains(&"delegate") {
+        registry_names.push("delegate");
     }
     let (mcp_modules, sources, mut notices) = mount_mcp_roles(
         deps,
@@ -2111,6 +2121,52 @@ impl EventSink for RestaurateurDeSession {
     }
 }
 
+/// Les lectures de délégation de l'hôte d'un tour (amendement 0.11.0, `agent-sessions/delegation#FR-19`) :
+/// la liste des sous-agents candidats (`LymailleHost::delegation_subagents` — `Some` remplace
+/// `delegable()` de la définition, une liste vide valant aucune délégation) et les cibles de
+/// délégation (`LymailleHost::delegation_targets`), chacune avec son contexte obtenu par
+/// `LymailleHost::resolve_context` — une cible dont le contexte n'est pas rendu (`Ok(None)`) est
+/// écartée. Les deux lectures ont lieu **à chaque tour** (l'assemblage est refait à chaque tour) et
+/// leur résultat est remis à la portée de tour du pilote (`delegation_du_tour`).
+///
+/// # Errors
+///
+/// [`LymailleError::Store`] (message fixe [`HOST_DELEGATION_FAILED`]) sur une panne de l'hôte —
+/// liste, cibles ou contexte d'une cible : comme [`HOST_TOOLSETS_FAILED`], jamais un échec ouvert
+/// ni un silence, et jamais le texte de l'hôte.
+#[cfg(feature = "workflow")]
+async fn host_delegation(
+    deps: &AssembleDeps,
+    caller: &CallerPrincipal,
+    scope: &Scope,
+) -> Result<(Option<Vec<String>>, BTreeMap<String, ToolsetContext>), LymailleError> {
+    let Some(host) = deps.host.as_ref() else {
+        return Ok((None, BTreeMap::new()));
+    };
+    let liste = host
+        .delegation_subagents(&scope.context_name, caller)
+        .await
+        .map_err(|_panne| LymailleError::Store(HOST_DELEGATION_FAILED.to_owned()))?;
+    let rendues = host
+        .delegation_targets(&scope.context_name, caller)
+        .await
+        .map_err(|_panne| LymailleError::Store(HOST_DELEGATION_FAILED.to_owned()))?;
+    let mut cibles = BTreeMap::new();
+    for (nom, identifiant) in rendues {
+        match host.resolve_context(&identifiant, caller).await {
+            Ok(Some(contexte)) => {
+                let _ = cibles.insert(nom, contexte);
+            }
+            // Cible dont le contexte n'est pas rendu : écartée (amendement 0.11.0).
+            Ok(None) => {}
+            Err(_panne) => {
+                return Err(LymailleError::Store(HOST_DELEGATION_FAILED.to_owned()));
+            }
+        }
+    }
+    Ok((liste, cibles))
+}
+
 /// Le pilote de la session (lot 9, `Must` (b), DSD `miryad-core/delegation-sessions` `DEC-8` (a)) :
 /// sous table, session `Work` et définition acceptée par `MainAgent::from_definition` (une session
 /// `Config` et un sous-agent n'en ont jamais, `CON-1`), le pilote est retrouvé dans la table
@@ -2123,12 +2179,25 @@ impl EventSink for RestaurateurDeSession {
 /// delegable » ne sont pas répétés. Sans table, le comportement reste celui de l'avant-lot :
 /// `(None, aucun avis)`.
 ///
+/// Amendement 0.11.0 (`agent-sessions/delegation#FR-19`) : dès qu'un pilote est possible, la liste
+/// des sous-agents candidats (`LymailleHost::delegation_subagents`) et les cibles de délégation
+/// (`LymailleHost::delegation_targets`, chacune avec son contexte résolu par
+/// `LymailleHost::resolve_context` — cible dont le contexte n'est pas rendu : écartée) sont relues
+/// de l'hôte **à chaque tour** ; une panne de l'hôte fait échouer le tour, un pilote existant ne
+/// dispense pas. La liste rendue remplace `delegable()` de la définition ; les cibles rejoignent la
+/// portée de tour du pilote. Le rendu porte en plus les candidats de ce tour (vide sans pilote) :
+/// une liste vide ne monte pas le module `delegate`.
+///
 /// # Errors
 ///
 /// [`LymailleError::InvalidDefinition`] pour un schéma déclaré invalide ou une définition
-/// incompatible — **pilote neuf seulement** ; [`LymailleError::Store`] sur panne de stockage ou
-/// verrou empoisonné, à message fixe.
+/// incompatible — **pilote neuf seulement** ; [`LymailleError::Store`] sur panne de stockage,
+/// verrou empoisonné ou panne de l'hôte sur la délégation ([`HOST_DELEGATION_FAILED`]), à message
+/// fixe.
 #[cfg(feature = "workflow")]
+#[allow(clippy::type_complexity)]
+// Spec `assemble.sdd` (amendement 0.11.0) : le pilote, ses avis, les cibles de la portée de tour
+// et la liste de candidats de ce tour — quatre valeurs d'un seul calcul.
 async fn session_delegation(
     deps: &AssembleDeps,
     caller: &CallerPrincipal,
@@ -2136,19 +2205,38 @@ async fn session_delegation(
     session: &SessionId,
     resolved: &Resolved,
     scope: &Scope,
-) -> Result<(Option<Arc<SessionDelegation>>, Vec<String>), LymailleError> {
+) -> Result<
+    (
+        Option<Arc<SessionDelegation>>,
+        Vec<String>,
+        BTreeMap<String, ToolsetContext>,
+        Vec<String>,
+    ),
+    LymailleError,
+> {
     let Some(table) = deps.delegation.as_ref() else {
-        return Ok((None, Vec::new()));
+        return Ok((None, Vec::new(), BTreeMap::new(), Vec::new()));
     };
     if kind == SessionKind::Config || ::lymaille::MainAgent::from_definition(&resolved.definition).is_none() {
-        return Ok((None, Vec::new()));
+        return Ok((None, Vec::new(), BTreeMap::new(), Vec::new()));
     }
+    // Amendement 0.11.0 : la liste et les cibles de l'hôte sont relues à chaque tour — une panne
+    // fait échouer le tour, comme `context_toolsets` (issue #116) ; le calcul des sous-agents
+    // déclarés vient après, et un pilote existant ne dispense pas de cette lecture.
+    let (hote_liste, cibles) = host_delegation(deps, caller, scope).await?;
+    // Les candidats de ce tour : la liste de l'hôte quand elle est rendue (`Some`, même vide),
+    // sinon `delegable()` de la définition — c'est elle que porte le module `delegate` (une liste
+    // vide ne le monte pas).
+    let candidats: Vec<String> = match &hote_liste {
+        Some(liste) => liste.clone(),
+        None => resolved.definition.delegable().to_vec(),
+    };
     // Registre figé (`Must` (h), amendement du 2026-12-07) : le pilote existant est rendu tel
     // quel — la mémoire du processus fait foi. Le calcul ci-dessous ne sert qu'à l'avis : son
     // échec ne fait pas échouer le tour (trace fixe), et ses avis « sub-agent not delegable » ne
     // sont pas répétés.
     if let Some(existant) = table.get(session) {
-        let avis = match declare_subagents(resolved, scope).await {
+        let avis = match declare_subagents(resolved, scope, hote_liste.as_deref(), &cibles).await {
             Ok((declares, _non_delegable)) => match empreinte_delegation(&declares) {
                 Ok(empreinte) if empreinte == existant.fingerprint => Vec::new(),
                 Ok(_autre) => vec![SUBAGENT_LIST_INCHANGED.to_owned()],
@@ -2162,11 +2250,11 @@ async fn session_delegation(
                 Vec::new()
             }
         };
-        return Ok((Some(existant), avis));
+        return Ok((Some(existant), avis, cibles, candidats));
     }
     // Pilote neuf : les erreurs échouent fermé (`Must` (b)) — jamais un pilote sans sous-agent
     // masquant une définition invalide.
-    let (declares, mut notices) = declare_subagents(resolved, scope).await?;
+    let (declares, mut notices) = declare_subagents(resolved, scope, hote_liste.as_deref(), &cibles).await?;
     let fingerprint = empreinte_delegation(&declares)?;
     let declares_names: BTreeSet<String> = declares.keys().cloned().collect();
     let scope_pilote = LauncherScope::default();
@@ -2256,7 +2344,7 @@ async fn session_delegation(
     if Arc::ptr_eq(&rendu, &neuf) {
         notices.extend(restoration);
     }
-    Ok((Some(rendu), notices))
+    Ok((Some(rendu), notices, cibles, candidats))
 }
 
 /// Avis fixe du registre d'un pilote existant non mis à jour (lot 9, run G-d, case G8, `Must` (h),
@@ -2433,7 +2521,9 @@ impl EventSink for WorkspaceSink {
 /// porte une tâche (amendement du 2026-12-07 (e2), case G10). Amendement du 2026-12-09
 /// (`Must` (c2) (i), run W2) : état de délégation refusé (`preserve_state`), `watch` n'est pas
 /// monté et l'avis fixe [`WATCH_UNAVAILABLE`] est rendu. Sans pilote, aucun module, aucune liste.
-/// Le module `result` n'est **pas** monté ici (il appartient aux sous-agents,
+/// Amendement 0.11.0 (`agent-sessions/delegation#FR-19`) : avec une liste de candidats vide
+/// (`candidats`), le module `delegate` n'existe pas — `todo` et `watch` montent toujours. Le module
+/// `result` n'est **pas** monté ici (il appartient aux sous-agents,
 /// `../../workflow/subagent_step.sdd`).
 ///
 /// # Errors
@@ -2448,6 +2538,7 @@ async fn modules_delegation(
     entry: Option<&SessionDelegation>,
     cancel: &CancelHandle,
     token: Option<&Zeroizing<String>>,
+    candidats: &[String],
 ) -> Result<(Vec<(String, rhai::Module)>, Option<TodoList>, bool, Vec<String>), LymailleError> {
     let Some(entry) = entry else {
         return Ok((Vec::new(), None, false, Vec::new()));
@@ -2457,13 +2548,17 @@ async fn modules_delegation(
     let Some(main) = ::lymaille::MainAgent::from_definition(&resolved.definition) else {
         return Ok((Vec::new(), None, false, Vec::new()));
     };
-    let delegate = ::lymaille::delegate_module(
-        main,
-        entry.driver.registry(),
-        entry.driver.limiter(),
-        cancel.clone(),
-        Arc::new(configured_redactor(resolved.api_key.as_ref(), token)),
-    );
+    let mut modules = Vec::new();
+    if !candidats.is_empty() {
+        let delegate = ::lymaille::delegate_module(
+            main,
+            entry.driver.registry(),
+            entry.driver.limiter(),
+            cancel.clone(),
+            Arc::new(configured_redactor(resolved.api_key.as_ref(), token)),
+        );
+        modules.push(("delegate".to_owned(), delegate));
+    }
     // La liste de tâches est relue de l'état persisté (l'état de l'étape 6 n'existe pas encore
     // ici — les modules montent avant `assemble(...)`) : une lecture ou une forme impossible vaut
     // une liste neuve et un avis fixe.
@@ -2488,7 +2583,7 @@ async fn modules_delegation(
     // table. Amendement du 2026-12-09 (`Must` (c2) (i)) : quand l'état de délégation a été refusé
     // (`preserve_state`), `watch` n'est **pas monté** — ce que l'agent armerait ne serait jamais
     // écrit — et l'avis fixe [`WATCH_UNAVAILABLE`] est rendu à chaque assemblage.
-    let mut modules = vec![("delegate".to_owned(), delegate), ("todo".to_owned(), todo)];
+    modules.push(("todo".to_owned(), todo));
     if entry.preserve_state {
         notices.push(WATCH_UNAVAILABLE.to_owned());
     } else {
@@ -2529,23 +2624,28 @@ fn delegation_du_tour(
     TurnScope::new(scope.stored.clone(), token.cloned(), cibles)
 }
 
-/// Les sous-agents déclarés (`Must` (b), lot 9) : ceux que `delegable_subagents` de `lymaille`
-/// garde pour la définition, le contexte et les toolsets actifs (la restriction aux toolsets d'un
-/// sous-agent y est faite), chacun avec son schéma de sortie et le nombre de corrections par défaut
-/// (`DEFAULT_CORRECTIONS` — aucun accesseur de définition ne le surcharge en `lymaille` 0.6.0).
-/// Les définitions des sous-agents se lisent par l'`AgentStore` du principal, comme le reste de
-/// l'assemblage. Un sous-agent introuvable, sans schéma de sortie ou retiré par
-/// `delegable_subagents` n'est pas déclaré et donne UN avis fixe, sans nom.
+/// Les sous-agents déclarés (`Must` (b), lot 9 ; amendement 0.11.0) : ceux que
+/// `delegable_subagents` de `lymaille` garde pour la définition principale **de ce tour** — la
+/// liste de l'hôte quand elle est rendue (`hote_liste`, `Some` remplace `delegable()` de la
+/// définition, même vide), sinon celle de la définition — le contexte de la session **ou au moins
+/// un contexte de cible** (l'union des `kept` de chaque contrôle), chacun avec son schéma de sortie
+/// et le nombre de corrections par défaut (`DEFAULT_CORRECTIONS` — aucun accesseur de définition ne
+/// le surcharge en `lymaille` 0.6.0). Les définitions des sous-agents se lisent par l'`AgentStore`
+/// du principal, comme le reste de l'assemblage. Un sous-agent introuvable, sans schéma de sortie
+/// ou retiré par `delegable_subagents` n'est pas déclaré et donne UN avis fixe, sans nom.
 ///
 /// # Errors
 ///
 /// [`LymailleError::InvalidDefinition`] / [`LymailleError::Store`] sur lecture d'une définition de
 /// sous-agent ou d'un type de contexte en panne, ou sur une définition incompatible avec le
-/// contexte (`ToolsetsError`).
+/// contexte (`ToolsetsError`). Une cible incompatible n'est **pas** une erreur : son contrôle
+/// n'ajoute aucun sous-agent (la cible est écartée du OU).
 #[cfg(feature = "workflow")]
 async fn declare_subagents(
     resolved: &Resolved,
     scope: &Scope,
+    hote_liste: Option<&[String]>,
+    cibles: &BTreeMap<String, ToolsetContext>,
 ) -> Result<(BTreeMap<String, (serde_json::Value, u32)>, Vec<String>), LymailleError> {
     let empty = empty_context()?;
     // Issue #116 (DSD `DEC-36`) : le contrôle de compatibilité de la délégation porte sur la
@@ -2566,11 +2666,42 @@ async fn declare_subagents(
             context = completed;
         }
     }
-    // Les types de contexte exigés par les toolsets actifs, lus une fois : `delegable_subagents`
-    // prend une lookup synchrone — même motif que `role_requirements`.
+    // Amendement 0.11.0 : les candidats sont la liste de l'hôte quand elle est rendue (`Some`,
+    // même vide), sinon `delegable()` de la définition. `delegable_subagents` itère la liste de
+    // candidats de sa définition principale : la définition porte donc celle de ce tour — le
+    // contrôle de compatibilité (toolsets, types, rôles) reste le sien.
+    let candidats: Vec<String> = match hote_liste {
+        Some(liste) => liste.to_vec(),
+        None => resolved.definition.delegable().to_vec(),
+    };
+    let main = resolved.definition.clone().with_delegable(candidats.clone());
+    // Amendement 0.11.0 : les toolsets actifs de chaque contexte de cible — la compatibilité avec
+    // une cible se contrôle sur la liste de cette cible, pas sur celle de la session. Un nom
+    // introuvable au store actif laisse la cible sans son toolset : son contrôle échoue et elle
+    // n'ajoute aucun sous-agent (elle est écartée du OU).
+    let mut cibles_toolsets: Vec<(ToolsetContext, Vec<Toolset>)> = Vec::new();
+    for contexte in cibles.values() {
+        let mut toolsets = Vec::new();
+        for name in contexte.toolset_names() {
+            if let Some(toolset) = resolved
+                .stores
+                .toolsets()
+                .get_active(name)
+                .await
+                .map_err(from_toolsets)?
+            {
+                toolsets.push(toolset);
+            }
+        }
+        cibles_toolsets.push((contexte.clone(), toolsets));
+    }
+    // Les types de contexte exigés par les toolsets actifs de la session et par ceux des cibles,
+    // lus une fois : `delegable_subagents` prend une lookup synchrone — même motif que
+    // `role_requirements`.
     let type_names: BTreeSet<String> = scope
         .toolsets
         .iter()
+        .chain(cibles_toolsets.iter().flat_map(|(_, toolsets)| toolsets))
         .flat_map(|toolset| toolset.type_requirements().keys().cloned())
         .collect();
     let mut types: BTreeMap<String, ContextType> = BTreeMap::new();
@@ -2587,7 +2718,7 @@ async fn declare_subagents(
     }
     let lookup = |name: &str| types.get(name).cloned();
     let mut subagents: Vec<AgentDefinition> = Vec::new();
-    for id in resolved.definition.delegable() {
+    for id in &candidats {
         if let Some(definition) = resolved
             .stores
             .agents()
@@ -2598,18 +2729,27 @@ async fn declare_subagents(
             subagents.push(definition);
         }
     }
-    let delegation = ::lymaille::delegable_subagents(
-        &resolved.definition,
-        &subagents,
-        &scope.toolsets,
-        &context,
-        &lookup,
-    )
-    .map_err(from_toolsets)?;
-    let kept: BTreeSet<String> = delegation.kept().iter().cloned().collect();
+    // Amendement 0.11.0 : un sous-agent est déclaré s'il est compatible avec le contexte de la
+    // session OU avec au moins un contexte de cible — l'union des `kept` de chaque contrôle. Le
+    // contrôle du contexte de session échoue fermé comme avant ; une cible incompatible n'ajoute
+    // rien.
+    let mut kept: BTreeSet<String> =
+        ::lymaille::delegable_subagents(&main, &subagents, &scope.toolsets, &context, &lookup)
+            .map_err(from_toolsets)?
+            .kept()
+            .iter()
+            .cloned()
+            .collect();
+    for (contexte, toolsets) in &cibles_toolsets {
+        if let Ok(delegation) =
+            ::lymaille::delegable_subagents(&main, &subagents, toolsets, contexte, &lookup)
+        {
+            kept.extend(delegation.kept().iter().cloned());
+        }
+    }
     let mut declares: BTreeMap<String, (serde_json::Value, u32)> = BTreeMap::new();
     let mut notices: Vec<String> = Vec::new();
-    for id in resolved.definition.delegable() {
+    for id in &candidats {
         let schema = if kept.contains(id) {
             subagents
                 .iter()

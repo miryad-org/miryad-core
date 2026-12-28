@@ -4,12 +4,12 @@
 //!
 //! Phase test-first : les tests des `Scenario` sont écrits avant le comportement de production.
 
-use sea_orm::DatabaseConnection;
 use ::lymaille::ImageData;
 use ::lymaille::ImageRef;
 use ::lymaille::ImageStore;
 use ::lymaille::SessionId;
 use ::lymaille::SessionResult;
+use sea_orm::DatabaseConnection;
 
 /// Port des octets des images, cloisonné par session (`./images.sdd` `Must`).
 pub(crate) struct SeaImageStore {
@@ -92,9 +92,10 @@ mod tests {
         assert_eq!(relus, octets, "les octets relus sont les octets rangés");
 
         // Relu par une autre session : une erreur, sans octet.
-        let erreur_b = store.get(&b, &reference).await.expect_err(
-            "une autre session ne relit pas les octets d'une image rangée ailleurs",
-        );
+        let erreur_b = store
+            .get(&b, &reference)
+            .await
+            .expect_err("une autre session ne relit pas les octets d'une image rangée ailleurs");
         assert!(
             !message(&erreur_b).contains("octets-confidentiels"),
             "aucune erreur ne porte d'octet : {}",
@@ -153,11 +154,7 @@ mod tests {
             "deux rangements portent des identifiants aléatoires différents"
         );
         assert_eq!(premier.media_type(), ImageMediaType::Png);
-        assert_eq!(
-            premier.bytes(),
-            5,
-            "la référence porte la taille en octets"
-        );
+        assert_eq!(premier.bytes(), 5, "la référence porte la taille en octets");
         // La colonne `media_type` porte le nom MIME sérialisé du type.
         let rows = db
             .query_all_raw(Statement::from_sql_and_values(

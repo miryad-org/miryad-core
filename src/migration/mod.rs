@@ -865,9 +865,9 @@ mod tests {
         // Amendement 2026-12-28 (tâche 0.11.0 images) : sous `lymaille`, la migration des images
         // se défait en tête.
         #[cfg(feature = "lymaille")]
-        Migrator::down(&db, Some(1)).await.expect(
-            "down Some(1) défait la migration des images (amendement 2026-12-28)",
-        );
+        Migrator::down(&db, Some(1))
+            .await
+            .expect("down Some(1) défait la migration des images (amendement 2026-12-28)");
         // Amendement 2026-12-27 (DSD `miryad-core/lymaille#DEC-39`) : sous `lymaille`, la
         // migration des types de contexte personnels se défait en tête — no-op hors PostgreSQL.
         #[cfg(feature = "lymaille")]
@@ -1025,9 +1025,9 @@ mod tests {
         // Amendement du 2026-12-28 (tâche 0.11.0 images) : sous `lymaille`, la migration des
         // images se défait en tête.
         #[cfg(feature = "lymaille")]
-        Migrator::down(&db, Some(1)).await.expect(
-            "down Some(1) défait la migration des images (amendement 2026-12-28)",
-        );
+        Migrator::down(&db, Some(1))
+            .await
+            .expect("down Some(1) défait la migration des images (amendement 2026-12-28)");
         // Amendement 2026-12-27 (DSD `miryad-core/lymaille#DEC-39`) : sous `lymaille`, la
         // migration des types de contexte personnels se défait en tête — no-op hors PostgreSQL.
         #[cfg(feature = "lymaille")]
@@ -1197,9 +1197,9 @@ mod tests {
         // Amendement du 2026-12-28 (tâche 0.11.0 images) : sous `lymaille`, la migration des
         // images se défait en tête.
         #[cfg(feature = "lymaille")]
-        Migrator::down(&db, Some(1)).await.expect(
-            "down Some(1) défait la migration des images (amendement 2026-12-28)",
-        );
+        Migrator::down(&db, Some(1))
+            .await
+            .expect("down Some(1) défait la migration des images (amendement 2026-12-28)");
         // Amendement 2026-12-27 (DSD `miryad-core/lymaille#DEC-39`) : sous `lymaille`, la
         // migration des types de contexte personnels se défait en tête.
         #[cfg(feature = "lymaille")]
@@ -1322,10 +1322,7 @@ mod tests {
             // Amendement du 2026-12-28 (tâche 0.11.0 images) : sous `lymaille`, la migration des
             // images ferme la liste (après les types de contexte personnels) et se défait en tête.
             // Sa sonde de table est la table qu'elle crée.
-            (
-                "m20261228_000001_lymaille_images",
-                Some("miryad_lymaille_images"),
-            ),
+            ("m20261228_000001_lymaille_images", Some("miryad_lymaille_images")),
             // Amendement 2026-12-27 (DSD `miryad-core/lymaille#DEC-39`) : sous `lymaille`, la
             // migration des types de contexte personnels ferme la liste (après la clé propriétaire
             // sous `dashboards`) et se défait en tête. Sa sonde de table est la table qu'elle crée.
@@ -1587,9 +1584,9 @@ mod tests {
         // Amendement du 2026-12-28 (tâche 0.11.0 images) : sous `lymaille`, la migration des
         // images se défait en tête.
         #[cfg(feature = "lymaille")]
-        Migrator::down(&db, Some(1)).await.expect(
-            "down Some(1) défait la migration des images (amendement 2026-12-28)",
-        );
+        Migrator::down(&db, Some(1))
+            .await
+            .expect("down Some(1) défait la migration des images (amendement 2026-12-28)");
         // Amendement 2026-12-27 (DSD `miryad-core/lymaille#DEC-39`) : sous `lymaille`, la
         // migration des types de contexte personnels se défait en tête.
         #[cfg(feature = "lymaille")]

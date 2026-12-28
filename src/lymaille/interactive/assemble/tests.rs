@@ -1236,10 +1236,22 @@ async fn les_sous_agents_declares_sont_ceux_que_la_definition_autorise() {
 
 // ── Amendement 0.11.0 : liste et cibles de délégation réglées par l'hôte ──────────────
 
+/// Source du toolset de test qui déclare `todo` (DEC-32 : le pad n'atteint ce module que par un
+/// jeu d'outils qui le déclare). Motif de `toolset_delegation()` sans la dépendance `delegate` :
+/// avec une liste vide de l'hôte, `delegate` n'est pas monté et ce toolset serait omis.
+#[cfg(feature = "workflow")]
+fn toolset_todo() -> Toolset {
+    toolset_depends(
+        "G_todo",
+        "import \"todo\" as t;\nfn todos() { t::list().len() }\nfn ajouter(texte) { t::add(texte) }",
+        &["todo"],
+    )
+}
+
 /// Scenario « la liste de l'hôte remplace celle de la définition » (amendement 0.11.0,
 /// `./assemble.sdd`, DSD `agent-sessions/delegation#FR-19`) : la définition autorise `a`, l'hôte
 /// rend `b` — seul `b` est déclaré ; puis l'hôte rend une liste vide : le module `delegate`
-/// n'existe pas, mais le pilote reste (todo monte toujours).
+/// n'existe pas, mais le pilote reste (todo monte toujours, observé par le toolset qui le déclare).
 #[cfg(feature = "workflow")]
 #[tokio::test(flavor = "multi_thread")]
 async fn la_liste_de_lhote_remplace_celle_de_la_definition() {
@@ -1247,7 +1259,8 @@ async fn la_liste_de_lhote_remplace_celle_de_la_definition() {
     wire_catalog(&db).await;
     let alice = compte(&db, "alice", false).await;
     put_active_toolset(&db, &toolset("G_ping", "1.0.0", None), None).await;
-    inserer_contexte(&db, alice.user_id, "moncontexte", &["G_ping"], &[]).await;
+    put_active_toolset(&db, &toolset_todo(), None).await;
+    inserer_contexte(&db, alice.user_id, "moncontexte", &["G_ping", "G_todo"], &[]).await;
     put_agent(&db, &alice, &agent_deleguant("dev", &["a"])).await;
     put_agent(
         &db,
@@ -1318,14 +1331,13 @@ async fn la_liste_de_lhote_remplace_celle_de_la_definition() {
         "avec la liste vide, le module `delegate` n'existe pas : {:?}",
         delegate.status()
     );
-    let todo = pad.run("todo::list()", &CancelHandle::new(), &env).await;
+    // DEC-32 : `todo` ne s'atteint que par un toolset qui le déclare — le module brut n'est pas
+    // enregistré dans le moteur ; le toolset `G_todo` monte la todo et répond.
+    let todos = pad.run("G_todo::todos()", &CancelHandle::new(), &env).await;
     assert!(
-        !matches!(
-            todo.status(),
-            RunStatus::Failed(::lymaille::ScriptErrorClass::NotFound)
-        ),
-        "todo reste monté avec une liste vide : {:?}",
-        todo.status()
+        matches!(todos.status(), RunStatus::Ok),
+        "todo reste monté avec une liste vide, observé par le toolset qui le déclare : {:?}",
+        todos.status()
     );
 }
 

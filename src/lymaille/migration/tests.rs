@@ -1544,14 +1544,8 @@ async fn images_up_cree_sa_table_et_son_index() {
 async fn images_down_supprime_sa_table() {
     let db = fresh_db().await;
     let manager = SchemaManager::new(&db);
-    images()
-        .up(&manager)
-        .await
-        .expect("le up pose la table");
-    images()
-        .down(&manager)
-        .await
-        .expect("le down retourne Ok(())");
+    images().up(&manager).await.expect("le up pose la table");
+    images().down(&manager).await.expect("le down retourne Ok(())");
     let name = table("images");
     assert!(
         !manager
