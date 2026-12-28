@@ -24,6 +24,7 @@ use ::lymaille::{
     ToolsetContext,
 };
 use ::lymaille::{BoundaryKind, ManualClock, Presentation, Skill, ToolCall, builtin_rhai_pad_skill};
+use ::lymaille::{ImageData, ImageMediaType};
 use ::lymaille::{McpConnector, McpError, McpLister, McpTool};
 #[cfg(feature = "workflow")]
 use ::lymaille::{McpNotification, SubagentStatus, Watcher, WatcherAction};
@@ -10128,5 +10129,96 @@ async fn le_proprietaire_de_la_session_atteint_le_resolveur() {
         fabrique.cles(),
         vec![Some("cle-alice".to_owned()), Some("cle-bob".to_owned())],
         "chaque client d'inférence est construit avec la clé de son utilisateur"
+    );
+}
+
+/// Écrit au catalogue le profil `qwen` **avec** ou **sans** la déclaration vision : `wire_catalog`
+/// l'écrit sans vision ; ce fixture le réécrit (même nom, upsert) pour le `Scenario` des images
+/// (`./assemble.sdd`, amendement 0.11.0). Le profil est relu à l'assemblage, donc deux sessions
+/// assemblées de part et d'autre de la réécriture voient deux profils différents.
+async fn ecrire_profil_qwen(db: &DatabaseConnection, vision: bool) {
+    let root = compte(db, "root", true).await;
+    let _ = root;
+    LymailleStores::new(db.clone(), "root".to_owned())
+        .profiles()
+        .put_profile(
+            &ModelProfile::new("qwen".to_owned(), "local".to_owned(), "qwen-test".to_owned())
+                .with_context_size(262_144)
+                .with_vision(vision),
+        )
+        .await
+        .expect("l'admin écrit le profil");
+}
+
+/// Les octets d'un petit PNG : sa signature, puis une charge — les premiers octets doivent
+/// correspondre au type déclaré (`lymaille` `ImageData::check`).
+fn image_png() -> ImageData {
+    let mut octets = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    octets.extend_from_slice(b"une capture");
+    ImageData::new(ImageMediaType::Png, octets)
+}
+
+/// Amendement 0.11.0 (images, `./assemble.sdd` `Must`) : l'assemblage pose le port d'images sur
+/// chaque session — une session assemblée sur un profil qui déclare vision accepte une image
+/// valide (`check_images`), une session assemblée sans vision la refuse, avec le texte fixe du
+/// refus et jamais d'octet.
+#[tokio::test]
+async fn une_session_avec_un_profil_vision_accepte_une_image_valide() {
+    let db = db_test().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
+    let deps = deps_with(
+        db.clone(),
+        Arc::new(ScriptedProvider::new(Vec::new())),
+        SpyFactory::new(),
+    );
+    let session_avec_vision = SessionId::new("s-images-vision").expect("identifiant de session de test");
+    inserer_session(&deps, &alice, &session_avec_vision, "", SessionKind::Work).await;
+    let session_sans_vision = SessionId::new("s-images-sans-vision").expect("identifiant de session de test");
+    inserer_session(&deps, &alice, &session_sans_vision, "", SessionKind::Work).await;
+
+    // Profil qui déclare vision : le contrôle de soumission passe — le port posé par l'assemblage
+    // rend les octets rangeables.
+    ecrire_profil_qwen(&db, true).await;
+    let avec_vision = assemble_session(
+        &deps,
+        &alice,
+        SessionKind::Work,
+        "dev",
+        &session_avec_vision,
+        None,
+        None,
+    )
+    .await
+    .expect("la session au profil vision s'assemble");
+    avec_vision
+        .check_images(&[image_png()])
+        .expect("une image valide passe le contrôle sur un profil qui déclare vision");
+
+    // Profil sans vision : le refus porte le texte fixe de `lymaille`, sans octet.
+    ecrire_profil_qwen(&db, false).await;
+    let sans_vision = assemble_session(
+        &deps,
+        &alice,
+        SessionKind::Work,
+        "dev",
+        &session_sans_vision,
+        None,
+        None,
+    )
+    .await
+    .expect("la session au profil sans vision s'assemble");
+    let refus = sans_vision
+        .check_images(&[image_png()])
+        .expect_err("un profil qui ne déclare pas vision refuse une image");
+    let texte = refus.to_string();
+    assert!(
+        texte.contains("the model profile does not declare vision"),
+        "le refus porte le texte fixe du contrôle : {texte}"
+    );
+    assert!(
+        !texte.contains("capture"),
+        "aucune erreur ne porte d'octet d'image : {texte}"
     );
 }

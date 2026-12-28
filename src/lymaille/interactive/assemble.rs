@@ -48,6 +48,7 @@ use ::lymaille::DefaultStrategy;
 #[cfg(feature = "workflow")]
 use ::lymaille::Event;
 use ::lymaille::EventSink;
+use ::lymaille::ImageData;
 use ::lymaille::InferenceError;
 use ::lymaille::InferenceFragment;
 use ::lymaille::InferenceProvider;
@@ -117,6 +118,7 @@ use crate::lymaille::identity::{
     CallerPrincipal, IdKind, Identity, check_grants, classify, raw_admin_only_modules,
 };
 use crate::lymaille::install_crypto_provider;
+use crate::lymaille::interactive::images::SeaImageStore;
 use crate::lymaille::mcp_access::{
     McpAuthMode, RoleBinding, SeaHostMcpAuth, auth_mode, build_auth, forward_token, resolve_role,
 };
@@ -368,6 +370,41 @@ impl AssembledSession {
     pub async fn run_turn(&mut self, text: &str) -> Result<TurnOutput, LymailleError> {
         let cancel = self.cancel.clone();
         self.runner.run_turn(text, &cancel).await.map_err(from_session)
+    }
+
+    /// Les contrôles de soumission d'un envoi d'images, sans rien ranger ni ouvrir de tour
+    /// (amendement 0.11.0, `./assemble.sdd`) : le profil de la session doit déclarer vision, le
+    /// port d'images posé à l'assemblage doit exister, et chaque image ne doit pas être vide, ne
+    /// doit pas dépasser la borne et doit correspondre à son type déclaré. Relais du
+    /// `TurnRunner::check_images` de `lymaille` — l'hôte peut refuser l'envoi avant d'y répondre.
+    ///
+    /// # Errors
+    ///
+    /// `LymailleError::Run` sur refus d'une image (texte fixe de `lymaille`, jamais d'octet),
+    /// `LymailleError::Store` sur panne du store.
+    pub fn check_images(&self, images: &[ImageData]) -> Result<(), LymailleError> {
+        self.runner.check_images(images).map_err(from_session)
+    }
+
+    /// Le tour `text` de l'utilisateur avec les images `images`, sous l'annulation racine de la
+    /// session (amendement 0.11.0, `./assemble.sdd`) : les contrôles de soumission passent avant
+    /// tout, puis les octets sont rangés par le port posé à l'assemblage et le tour court comme
+    /// [`Self::run_turn`].
+    ///
+    /// # Errors
+    ///
+    /// `LymailleError::Store` sur panne du store de session, `LymailleError::Run` sinon (refus
+    /// d'une image compris — texte fixe de `lymaille`, jamais d'octet).
+    pub async fn run_turn_with_images(
+        &mut self,
+        text: &str,
+        images: Vec<ImageData>,
+    ) -> Result<TurnOutput, LymailleError> {
+        let cancel = self.cancel.clone();
+        self.runner
+            .run_turn_with_images(text, images, &cancel)
+            .await
+            .map_err(from_session)
     }
 
     /// L'anse d'annulation racine de la session.
@@ -845,6 +882,10 @@ async fn assemble_with(
         budget,
     )
     .with_agent(resolved.definition.id());
+    // Amendement 0.11.0 (images, `./assemble.sdd` `Must`) : le port des octets est posé sur
+    // **chaque** session assemblée — sans lui, un tour soumis avec une image est refusé avant tout
+    // (`StoreUnavailable`). Les octets vivent sur la base de l'hôte (`./images.rs`).
+    let turn_config = turn_config.with_image_store(Arc::new(SeaImageStore::new(deps.db.clone())));
     // Bail partagé (`./assemble.sdd`, amendement #81 lot 1) : sous `Some(lost)`, le coureur
     // voit la perte du bail porté par le permis du gestionnaire sans reprendre de verrou ;
     // sous `None`, la porte par défaut de `lymaille` est conservée, rien ne change.
