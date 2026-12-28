@@ -20,8 +20,8 @@ use crate::users::resolve_user;
 use crate::workflow::subagent_step::{SubagentDeps, SubagentStep};
 use ::lymaille::rhai_pad_definition;
 use ::lymaille::{
-    AgentKind, ContextLevel, ModelProfile, ProviderLevel, Redactor, RunEnv, RunStatus, ScriptedProvider,
-    ToolsetContext,
+    AgentKind, ContextLevel, ModelProfile, ProviderLevel, Redactor, RunEnv, RunOutcome, RunStatus,
+    ScriptedProvider, ToolsetContext,
 };
 use ::lymaille::{BoundaryKind, ManualClock, Presentation, Skill, ToolCall, builtin_rhai_pad_skill};
 use ::lymaille::{ImageData, ImageMediaType};
@@ -1249,19 +1249,36 @@ fn toolset_todo() -> Toolset {
     )
 }
 
-/// Scenario « la liste de l'hôte remplace celle de la définition » (amendement 0.11.0,
-/// `./assemble.sdd`, DSD `agent-sessions/delegation#FR-19`) : la définition autorise `a`, l'hôte
-/// rend `b` — seul `b` est déclaré ; puis l'hôte rend une liste vide : le module `delegate`
-/// n'existe pas, mais le pilote reste (todo monte toujours, observé par le toolset qui le déclare).
+/// État du Scenario « la liste de l'hôte remplace celle de la définition » : principal, hôte à
+/// liste commutable, dépendances (table des pilotes + hôte) et session.
 #[cfg(feature = "workflow")]
-#[tokio::test(flavor = "multi_thread")]
-async fn la_liste_de_lhote_remplace_celle_de_la_definition() {
+struct ScenariListeHote {
+    alice: CallerPrincipal,
+    hote: Arc<HoteDelegation>,
+    deps: AssembleDeps,
+    session: SessionId,
+}
+
+/// Montage du Scenario « la liste de l'hôte remplace celle de la définition » : catalogue,
+/// toolsets `G_ping`, `G_todo` et `G_dl`, contexte `moncontexte`, agents `dev` (déléguant à
+/// `a`), `a` et `b` (sous-agents à schéma) ; hôte réglé sur la liste `["b"]`, table des
+/// pilotes branchée et session `s-0110-liste` insérée.
+#[cfg(feature = "workflow")]
+async fn monter_scenari_liste_hote() -> ScenariListeHote {
     let db = db_test().await;
     wire_catalog(&db).await;
     let alice = compte(&db, "alice", false).await;
     put_active_toolset(&db, &toolset("G_ping", "1.0.0", None), None).await;
     put_active_toolset(&db, &toolset_todo(), None).await;
-    inserer_contexte(&db, alice.user_id, "moncontexte", &["G_ping", "G_todo"], &[]).await;
+    put_active_toolset(&db, &toolset_delegation_noms(), None).await;
+    inserer_contexte(
+        &db,
+        alice.user_id,
+        "moncontexte",
+        &["G_ping", "G_todo", "G_dl"],
+        &[],
+    )
+    .await;
     put_agent(&db, &alice, &agent_deleguant("dev", &["a"])).await;
     put_agent(
         &db,
@@ -1290,10 +1307,44 @@ async fn la_liste_de_lhote_remplace_celle_de_la_definition() {
     deps.host = Some(Arc::clone(&hote) as SharedHost);
     let session = SessionId::new("s-0110-liste").expect("identifiant de session de test");
     inserer_session(&deps, &alice, &session, "moncontexte", SessionKind::Work).await;
+    ScenariListeHote {
+        alice,
+        hote,
+        deps,
+        session,
+    }
+}
 
-    let assembled = assemble_session(&deps, &alice, SessionKind::Work, "dev", &session, None, None)
-        .await
-        .expect("la session Work s'assemble");
+/// Exécute `script` dans un pad neuf du moteur de la session, dans l'environnement `dev`
+/// (redactor par défaut, horloge système) — le même contrat que le `pad`/`env` du Scenario.
+#[cfg(feature = "workflow")]
+async fn lancer_script(assembled: &AssembledSession, script: &str) -> RunOutcome {
+    let pad = Scratchpad::new(assembled.engine());
+    let clock = SystemClock::new();
+    let redactor = Redactor::default();
+    let env = RunEnv::new("dev", &redactor, &clock);
+    pad.run(script, &CancelHandle::new(), &env).await
+}
+
+/// Scenario « la liste de l'hôte remplace celle de la définition » (amendement 0.11.0,
+/// `./assemble.sdd`, DSD `agent-sessions/delegation#FR-19`) : la définition autorise `a`, l'hôte
+/// rend `b` — seul `b` est déclaré ; puis l'hôte rend une liste vide : le module `delegate`
+/// n'existe pas, mais le pilote reste (todo monte toujours, observé par le toolset qui le déclare).
+#[cfg(feature = "workflow")]
+#[tokio::test(flavor = "multi_thread")]
+async fn la_liste_de_lhote_remplace_celle_de_la_definition() {
+    let scen = monter_scenari_liste_hote().await;
+    let assembled = assemble_session(
+        &scen.deps,
+        &scen.alice,
+        SessionKind::Work,
+        "dev",
+        &scen.session,
+        None,
+        None,
+    )
+    .await
+    .expect("la session Work s'assemble");
     let pilote = assembled.delegation.as_ref().expect("le pilote est construit");
     let mut attendu = BTreeMap::new();
     attendu.insert(
@@ -1309,21 +1360,60 @@ async fn la_liste_de_lhote_remplace_celle_de_la_definition() {
         "seul `b` est déclaré : la liste de l'hôte remplace celle de la définition (`a` non déclaré)"
     );
 
+    // Ligne And du Scenario 0.11.0 : avec `b`, le module `delegate` porte la liste **effective**
+    // de l'hôte — `agents()` ne rend que `b`, `start("b", …)` lance un run et `start("a", …)`
+    // est refusé (la définition autorise `a`, la liste de l'hôte est `b`).
+    let nb = lancer_script(&assembled, "G_dl::nb()").await;
+    assert!(
+        matches!(nb.status(), RunStatus::Ok),
+        "`delegate` répond via le toolset : {:?}",
+        nb.status()
+    );
+    assert_eq!(
+        nb.text().trim(),
+        "1",
+        "`agents()` ne rend qu'un seul nom : {}",
+        nb.text()
+    );
+    let nom = lancer_script(&assembled, "G_dl::nom(0)").await;
+    assert_eq!(
+        nom.text().trim(),
+        "b",
+        "`agents()` ne rend que `b`, pas le `a` de la définition : {}",
+        nom.text()
+    );
+    let lance = lancer_script(&assembled, "G_dl::lancer(\"b\", \"verdict\")").await;
+    assert!(
+        matches!(lance.status(), RunStatus::Ok),
+        "`start(\"b\", …)` lance un run : {:?}",
+        lance.status()
+    );
+    let refuse = lancer_script(&assembled, "G_dl::lancer(\"a\", \"tâche\")").await;
+    assert!(
+        !matches!(refuse.status(), RunStatus::Ok),
+        "`start(\"a\", …)` est refusé — `a` n'est pas dans la liste de l'hôte : {:?}",
+        refuse.status()
+    );
+
     // L'hôte rend une liste vide : le module `delegate` n'existe pas (Scenario 0.11.0). Le
     // pilote reste construit (registre figé, case G8) et `todo` monte toujours.
-    hote.set_liste(Some(&[]));
-    let reassembled = assemble_session(&deps, &alice, SessionKind::Work, "dev", &session, None, None)
-        .await
-        .expect("la session se réassemble avec la liste vide de l'hôte");
+    scen.hote.set_liste(Some(&[]));
+    let reassembled = assemble_session(
+        &scen.deps,
+        &scen.alice,
+        SessionKind::Work,
+        "dev",
+        &scen.session,
+        None,
+        None,
+    )
+    .await
+    .expect("la session se réassemble avec la liste vide de l'hôte");
     assert!(
         reassembled.delegation.is_some(),
         "le pilote reste construit avec une liste vide de l'hôte"
     );
-    let pad = Scratchpad::new(reassembled.engine());
-    let clock = SystemClock::new();
-    let redactor = Redactor::default();
-    let env = RunEnv::new("dev", &redactor, &clock);
-    let delegate = pad.run("delegate::agents()", &CancelHandle::new(), &env).await;
+    let delegate = lancer_script(&reassembled, "delegate::agents()").await;
     assert!(
         matches!(
             delegate.status(),
@@ -1334,7 +1424,7 @@ async fn la_liste_de_lhote_remplace_celle_de_la_definition() {
     );
     // DEC-32 : `todo` ne s'atteint que par un toolset qui le déclare — le module brut n'est pas
     // enregistré dans le moteur ; le toolset `G_todo` monte la todo et répond.
-    let todos = pad.run("G_todo::todos()", &CancelHandle::new(), &env).await;
+    let todos = lancer_script(&reassembled, "G_todo::todos()").await;
     assert!(
         matches!(todos.status(), RunStatus::Ok),
         "todo reste monté avec une liste vide, observé par le toolset qui le déclare : {:?}",
@@ -1598,6 +1688,18 @@ fn toolset_delegation() -> Toolset {
         "G_del",
         "import \"delegate\" as d;\nimport \"todo\" as t;\nfn agents() { d::agents().len() }\nfn ajouter(texte) { t::add(texte) }\nfn todos() { t::list().len() }\nfn lancer(texte) { d::start(\"reviewer\", texte) }\nfn lancer_nom(nom, texte) { d::start(nom, texte) }",
         &["delegate", "todo"],
+    )
+}
+
+/// Source du toolset de test qui déclare `delegate` et expose la liste des sous-agents par leur
+/// nom — pas de dépendance `todo` : c'est le toolset du Scenario « la liste de l'hôte remplace
+/// celle de la définition » (ligne And), qui atteint `agents()` et `start()` par nom.
+#[cfg(feature = "workflow")]
+fn toolset_delegation_noms() -> Toolset {
+    toolset_depends(
+        "G_dl",
+        "import \"delegate\" as d;\nfn nb() { d::agents().len() }\nfn nom(i) { d::agents()[i] }\nfn lancer(nom, texte) { d::start(nom, texte) }",
+        &["delegate"],
     )
 }
 

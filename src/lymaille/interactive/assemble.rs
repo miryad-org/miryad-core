@@ -2586,7 +2586,12 @@ async fn modules_delegation(
     };
     // La preuve du principal est celle que `session_delegation` a contrôlée ; une définition
     // devenue incompatible entre-temps ne monte aucun module (défense, pas un chemin de session).
-    let Some(main) = ::lymaille::MainAgent::from_definition(&resolved.definition) else {
+    // Amendement 0.11.0 (`Scenario` « la liste de l'hôte remplace celle de la définition »,
+    // ligne And) : le module `delegate` porte la liste **effective** de ce tour — `candidats`,
+    // la liste de l'hôte quand elle est rendue, sinon `delegable()` de la définition — et non la
+    // liste brute de la définition : `agents()` et `start()` suivent la liste déclarée au registre.
+    let definition_tour = resolved.definition.clone().with_delegable(candidats.to_vec());
+    let Some(main) = ::lymaille::MainAgent::from_definition(&definition_tour) else {
         return Ok((Vec::new(), None, false, Vec::new()));
     };
     let mut modules = Vec::new();
