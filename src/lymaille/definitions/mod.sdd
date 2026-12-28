@@ -33,6 +33,8 @@ Must:
     `created_at` appartient au serveur : instant courant à la création, valeur de la ligne existante à la mise à jour ; une valeur fournie par le
     client est ignorée. Aucun contrôle de droit ne lit `owner_id` dans le corps. La crate qui publie (./../store/publish.sdd) n'est pas touchée.
 
+  **Amendement 0.11.0 (`DEC-39`)** : module `private_context_type`, déclaré et exposé comme les autres ; l'application l'enregistre elle-même.
+
 Must not:
   Déclarer d'entité pour les sessions ou les mémoires (DSD `DEC-14`) — types de contexte et contextes sont des ressources depuis le lot 2 (`DEC-20`).
 

@@ -38,6 +38,7 @@ use ::lymaille::AgentStore as _;
 use ::lymaille::CancelHandle;
 use ::lymaille::ContextStore as _;
 use ::lymaille::ContextType;
+use ::lymaille::ImageData;
 use ::lymaille::Redactor;
 use ::lymaille::SessionError;
 use ::lymaille::SessionFilter;
@@ -82,6 +83,10 @@ const USER_CONTEXTS_TABLE: &str = "miryad_lymaille_user_contexts";
 const CATALOG_CONTEXTS_TABLE: &str = "miryad_lymaille_catalog_contexts";
 /// Table des types de contexte (`../migration.rs`) — nature, agent par défaut, agents autorisés.
 const CATALOG_CONTEXT_TYPES_TABLE: &str = "miryad_lymaille_catalog_context_types";
+/// Table des types de contexte privés du propriétaire (`../migration.rs`, amendement 0.11.0
+/// `DEC-39`) — lecture à l'ouverture d'un contexte personnel dont le `context_type` est de nom
+/// `Private` (ressource `lymaille_context_types`, `../definitions/private_context_type.rs`).
+const USER_CONTEXT_TYPES_TABLE: &str = "miryad_lymaille_user_context_types";
 
 /// Texte de `NotFound` des sessions : absent et invisible rendent le **même** texte, l'existence
 /// d'une session d'un autre n'est jamais révélée (`Must not` de `./manager.sdd`).
@@ -172,6 +177,39 @@ pub struct SessionHandle {
     pub context: String,
     /// Avis de provenance de la reprise (empreinte ou version changée) ; vide à l'ouverture.
     pub notices: Vec<String>,
+}
+
+/// Erreur **classifiée** d'un envoi d'images (amendement 0.11.0, ./manager.sdd) : le refus des
+/// contrôles d'image (`check_images` — identifiant fixe de `lymaille`, jamais d'octet) est
+/// distingué de toute autre erreur (session, permis, assemblage, store). La route des messages
+/// (`../http/routes.rs`) en tire son contrat : un refus des contrôles d'image sort en `422`
+/// portant son identifiant, toute autre erreur — assemblage compris — sort à texte fixe
+/// (`Scenario` « une panne d'assemblage d'un envoi avec image ne sort pas vers le client »).
+#[derive(Debug)]
+pub(crate) enum SendImagesError {
+    /// Refus des contrôles d'image (`check_images`) — identifiant fixe de `lymaille`.
+    Refus(String),
+    /// Toute autre erreur (session, permis, assemblage, store) — rendue telle quelle par les
+    /// chemins publics aplatis ([`SendImagesError::aplatir`]).
+    Autre(LymailleError),
+}
+
+impl From<LymailleError> for SendImagesError {
+    fn from(error: LymailleError) -> Self {
+        Self::Autre(error)
+    }
+}
+
+impl SendImagesError {
+    /// Aplatit la classification en `LymailleError` (chemins publics [`SessionManager::send`],
+    /// [`SessionManager::send_auto`] et [`SessionManager::send_with_images`]) : le refus redevient
+    /// `InvalidDefinition` à son identifiant fixe, comme avant la classification.
+    fn aplatir(self) -> LymailleError {
+        match self {
+            Self::Refus(identifiant) => LymailleError::InvalidDefinition(identifiant),
+            Self::Autre(error) => error,
+        }
+    }
 }
 
 /// Mémoire d'une session ouverte : l'anse d'annulation du tour courant (publiée dès que le moteur
@@ -430,7 +468,9 @@ impl SessionManager {
         text: String,
         token: Option<Zeroizing<String>>,
     ) -> Result<(), LymailleError> {
-        self.start_turn(subject, id, text, token, None).await
+        self.start_turn(subject, id, text, token, None, Vec::new())
+            .await
+            .map_err(SendImagesError::aplatir)
     }
 
     /// Lance un tour automatique demandé par des watchers (`Must` (d) de ./manager.sdd, case H4) :
@@ -452,7 +492,11 @@ impl SessionManager {
         text: String,
         watchers: Vec<String>,
     ) -> Result<(), LymailleError> {
-        match self.start_turn(subject, id, text, None, Some(watchers)).await {
+        match self
+            .start_turn(subject, id, text, None, Some(watchers), Vec::new())
+            .await
+            .map_err(SendImagesError::aplatir)
+        {
             Ok(()) => Ok(()),
             // Session fermée ou absente : le `NotFound` indiscernable, et le pilote est oublié de
             // la table (épinglage compris).
@@ -471,17 +515,72 @@ impl SessionManager {
         }
     }
 
-    /// Chemin interne partagé par [`send`](Self::send) et [`send_auto`](Self::send_auto)
-    /// (`Must` (d) de ./manager.sdd) : seuls l'origine du jeton (`None` pour un tour automatique)
-    /// et l'assemblage diffèrent. `watchers` à `Some` désigne un tour automatique : `AutoTurnStarted`
-    /// est publié après les permis (porte locale, puis partagée) et **avant** la tâche détachée —
-    /// jamais après un `Conflict` — et la tâche est assemblée
-    /// en origine automatique, comme [`assemble_auto_session`](super::assemble::assemble_auto_session) (jeton `None`).
+    /// Lance le tour `text` de la session `id` avec les images `images` (amendement 0.11.0,
+    /// ./manager.sdd) : comme [`send`](Self::send), le tour part en tâche détachée ; les
+    /// contrôles de soumission des images passent **avant** la réponse à l'appelant — un refus
+    /// sort en [`LymailleError::InvalidDefinition`] avec son identifiant fixe, sans aucun
+    /// événement. Une liste vide vaut [`send`](Self::send).
     ///
     /// # Errors
     ///
-    /// [`LymailleError::NotFound`] (session absente, fermée ou d'un autre),
-    /// [`LymailleError::Forbidden`] (principal inconnu), [`LymailleError::Conflict`] (`turn active`).
+    /// [`LymailleError::NotFound`] (session absente ou d'un autre), [`LymailleError::Conflict`]
+    /// (`turn active`), [`LymailleError::InvalidDefinition`] (image refusée — identifiant fixe
+    /// de `lymaille`), [`LymailleError::Store`] (panne du store).
+    pub async fn send_with_images(
+        &self,
+        subject: &str,
+        id: &SessionId,
+        text: String,
+        token: Option<Zeroizing<String>>,
+        images: Vec<ImageData>,
+    ) -> Result<(), LymailleError> {
+        self.send_with_images_classifiee(subject, id, text, token, images)
+            .await
+            .map_err(SendImagesError::aplatir)
+    }
+
+    /// Version **classifiée** de [`send_with_images`](Self::send_with_images) (amendement 0.11.0,
+    /// ./manager.sdd) : même chemin, mais l'erreur rend distingué le refus des contrôles d'image
+    /// ([`SendImagesError::Refus`], issu de `check_images`) de toute autre erreur
+    /// ([`SendImagesError::Autre`], assemblage compris). Consommé par la route des messages
+    /// (`../http/routes.rs`) : un refus sort en `422` portant son identifiant, toute autre erreur
+    /// sort à texte fixe (`Scenario` « une panne d'assemblage d'un envoi avec image ne sort pas
+    /// vers le client »).
+    ///
+    /// # Errors
+    ///
+    /// [`SendImagesError::Refus`] (image refusée par `check_images` — identifiant fixe de
+    /// `lymaille`), [`SendImagesError::Autre`] (session absente ou d'un autre, principal inconnu,
+    /// tour actif, panne d'assemblage, panne du store).
+    pub(crate) async fn send_with_images_classifiee(
+        &self,
+        subject: &str,
+        id: &SessionId,
+        text: String,
+        token: Option<Zeroizing<String>>,
+        images: Vec<ImageData>,
+    ) -> Result<(), SendImagesError> {
+        self.start_turn(subject, id, text, token, None, images).await
+    }
+
+    /// Chemin interne partagé par [`send`](Self::send), [`send_auto`](Self::send_auto) et
+    /// [`send_with_images`](Self::send_with_images) (`Must` (d) de ./manager.sdd) : seuls
+    /// l'origine du jeton (`None` pour un tour automatique) et l'assemblage diffèrent.
+    /// `watchers` à `Some` désigne un tour automatique : `AutoTurnStarted` est publié après les
+    /// permis (porte locale, puis partagée) et **avant** la tâche détachée — jamais après un
+    /// `Conflict` — et la tâche est assemblée en origine automatique, comme
+    /// [`assemble_auto_session`](super::assemble::assemble_auto_session) (jeton `None`).
+    /// `images` non vide suit l'amendement 0.11.0 : la session est assemblée **dans l'appel**,
+    /// `check_images` passé avant la réponse, puis le tour part en tâche détachée avec cette
+    /// session ; un échec rend l'erreur à l'appelant, permis relâchés, sans événement.
+    ///
+    /// # Errors
+    ///
+    /// [`SendImagesError::Autre`] enveloppant [`LymailleError::NotFound`] (session absente,
+    /// fermée ou d'un autre), [`LymailleError::Forbidden`] (principal inconnu),
+    /// [`LymailleError::Conflict`] (`turn active`) ; branche images : [`SendImagesError::Refus`]
+    /// (image refusée par `check_images` — identifiant fixe de `lymaille`) ou
+    /// [`SendImagesError::Autre`] (panne d'assemblage, panne du store).
     // manager.sdd (`Must` (d)) : le chemin partagé `send`/`send_auto` suit la spec dans l'ordre
     // cloisonnement → session fermée → permis locaux → permis partagés → publication de
     // `AutoTurnStarted` → tâche détachée ; le découper en sous-fonctions masquerait l'ordre du
@@ -497,20 +596,21 @@ impl SessionManager {
         text: String,
         token: Option<Zeroizing<String>>,
         watchers: Option<Vec<String>>,
-    ) -> Result<(), LymailleError> {
+        images: Vec<ImageData>,
+    ) -> Result<(), SendImagesError> {
         let caller = self.principal(subject).await?;
         let state = self.readable(subject, id).await?;
         // Session fermée par `close` et non encore reprise : le même `NotFound` indiscernable
         // qu'une session absente (`Scenario` « fermer libère la session » de ./manager.sdd).
         if lock(&self.inner.turns).is_closed(id) {
-            return Err(LymailleError::NotFound(SESSION_NOT_FOUND.to_string()));
+            return Err(LymailleError::NotFound(SESSION_NOT_FOUND.to_string()).into());
         }
         let permit = match self.inner.deps.gate.try_begin(id.clone()) {
             Ok(permit) => permit,
             Err(SessionError::TurnActive(_)) => {
-                return Err(LymailleError::Conflict("turn active".to_string()));
+                return Err(LymailleError::Conflict("turn active".to_string()).into());
             }
-            Err(other) => return Err(from_session(other)),
+            Err(other) => return Err(from_session(other).into()),
         };
         // Porte partagée (`Must` amendé de `./manager.sdd`, issue #81 lot 1) : second permis,
         // pris **après** le permis local et tenu comme lui jusqu'à la fin du tour. Un conflit
@@ -522,11 +622,11 @@ impl SessionManager {
                 Ok(shared) => Some(shared),
                 Err(SessionError::TurnActive(_)) => {
                     drop(permit);
-                    return Err(LymailleError::Conflict("turn active".to_string()));
+                    return Err(LymailleError::Conflict("turn active".to_string()).into());
                 }
                 Err(other) => {
                     drop(permit);
-                    return Err(from_session(other));
+                    return Err(from_session(other).into());
                 }
             },
         };
@@ -557,6 +657,81 @@ impl SessionManager {
         let session = id.clone();
         #[cfg(feature = "workflow")]
         let auto = watchers.is_some();
+        // Amendement 0.11.0 (images, ./manager.sdd) : une liste non vide assemble la session
+        // **dans l'appel** (et non dans la tâche), passe `check_images` **avant** la réponse à
+        // l'appelant, puis le tour part en tâche détachée avec cette session ; un échec rend
+        // l'erreur à l'appelant, permis relâchés, sans événement. Une liste vide vaut `send`,
+        // sans changement — le chemin ci-dessous reste intact.
+        if !images.is_empty() {
+            let assembled = match assemble_turn(
+                &inner.deps.assemble,
+                &caller,
+                kind,
+                &agent_id,
+                &session,
+                token,
+                lease,
+                false,
+            )
+            .await
+            {
+                Ok(assembled) => assembled,
+                Err(error) => {
+                    // Pas de `TurnEnded` d'échec ici : l'amendement 0.11.0 rend l'erreur à
+                    // l'appelant, sans événement — le `TurnEnded` publié par le chemin partagé
+                    // ne vise que `send`/`send_auto`. La panne d'assemblage est `Autre` — jamais
+                    // un `Refus` : seul `check_images` refuse une image (`Scenario` « une panne
+                    // d'assemblage d'un envoi avec image ne sort pas vers le client »).
+                    tracing::warn!(
+                        error = %error.source,
+                        "lymaille manager: assembly failed, image send refused"
+                    );
+                    drop(shared);
+                    drop(permit);
+                    return Err(SendImagesError::Autre(error.source));
+                }
+            };
+            // Les contrôles de soumission passent avant la réponse : un refus sort classé
+            // `Refus` avec l'identifiant fixe de `lymaille` (amendement 0.11.0 ; le chemin public
+            // l'aplatit en `InvalidDefinition`). `check_images` ne rend que `Run` (refus) ou
+            // `Store` (panne) — le `Run` devient `Refus`, toute autre erreur passe en `Autre`.
+            if let Err(error) = assembled.check_images(&images) {
+                // La portée de tour posée par l'assemblage (jeton et cibles) est close comme à
+                // la fin d'un tour, quelle qu'ait été l'issue des contrôles : aucun jeton ne
+                // reste dans la session (`Scenario` « un refus d'image ne laisse pas le jeton
+                // dans la session »).
+                #[cfg(feature = "workflow")]
+                refresh_pin(&inner, &session, &assembled);
+                drop(shared);
+                drop(permit);
+                return Err(match error {
+                    LymailleError::Run { message, .. } => SendImagesError::Refus(message),
+                    other => SendImagesError::Autre(other),
+                });
+            }
+            *lock(&entry.cancel) = Some(assembled.cancel().clone());
+            if entry.cancel_requested.load(Ordering::SeqCst) {
+                assembled.cancel().cancel();
+            }
+            tokio::spawn(async move {
+                let _permis_local = permit;
+                let _permis_partage = shared;
+                let mut assembled = assembled;
+                match assembled.run_turn_with_images(&text, images).await {
+                    Ok(output) => {
+                        tracing::debug!(outcome = ?output.outcome(), "lymaille manager: turn ended");
+                    }
+                    Err(error) => {
+                        tracing::warn!(error = %error, "lymaille manager: turn failed");
+                    }
+                }
+                // Fin de tour (`Must` (a) de ./manager.sdd, amendement du 2026-12-07) : comme le
+                // chemin partagé, l'épinglage est rafraîchi quelle qu'ait été l'issue.
+                #[cfg(feature = "workflow")]
+                refresh_pin(&inner, &session, &assembled);
+            });
+            return Ok(());
+        }
         // Le tour est une tâche **détachée** : ni la requête ni l'abonné SSE ne l'annulent ;
         // les deux permis du verrou meurent avec elle (`Must` de `./manager.sdd`). Le jeton
         // `forward` ne vit que dans cette tâche, jamais dans la mémoire du gestionnaire. Un tour
@@ -953,11 +1128,13 @@ impl SessionManager {
     /// Résolution (`DEC-28` révisé le 2026-11-05) d'un contexte non hôte pour `open` : référence
     /// visible du type, `ContextType` amont (colonne `active`) et colonne `allowed_agents`,
     /// `lymaille::resolve_start` contre le catalogue d'agents (0.2.0), agent retenu et nature de
-    /// la session. Référence absente ou type inexistant/inutilisable :
-    /// `InvalidDefinition("context has no usable type")` ; type sans défaut sans agent explicite :
-    /// `InvalidDefinition("agent required: the context type has no default agent")` ; agent hors
-    /// de l'ensemble autorisé ou de nature incompatible avec le `session_kind` du type :
-    /// `Forbidden`.
+    /// la session. Amendement 0.11.0 (`DEC-39`) : la table du type se choisit sur le nom de la
+    /// référence au contexte du propriétaire — un nom `Private` est lu dans les types privés du
+    /// propriétaire du contexte, un `G_…` dans le catalogue. Référence absente ou type
+    /// inexistant/inutilisable : `InvalidDefinition("context has no usable type")` ; type sans
+    /// défaut sans agent explicite : `InvalidDefinition("agent required: the context type has no
+    /// default agent")` ; agent hors de l'ensemble autorisé ou de nature incompatible avec le
+    /// `session_kind` du type : `Forbidden`.
     async fn resolve_type_start(
         &self,
         stores: &LymailleStores,
@@ -972,7 +1149,11 @@ impl SessionManager {
                 "context has no usable type".to_string(),
             ));
         };
-        let Some((context_type, allowed)) = self.context_type(&reference).await? else {
+        // Amendement 0.11.0 (`DEC-39`) : un contexte personnel lit son `context_type` au
+        // propriétaire du contexte (le contexte privé n'est visible que du sien —
+        // `visible_context_type`) ; un contexte du catalogue ne référence que le catalogue.
+        let owner = (kind == IdKind::Private).then_some(caller.user_id);
+        let Some((context_type, allowed)) = self.context_type(&reference, owner).await? else {
             return Err(LymailleError::InvalidDefinition(
                 "context has no usable type".to_string(),
             ));
@@ -1088,17 +1269,34 @@ impl SessionManager {
             .map_err(|error| LymailleError::Store(crate::lymaille::store::db_text(&error)))
     }
 
-    /// Ligne du type de contexte (`DEC-28` révisé le 2026-11-05) : le `ContextType` amont (colonne
-    /// `active`), qui porte la nature (`session_kind`) et l'agent par défaut (`default_agent`),
-    /// plus la colonne miryad `allowed_agents`. Ligne absente, `active` nul ou JSON illisible —
-    /// type inexistant ou inutilisable : `Ok(None)`, le refus « aucun type exploitable » est posé
-    /// par l'appelant.
-    async fn context_type(&self, name: &str) -> Result<Option<(ContextType, Vec<String>)>, LymailleError> {
-        let select = Query::select()
+    /// Ligne du type de contexte (`DEC-28` révisé le 2026-11-05, amendement 0.11.0 `DEC-39`) : le
+    /// `ContextType` amont (colonne `active`), qui porte la nature (`session_kind`) et l'agent par
+    /// défaut (`default_agent`), plus la colonne miryad `allowed_agents`. Amendement 0.11.0 : la
+    /// table se choisit sur le nom de la référence — un nom `Private` est lu dans les types privés
+    /// du `owner` (table `miryad_lymaille_user_context_types`, filtrée par `owner_id`), un `G_…`
+    /// dans le catalogue ; le type d'un autre utilisateur est donc introuvable. Un nom qui ne se
+    /// classe pas (préfixe réservé, identifiant invalide) reste lu au catalogue — comportement
+    /// inchangé, le refus « aucun type exploitable » le couvre. Ligne absente, `active` nul ou JSON
+    /// illisible — type inexistant ou inutilisable : `Ok(None)`, le refus « aucun type exploitable »
+    /// est posé par l'appelant.
+    async fn context_type(
+        &self,
+        name: &str,
+        owner: Option<i32>,
+    ) -> Result<Option<(ContextType, Vec<String>)>, LymailleError> {
+        let prive = owner.is_some() && matches!(classify(name), Ok(IdKind::Private));
+        let mut select = Query::select();
+        select
             .columns([Alias::new("active"), Alias::new("allowed_agents")])
-            .from(Alias::new(CATALOG_CONTEXT_TYPES_TABLE))
-            .and_where(Expr::col(Alias::new("name")).eq(name))
-            .to_owned();
+            .from(Alias::new(if prive {
+                USER_CONTEXT_TYPES_TABLE
+            } else {
+                CATALOG_CONTEXT_TYPES_TABLE
+            }));
+        select.and_where(Expr::col(Alias::new("name")).eq(name));
+        if let Some(owner) = owner.filter(|_| prive) {
+            select.and_where(Expr::col(Alias::new("owner_id")).eq(owner));
+        }
         let row = self
             .inner
             .deps

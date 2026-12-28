@@ -44,6 +44,13 @@ const MAX_BODY_BYTES: usize = 64 * 1024;
 /// les autres routes gardent `MAX_BODY_BYTES`.
 const MAX_MEMORY_BODY_BYTES: usize = 512 * 1024;
 
+/// Borne du corps de `POST /conversations/{id}/messages` (amendement 0.11.0 images de
+/// `./routes.sdd`, tâche 0.11.0 de `./mod.sdd`) : 32 Mio au lieu de 64 Ko, pour que les images
+/// en base64 passent ; le texte reste borné à 32 Ko par le handler (`./routes.rs`). Posée par
+/// méthode sur cette route (la couche méthode prime sur la couche routeur) ; les autres routes
+/// gardent `MAX_BODY_BYTES`.
+const MAX_MESSAGE_BODY_BYTES: usize = 32 * 1024 * 1024;
+
 /// Routeur des conversations interactives, à merger par l'application consommatrice (DSD
 /// `FR-12`, `DEC-25`). `manager` est un `Extension` propre au routeur, jamais un état global ;
 /// `S` est l'état de l'application, dont le `MiryadAuthState` est extrait pour l'extracteur
@@ -71,7 +78,16 @@ where
                 "/conversations",
                 post(routes::create_conversation).get(routes::list_conversations),
             )
-            .route("/conversations/{id}/messages", post(routes::send_message))
+            // Amendement 0.11.0 (images) : le corps de l'envoi de message porte sa propre borne
+            // de 32 Mio (la couche posée ici prime sur la couche routeur de 64 Ko posée plus bas
+            // — chaque `DefaultBodyLimitService` insère sa borne dans les extensions de la
+            // requête, la dernière insertion l'emportant), pour que les images en base64 passent.
+            // Le texte reste borné à 32 Ko par le handler ; les autres routes gardent la borne
+            // routeur.
+            .route(
+                "/conversations/{id}/messages",
+                post(routes::send_message).layer(DefaultBodyLimit::max(MAX_MESSAGE_BODY_BYTES)),
+            )
             .route("/conversations/{id}/events", get(sse::events))
             .route("/conversations/{id}/history", get(routes::history))
             .route("/conversations/{id}/cancel", post(routes::cancel_conversation))
@@ -107,7 +123,8 @@ where
 mod tests {
     //! Scénarios d'agrégation de `./mod.sdd` : table exacte des quinze routes servies, refus
     //! anonyme `401`, slash final non normalisé, corps borné à 64 Ko — sauf les deux routes
-    //! d'écriture de la mémoire, bornées à 512 Ko (amendement 2026-12-23).
+    //! d'écriture de la mémoire, bornées à 512 Ko (amendement 2026-12-23), et
+    //! `POST /conversations/{id}/messages`, borné à 32 Mio (amendement 0.11.0 images).
 
     use super::conversations_router;
     use crate::lymaille::http::routes::fix;
@@ -372,6 +389,74 @@ mod tests {
             status,
             StatusCode::UNPROCESSABLE_ENTITY,
             "les routes hors mémoire restent bornées à 64 Ko"
+        );
+    }
+
+    /// Amendement 0.11.0 (images) de `./routes.sdd` et tâche 0.11.0 de `./mod.sdd` : le corps
+    /// de `POST /conversations/{id}/messages` a sa propre borne — 32 Mio au lieu de 64 Ko, pour
+    /// que les images en base64 passent. Un corps d'image de plus de 64 Ko passe (202 sur un
+    /// profil vision), un corps de plus de 32 Mio est refusé (422, le même texte fixe que tout
+    /// corps invalide — `RestError` n'a pas de variante 413), et les autres routes gardent
+    /// 64 Ko (verrouillé par `le_corps_est_borne_a_64_ko` ci-dessus).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn le_corps_des_messages_a_sa_propre_borne_de_32_mio() {
+        let (db, _hub, manager) = fix::setup().await;
+        fix::profil_avec_vision(&db).await;
+        let alice = fix::token_for(&db, "alice").await;
+        let app = conversations_router(manager).with_state(fix::test_state(db));
+
+        // Une conversation ouverte, pour un identifiant réel.
+        let request = json_request(
+            Method::POST,
+            "/api/v1/lymaille/conversations",
+            &alice,
+            Body::from(json!({ "context": "c1" }).to_string()),
+        );
+        let response = app.clone().oneshot(request).await.expect("le routeur repond");
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("corps lisible");
+        let value: serde_json::Value = serde_json::from_slice(&bytes).expect("l'ouverture rend du JSON");
+        let id = value["id"].as_str().expect("un id est rendu").to_owned();
+
+        // Un corps de plus de 64 Ko (image de 100 Ko, ~137 Ko en base64) : il passe la borne
+        // de 32 Mio de la route — l'image valide (profil vision) part en 202.
+        let request = json_request(
+            Method::POST,
+            &format!("/api/v1/lymaille/conversations/{id}/messages"),
+            &alice,
+            Body::from(
+                json!({
+                    "text": "regarde",
+                    "images": [{ "mediaType": "image/png", "data": fix::image_png_base64(100 * 1024) }],
+                })
+                .to_string(),
+            ),
+        );
+        let status = app
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("le routeur repond")
+            .status();
+        assert_eq!(
+            status,
+            StatusCode::ACCEPTED,
+            "un corps de plus de 64 Ko passe la borne de 32 Mio de la route des messages"
+        );
+
+        // Au-delà de 32 Mio : refusé (422, même texte fixe que tout corps invalide).
+        let request = json_request(
+            Method::POST,
+            &format!("/api/v1/lymaille/conversations/{id}/messages"),
+            &alice,
+            Body::from("p".repeat(33 * 1024 * 1024)),
+        );
+        let status = app.oneshot(request).await.expect("le routeur repond").status();
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "un corps de plus de 32 Mio est refusé"
         );
     }
 }

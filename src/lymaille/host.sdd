@@ -17,6 +17,7 @@ References:
   `lymaille::ToolsetContext`
 
 Must:
+  **Amendement 0.11.0 (délégation)** — deux méthodes de plus, à défaut neutre : `delegation_subagents(context, caller) -> Result<Option<Vec<String>>, HostError>` (défaut `None` : la liste de la définition s'applique ; `Some` la REMPLACE, vide = aucune délégation) et `delegation_targets(context, caller) -> Result<Vec<(String, String)>, HostError>` (défaut vide) : les couples (cible désignable, identifiant `H_…` du contexte où le sous-agent travaille alors). `context` est l'identifiant du contexte de la session.
   `#[async_trait] pub trait LymailleHost: Send + Sync` (objet-trait : l'application le fournit en `Arc<dyn LymailleHost>`), cinq méthodes (deux d'origine, trois de l'amendement du 2026-11-13) avec une
     implémentation **par défaut** (l'hôte n'implémente que ce qu'il fournit) :
     `async fn resolve_mcp(&self, request: &McpRequest<'_>, caller: &CallerPrincipal) -> Result<McpDecision, HostError>` — défaut `Ok(Unprovided)`.
@@ -65,6 +66,7 @@ Exposes:
   `LymailleHost`, `McpRequest`, `McpDecision`, `McpGrant`, `ScriptGrants`, `HostError`, `SharedHost`
 
 Tasks:
+  [ ] 0.11.0 : `delegation_subagents` et `delegation_targets` ; tests des défauts d'abord.
   [x] Amendement 2026-12-26 : test d'abord (défaut `false`, hôte qui accorde), puis la méthode.
       Validé 2026-12-27 : validator Sonnet (deux passes, dernier écart `refresh` corrigé), CI et E2E réel verts sur feat/0.10.0.
   [x] Tests d'abord (hôte factice : défauts, `is_expired`, `Debug` opaque), puis ./host.rs. Spec approuvée le 2026-11-04 ; validé 2026-11-04 (validator PASS checkpoint 2 — les 4 `Scenario` verrouillés, objet-trait prouvé).

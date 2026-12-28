@@ -17,6 +17,7 @@ References:
   ./definitions/context_type.sdd — colonne `script_grants`
 
 Must:
+  **Amendement 0.11.0 (`DEC-39`)** — seul un `context_type` en `G_…` désigne un type du catalogue. Tout autre nom est un type privé, qui n'apporte aucun droit de script : `Forbidden("script grants unavailable")`, sans jamais lire le catalogue par ce nom.
   **Amendement 2026-12-16 (`prometheus`, `loki`, `diag` dans les scripts, DSD `lymaille#DEC-38`, `dashboards#DEC-7`)** : `ScriptDeps::with_upstream(self, upstream: Arc<UpstreamModules>) -> Self` (`#[must_use]`) ;
     sans appel, aucun client : comportement inchangé, et aucun appelant existant de `ScriptDeps::new` ne change. Au point 3, un module `prometheus`, `loki` ou `diag` (sa feature compilée) est monté sur le moteur du script
     si et seulement si `script_grants.modules` le nomme **et** qu'un client est fourni. Un module demandé dont la politique est `AdminOnly`, pour un spectateur non admin (principal du point 1), fait échouer `run` par
@@ -62,6 +63,8 @@ Exposes:
   `ScriptRunner`, `ScriptDeps`, `ScriptLimits`
 
 Tasks:
+  [x] 0.11.0 : règle ci-dessus ; test d'abord (vu échouer).
+    Validé 2026-12-27 (validator Sonnet PASS, tests all-features et clippy verts).
   [x] Cohérence #77 (1), appliquée 2026-11-14 par spec-dd, confirmée par Sébastien le 2026-11-16 : le Then du Scenario « un script agit sous les droits de son spectateur » attendait `ScriptFailed` (`forbidden`) pour l'`update` d'autrui ; la fixture
     `recipes` étant lecture `OwnerOnly`, l'arbitrage `./../rest/core.sdd` du 2026-11-13 rend le refus en `not found` (404 uniforme, pas d'oracle d'existence). Le Then est amendé en conséquence ; le rendu `forbidden` par le
     script reste verrouillé ailleurs dans le fichier (fixture `AdminOnly` du Scenario des modules d'hôte, `static_verdict` non affecté par #77). L'assertion du test suit l'amendement — seul le texte du motif change.
@@ -212,3 +215,8 @@ Scenario: un module d'hôte ne remplace pas un module amont (features diag et ly
   Given un client diag et un module d'hôte nommé `diag`, tous deux accordés
   When `run` est appelé
   Then il échoue en `Forbidden` sans évaluation
+
+Scenario: un type privé n'emprunte pas les droits du catalogue
+  Given un contexte personnel désignant `t`, et une ligne nue `t` au catalogue qui accorde le module `view`
+  When un script est lancé dans ce contexte
+  Then `Forbidden("script grants unavailable")`

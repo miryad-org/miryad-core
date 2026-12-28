@@ -167,8 +167,9 @@ pub(crate) fn validate(params: SearchParams) -> Result<ValidParams, EmbeddingErr
 /// Échappement LIKE du motif de repli (`./search.sdd`, `Must`) : `\`, `%` et `_` échappés par
 /// `\` — PostgreSQL est appelé sans `ESCAPE`, sa convention d'échappement est donc le
 /// backslash dans le motif. Le backslash est traité en premier, sinon il échapperait les
-/// échappements produits ensuite.
-fn echapper_ilike(texte: &str) -> String {
+/// échappements produits ensuite. Partagé avec la recherche mixte des Memory
+/// (`../lymaille/semantic.sdd`, étape 5), qui impose le même échappement.
+pub(crate) fn echapper_ilike(texte: &str) -> String {
     let mut motif = String::with_capacity(texte.len());
     for caractere in texte.chars() {
         match caractere {

@@ -173,6 +173,47 @@ pub trait LymailleHost: Send + Sync {
     ) -> Result<bool, HostError> {
         Ok(false)
     }
+
+    /// Rend la liste des sous-agents que l'hôte déclare pour le contexte `context` (l'
+    /// identifiant du contexte de la session) et `caller` (amendement 0.11.0, ./host.sdd) :
+    /// `Some` **remplace** la liste de la définition (`MainAgent::delegable`), une liste vide
+    /// valant aucune délégation ; `None` laisse la liste de la définition s'appliquer. Le
+    /// consommateur (./interactive/assemble.sdd) relit à chaque tour et un nom illisible pour
+    /// l'appelant n'est pas déclaré. Défaut : `Ok(None)` — la liste de la définition s'applique.
+    ///
+    /// # Errors
+    ///
+    /// `HostError` si la résolution d'hôte échoue — erreur sans contenu, cf.
+    /// [`LymailleHost::resolve_mcp`] ; le consommateur en fait un **échec du tour**, jamais un
+    /// échec ouvert ni un silence.
+    async fn delegation_subagents(
+        &self,
+        _context: &str,
+        _caller: &CallerPrincipal,
+    ) -> Result<Option<Vec<String>>, HostError> {
+        Ok(None)
+    }
+
+    /// Rend les cibles de délégation de l'hôte pour le contexte `context` (l'identifiant du
+    /// contexte de la session) et `caller` (amendement 0.11.0, ./host.sdd) : chaque couple est
+    /// (cible désignable, identifiant `H_…` du contexte où le sous-agent travaille alors). Le
+    /// consommateur (./interactive/assemble.sdd) les relit à chaque tour, résout chaque
+    /// contexte par [`LymailleHost::resolve_context`] (cible dont le contexte n'est pas rendu :
+    /// écartée) et les remet à la portée de tour du pilote (../driver/launcher.sdd). Défaut :
+    /// `Ok(vec![])` — aucune cible.
+    ///
+    /// # Errors
+    ///
+    /// `HostError` si la résolution d'hôte échoue — erreur sans contenu, cf.
+    /// [`LymailleHost::resolve_mcp`] ; le consommateur en fait un **échec du tour**, comme pour
+    /// [`LymailleHost::context_toolsets`].
+    async fn delegation_targets(
+        &self,
+        _context: &str,
+        _caller: &CallerPrincipal,
+    ) -> Result<Vec<(String, String)>, HostError> {
+        Ok(vec![])
+    }
 }
 
 /// Requête de [`LymailleHost::resolve_mcp`] : l'identifiant du contexte de la session et le rôle
@@ -783,5 +824,108 @@ mod tests {
             .await
             .expect("l'hôte répond sans panne");
         assert!(!ailleurs, "un autre contexte n'est pas accordé");
+    }
+
+    /// `Scenario` de la tâche « 0.11.0 » de ./host.sdd (moitié « défauts ») : un hôte qui
+    /// n'implémente pas `delegation_subagents` et `delegation_targets` rend `Ok(None)` puis
+    /// `Ok(vec![])` — la liste de la définition s'applique, aucune cible ; les deux méthodes
+    /// sont bien des méthodes à défaut du trait.
+    #[tokio::test]
+    async fn les_methodes_de_delegation_ont_un_defaut_neutre() {
+        struct EmptyHost;
+        #[async_trait]
+        impl LymailleHost for EmptyHost {}
+
+        let host: SharedHost = Arc::new(EmptyHost);
+        let liste = host
+            .delegation_subagents("G_home", &caller())
+            .await
+            .expect("le défaut de delegation_subagents ne peut pas échouer");
+        assert!(liste.is_none(), "attendu None par défaut, obtenu : {liste:?}");
+        let cibles = host
+            .delegation_targets("G_home", &caller())
+            .await
+            .expect("le défaut de delegation_targets ne peut pas échouer");
+        assert!(cibles.is_empty(), "aucune cible par défaut, obtenu : {cibles:?}");
+    }
+
+    /// `Scenario` de la tâche « 0.11.0 » de ./host.sdd (moitié « liste remplacée ») : l'hôte
+    /// qui implémente `delegation_subagents` REMPLACE la liste de la définition pour le contexte
+    /// de session (`Some` remplace, `None` ailleurs) ; la liste vide rendue par l'hôte = aucune
+    /// délégation.
+    #[tokio::test]
+    async fn un_hote_remplace_la_liste_de_delegation() {
+        struct HoteDelegation;
+        #[async_trait]
+        impl LymailleHost for HoteDelegation {
+            async fn delegation_subagents(
+                &self,
+                context: &str,
+                _caller: &CallerPrincipal,
+            ) -> Result<Option<Vec<String>>, HostError> {
+                if context == "G_home" {
+                    Ok(Some(vec!["sub1".to_owned(), "sub2".to_owned()]))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+
+        let host: SharedHost = Arc::new(HoteDelegation);
+        let liste = host
+            .delegation_subagents("G_home", &caller())
+            .await
+            .expect("l'hôte répond sans panne");
+        assert_eq!(
+            liste,
+            Some(vec!["sub1".to_owned(), "sub2".to_owned()]),
+            "la liste rendue par l'hôte remplace celle de la définition"
+        );
+        let ailleurs = host
+            .delegation_subagents("G_autre", &caller())
+            .await
+            .expect("l'hôte répond sans panne");
+        assert!(
+            ailleurs.is_none(),
+            "un autre contexte garde la liste de la définition : {ailleurs:?}"
+        );
+    }
+
+    /// `Scenario` de la tâche « 0.11.0 » de ./host.sdd (moitié « cibles ») : l'hôte qui
+    /// implémente `delegation_targets` rend les couples (cible désignable, identifiant `H_…` du
+    /// contexte où le sous-agent travaille alors) pour le contexte de session, et rien ailleurs.
+    #[tokio::test]
+    async fn un_hote_rend_des_cibles_de_delegation() {
+        struct HoteDelegation;
+        #[async_trait]
+        impl LymailleHost for HoteDelegation {
+            async fn delegation_targets(
+                &self,
+                context: &str,
+                _caller: &CallerPrincipal,
+            ) -> Result<Vec<(String, String)>, HostError> {
+                if context == "G_home" {
+                    Ok(vec![("dev".to_owned(), "H_b".to_owned())])
+                } else {
+                    Ok(vec![])
+                }
+            }
+        }
+
+        let host: SharedHost = Arc::new(HoteDelegation);
+        let cibles = host
+            .delegation_targets("G_home", &caller())
+            .await
+            .expect("l'hôte répond sans panne");
+        assert_eq!(
+            cibles,
+            vec![("dev".to_owned(), "H_b".to_owned())],
+            "le couple cible traversé"
+        );
+        let ailleurs = host
+            .delegation_targets("G_autre", &caller())
+            .await
+            .expect("l'hôte répond sans panne");
+        assert!(ailleurs.is_empty(), "un autre contexte n'a aucune cible");
     }
 }

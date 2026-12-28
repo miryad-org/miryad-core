@@ -314,8 +314,14 @@ fn agent(id: &str, kind: AgentKind) -> AgentDefinition {
     AgentDefinition::new(id.to_owned(), kind, "le prompt".to_owned()).with_profile("qwen".to_owned())
 }
 
-async fn put_type(
+/// Écrit une ligne de type privé active au nom du `owner_id` dans
+/// `miryad_lymaille_user_context_types` (types de contexte privés du propriétaire,
+/// amendement 0.11.0 `DEC-39`) : lue à l'ouverture d'un contexte personnel dont le
+/// `context_type` est de nom `Private`. Même forme que le catalogue, sans colonne
+/// `script_grants` (la table ne la porte pas).
+async fn put_type_prive(
     db: &DatabaseConnection,
+    owner_id: i32,
     name: &str,
     session_kind: Option<::lymaille::SessionKind>,
     default_agent: Option<&str>,
@@ -342,8 +348,9 @@ async fn put_type(
     let active = serde_json::to_value(context_type).expect("le type se serialise");
     let mut insert = Query::insert();
     insert
-        .into_table(Alias::new("miryad_lymaille_catalog_context_types"))
+        .into_table(Alias::new("miryad_lymaille_user_context_types"))
         .columns([
+            "owner_id",
             "name",
             "version",
             "allowed_agents",
@@ -352,6 +359,7 @@ async fn put_type(
             "created_at",
         ])
         .values(vec![
+            Expr::val(owner_id),
             Expr::val(name),
             Expr::val("1.0.0"),
             Expr::val(serde_json::Value::Array(
@@ -362,7 +370,7 @@ async fn put_type(
             Expr::val(chrono::Utc::now()),
         ])
         .expect("les colonnes et valeurs de fixture correspondent");
-    db.execute(&insert).await.expect("ligne de type inseree");
+    db.execute(&insert).await.expect("ligne de type privé insérée");
 }
 
 async fn inserer_contexte_prive(
@@ -530,14 +538,6 @@ async fn installe() -> DatabaseConnection {
     compte(&db, "eve", false).await;
     put_agent(&db, "alice", &agent("dev", AgentKind::Work)).await;
     put_agent(&db, "alice", &agent("a2", AgentKind::Work)).await;
-    put_type(
-        &db,
-        "t",
-        Some(::lymaille::SessionKind::Work),
-        Some("dev"),
-        &["dev"],
-    )
-    .await;
     let alice = Identity::new(db.clone())
         .resolve("alice")
         .await
@@ -548,6 +548,26 @@ async fn installe() -> DatabaseConnection {
         .await
         .expect("bob")
         .user_id;
+    // Amendement 0.11.0 (`DEC-39`) : le type `t` est un type privé — chaque propriétaire de
+    // contexte porte son propre type `t` (celui d'alice n'est pas visible de bob).
+    put_type_prive(
+        &db,
+        alice,
+        "t",
+        Some(::lymaille::SessionKind::Work),
+        Some("dev"),
+        &["dev"],
+    )
+    .await;
+    put_type_prive(
+        &db,
+        bob,
+        "t",
+        Some(::lymaille::SessionKind::Work),
+        Some("dev"),
+        &["dev"],
+    )
+    .await;
     inserer_contexte_prive(&db, alice, "c1", Some("t")).await;
     inserer_contexte_prive(&db, alice, "c2", Some("t")).await;
     inserer_contexte_prive(&db, bob, "c_bob", Some("t")).await;

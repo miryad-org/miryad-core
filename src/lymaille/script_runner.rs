@@ -165,7 +165,9 @@ impl ScriptRunner {
     ///
     /// - `LymailleError::UnknownSubject` : `subject` sans compte local.
     /// - `LymailleError::Forbidden` : contexte ou type absent, sans version active, ou
-    ///   `script_grants` illisible (`"script grants unavailable"`) ; rôle **requis** refusé
+    ///   `script_grants` illisible — ou une référence de type hors `G_…`, un type privé qui
+    ///   n'apporte aucun droit (amendement 0.11.0, `DEC-39`) (`"script grants unavailable"`) ;
+    ///   rôle **requis** refusé
     ///   (`"mcp server unavailable"`) ; module amont `AdminOnly` pour un spectateur non admin ou
     ///   en collision avec un module d'hôte du même nom (`"upstream module unavailable"`,
     ///   amendement 2026-12-16).
@@ -469,8 +471,10 @@ fn from_toolsets(error: ::lymaille::ToolsetsError) -> LymailleError {
 /// droits : pour un `G_…`/privé, sa référence de type, lue sur la **ligne** de ce contexte (la
 /// colonne `context_type` de la table d'origine ; `ToolsetContext` ne la porte pas) et la version
 /// active de ce type, dont le `script_grants` doit se lire : contexte ou type absent, sans active,
-/// ou grants illisible → l'échec fermé du `Must`. Un contexte `H_…` résolu visible par
-/// `resolve_context` n'a pas de type en base : ses droits viennent de
+/// ou grants illisible → l'échec fermé du `Must`. Amendement 0.11.0 (DSD `DEC-39`) : seule une
+/// référence de type en `G_…` désigne un type du catalogue — tout autre nom est un type privé,
+/// qui n'apporte aucun droit de script, et le catalogue n'est jamais lu par ce nom. Un contexte
+/// `H_…` résolu visible par `resolve_context` n'a pas de type en base : ses droits viennent de
 /// [`LymailleHost::script_grants`] (amendement du 2026-11-13, issue #70) ; hôte absent, méthode par
 /// défaut (`Ok(None)`) ou panne (`Err(HostError)`, sans contenu) → le même échec fermé.
 async fn resolve_grants(
@@ -525,6 +529,12 @@ async fn resolve_grants(
             let Some(type_reference) = type_reference else {
                 return Err(grants_unavailable());
             };
+            // Amendement 0.11.0 (DSD `DEC-39`) : seul un `context_type` en `G_…` désigne un
+            // type du catalogue ; tout autre nom est un type privé, qui n'apporte aucun droit
+            // de script — le catalogue n'est jamais lu par ce nom.
+            if !type_reference.starts_with("G_") {
+                return Err(grants_unavailable());
+            }
             let row = context_type::Entity::find()
                 .filter(context_type::Column::Name.eq(type_reference.as_str()))
                 .one(db)

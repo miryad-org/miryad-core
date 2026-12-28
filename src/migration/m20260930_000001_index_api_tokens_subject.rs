@@ -182,7 +182,10 @@ mod tests {
     /// fin, et l'amendement 2026-11-29 (case V3 du lot 3) qui ajoute la vectorisation des entrées
     /// de flux sous `feeds` **et** `embedding`, puis l'amendement 2026-12-12 (issues #119, #121)
     /// qui ajoute la relecture des définitions d'agents 0.3 sous `lymaille` et la clé
-    /// propriétaire des tableaux sous `dashboards`, chacune en dernier).
+    /// propriétaire des tableaux sous `dashboards`, chacune en dernier, puis l'amendement
+    /// 2026-12-27 (DSD `miryad-core/lymaille#DEC-39`) qui ajoute les types de contexte
+    /// personnels sous `lymaille` en toute fin de liste, puis l'amendement du 2026-12-28
+    /// (tâche 0.11.0 images) qui ajoute la table des images sous `lymaille` en toute fin.
     #[tokio::test]
     async fn get_migration_files_registers_the_index_migration_after_the_three_internals() {
         let files = Migrator::get_migration_files();
@@ -229,6 +232,14 @@ mod tests {
         expected.push("m20261212_000001_lymaille_legacy_agent_definitions");
         #[cfg(feature = "dashboards")]
         expected.push("m20261212_000002_dashboards_owner_fk");
+        // Amendement 2026-12-27 (DSD `miryad-core/lymaille#DEC-39`) : toute fin de liste, après
+        // l'entrée lymaille et, le cas échéant, la clé propriétaire.
+        #[cfg(feature = "lymaille")]
+        expected.push("m20261227_000001_lymaille_user_context_types");
+        // Amendement du 2026-12-28 (tâche 0.11.0 images) : toute fin de liste, après les types de
+        // contexte personnels.
+        #[cfg(feature = "lymaille")]
+        expected.push("m20261228_000001_lymaille_images");
 
         assert_eq!(
             names, expected,
@@ -244,10 +255,15 @@ mod tests {
              vectorisation des entrées de flux, ajoutée en toute fin de liste après la sienne, \
              et amendement 2026-12-12 (issues #119, #121) : sous `lymaille` c'est la relecture \
              des définitions d'agents 0.3, en toute fin après les brouillons, et sous \
-             `dashboards` c'est la clé propriétaire qui ferme la liste \
+             `dashboards` c'est la clé propriétaire qui ferme la liste, et amendement \
+             2026-12-27 (DSD `miryad-core/lymaille#DEC-39`) : sous `lymaille` ce sont les \
+             types de contexte personnels qui ferment la liste, en toute fin, et amendement \
+             du 2026-12-28 (tâche 0.11.0 images) : sous `lymaille` ce sont les images qui \
+             ferment la liste, en toute fin \
              (amendements 2026-10-06, 2026-11-02, \
              2026-11-03, du 2026-11-13, du 2026-11-14, du 2026-11-22, du 2026-11-24, du \
-             2026-11-26, du 2026-11-27, du 2026-11-29 et du 2026-12-12)"
+             2026-11-26, du 2026-11-27, du 2026-11-29, du 2026-12-12, du 2026-12-27 et du \
+             2026-12-28)"
         );
     }
 }

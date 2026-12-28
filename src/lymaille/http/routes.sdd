@@ -19,6 +19,7 @@ References:
   ../../rest/error.sdd — @RestError ; /dsd/miryad-core/lymaille.md — `FR-12`, `DEC-25`, `AC-16`
 
 Must:
+  **Amendement 0.11.0 (images)** — le corps d'un message accepte `images` (facultatif) : `[{ "mediaType": "image/png" | "image/jpeg" | "image/webp", "data": base64 }]`. Le plafond du corps de CETTE route passe à 32 Mio ; le texte reste à 32 Ko. Base64 ou type invalides : `422` à texte fixe. Un refus des contrôles d'image de `lymaille` : `422` portant son identifiant ; toute autre erreur, assemblage compris, sort à texte fixe. Le type TypeScript du corps est exporté avec le champ.
   `POST /conversations` : corps `{ "context": "…", "agent": "…" }` — `context` obligatoire (nom de contexte : `G_…`, privé ou `H_…`), `agent`
     optionnel (sinon l'agent par défaut du type du contexte, `../interactive/manager.sdd`) → `201` `{ "id", "kind", "agent_id", "context" }`
     (`SessionHandle`, nature résolue par le type — DEC-28) ; corps sans `context` ou avec un champ inconnu → `422` ; les erreurs d'ouverture
@@ -65,6 +66,7 @@ Scenario: échec, durée et skills à la relecture
   Then le `Script` porte sa durée et son erreur, un `Skill` porte la requête et le résultat, l'ancien appel rend `0` et `None`
 
 Tasks:
+  [ ] 0.11.0 images : après manager.sdd ; tests d'abord.
   [x] #151/#152 (2026-12-24, `lymaille` 0.7.5) : avec `?scripts=true`, le `Script` relu porte `duration_ms` et `error` tirés de `outcome` (absent : `0` et `None`, comme avant) ; un appel `skill` persisté est suivi d'un événement `Skill` reconstruit des arguments de l'appel et de son résultat (`result` pour une liste ou une recherche, rien pour un chargement), masqué et borné comme un script. Sans l'option, rendu inchangé. Tests d'abord.
   [x] Littéraux `AssembleDeps` (L1, modules amont, 2026-12-06, voir la tâche « Modules amont » de ../interactive/assemble.sdd) : dans les tests de ./routes.rs, chaque littéral `AssembleDeps { … }` gagne `upstream: Arc::default()` — mécanique, aucun comportement ne change ; après ../interactive/assemble.sdd (champ ajouté), même lot, branche `feat/upstream`.
     Validé 2026-12-06 (synthèse validator PASS, aucun écart bloquant : fmt ; tests `lymaille::` sur `complet` (624 passés) et `vanyline` (607) ; clippy `--all-targets -D warnings` rc 0 sur `complet`, `vanyline`, `defaut`, `socle`, `lymaille` seule et chaque sous-feature seule ; `cargo doc` sans erreur dans les fichiers touchés ; `specdd lint` 0 erreur ; aucun `dead_code`). Un littéral par `upstream: Arc::default()`, aucun autre changement ; `grep -rn 'AssembleDeps {' src tests` ne laisse aucun littéral sans le champ.

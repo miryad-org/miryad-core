@@ -90,6 +90,35 @@ pub const KNOWN_EVENT_TYPES: &[&str] = &[
     "host",
 ];
 
+/// Réécrit au catalogue le profil `qwen` **avec** la déclaration vision (amendement 0.11.0
+/// images, `./routes.sdd`) : `wire_catalog` l'écrit sans vision ; ce fixture le réécrit (même
+/// nom, upsert). Le profil est relu à l'assemblage de chaque tour, donc réécrire avant l'envoi
+/// suffit. Motif de `../interactive/manager/tests.rs` (`ecrire_profil_qwen`).
+pub async fn profil_avec_vision(db: &DatabaseConnection) {
+    LymailleStores::new(db.clone(), "root".to_owned())
+        .profiles()
+        .put_profile(
+            &ModelProfile::new("qwen".to_owned(), "local".to_owned(), "qwen-test".to_owned())
+                .with_context_size(262_144)
+                .with_vision(true),
+        )
+        .await
+        .expect("le profil vision s'écrit");
+}
+
+/// Les octets d'un PNG de `taille` octets en base64 standard (amendement 0.11.0 images) : la
+/// signature PNG puis des zéros — les premiers octets doivent correspondre au type déclaré
+/// (`lymaille` `ImageData::check`), le reste est de la charge. Sert aux tests de la route des
+/// messages (image valide) et de sa borne de corps (`./mod.sdd`, 32 Mio).
+pub fn image_png_base64(taille: usize) -> String {
+    use base64::Engine as _;
+    let signature = [0x89_u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let charge = taille.saturating_sub(signature.len());
+    let mut octets = signature.to_vec();
+    octets.extend(std::iter::repeat_n(0_u8, charge));
+    base64::engine::general_purpose::STANDARD.encode(octets)
+}
+
 pub async fn compte(db: &DatabaseConnection, subject: &str, admin: bool) {
     let account = resolve_user(db, subject, None)
         .await
@@ -133,6 +162,16 @@ pub fn agent(id: &str, kind: AgentKind) -> AgentDefinition {
     AgentDefinition::new(id.to_owned(), kind, "le prompt".to_owned()).with_profile("qwen".to_owned())
 }
 
+/// Agent `work` désignant un profil **inconnu** du catalogue (amendement 0.11.0 images,
+/// `Scenario` « une panne d'assemblage d'un envoi avec image ne sort pas vers le client » de
+/// `../interactive/manager.sdd`) : `put_agent` ne contrôle pas l'existence du profil (seule la
+/// définition de l'agent), la panne naît à l'assemblage — `resolve_profile` la rend en
+/// `InvalidDefinition` à détail interne (`from_agents`).
+pub fn agent_profil_inconnu(id: &str) -> AgentDefinition {
+    AgentDefinition::new(id.to_owned(), AgentKind::Work, "le prompt".to_owned())
+        .with_profile("profil-inconnu".to_owned())
+}
+
 pub async fn put_agent(db: &DatabaseConnection, owner: &str, definition: &AgentDefinition) {
     LymailleStores::new(db.clone(), owner.to_owned())
         .agents()
@@ -141,8 +180,14 @@ pub async fn put_agent(db: &DatabaseConnection, owner: &str, definition: &AgentD
         .expect("le proprietaire ecrit son agent");
 }
 
-pub async fn put_type(
+/// Écrit une ligne de type privé active au nom du `owner_id` dans
+/// `miryad_lymaille_user_context_types` (types de contexte privés du propriétaire,
+/// amendement 0.11.0 `DEC-39`) : lue à l'ouverture d'un contexte personnel dont le
+/// `context_type` est de nom `Private`. Même forme que le catalogue, sans colonne
+/// `script_grants` (la table ne la porte pas).
+pub async fn put_type_prive(
     db: &DatabaseConnection,
+    owner_id: i32,
     name: &str,
     session_kind: Option<::lymaille::SessionKind>,
     default_agent: Option<&str>,
@@ -169,8 +214,9 @@ pub async fn put_type(
     let active = serde_json::to_value(context_type).expect("le type se serialise");
     let mut insert = Query::insert();
     insert
-        .into_table(Alias::new("miryad_lymaille_catalog_context_types"))
+        .into_table(Alias::new("miryad_lymaille_user_context_types"))
         .columns([
+            "owner_id",
             "name",
             "version",
             "allowed_agents",
@@ -179,6 +225,7 @@ pub async fn put_type(
             "created_at",
         ])
         .values(vec![
+            Expr::val(owner_id),
             Expr::val(name),
             Expr::val("1.0.0"),
             Expr::val(serde_json::Value::Array(
@@ -189,7 +236,7 @@ pub async fn put_type(
             Expr::val(chrono::Utc::now()),
         ])
         .expect("les colonnes et valeurs de fixture correspondent");
-    db.execute(&insert).await.expect("ligne de type inseree");
+    db.execute(&insert).await.expect("ligne de type privé insérée");
 }
 
 pub async fn inserer_contexte_prive(
@@ -453,15 +500,16 @@ pub async fn setup() -> (DatabaseConnection, Arc<EventHub>, SessionManager) {
     compte(&db, "alice", false).await;
     compte(&db, "bob", false).await;
     put_agent(&db, "alice", &agent("dev", AgentKind::Work)).await;
-    put_type(
+    let alice = user_id(&db, "alice").await;
+    put_type_prive(
         &db,
+        alice,
         "t",
         Some(::lymaille::SessionKind::Work),
         Some("dev"),
         &["dev"],
     )
     .await;
-    let alice = user_id(&db, "alice").await;
     inserer_contexte_prive(&db, alice, "c1", Some("t")).await;
     let hub = Arc::new(EventHub::new(None, 256));
     let provider = Arc::new(ScriptedProvider::new(vec![
@@ -483,15 +531,16 @@ pub async fn setup_with(hang: Arc<Hang>) -> (DatabaseConnection, Arc<EventHub>, 
     compte(&db, "alice", false).await;
     compte(&db, "bob", false).await;
     put_agent(&db, "alice", &agent("dev", AgentKind::Work)).await;
-    put_type(
+    let alice = user_id(&db, "alice").await;
+    put_type_prive(
         &db,
+        alice,
         "t",
         Some(::lymaille::SessionKind::Work),
         Some("dev"),
         &["dev"],
     )
     .await;
-    let alice = user_id(&db, "alice").await;
     inserer_contexte_prive(&db, alice, "c1", Some("t")).await;
     let hub = Arc::new(EventHub::new(None, 256));
     let manager = SessionManager::new(deps_with(

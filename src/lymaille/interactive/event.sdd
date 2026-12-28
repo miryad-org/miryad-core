@@ -39,7 +39,7 @@ Must:
   `impl From<&Event> for SessionEvent` — **infaillible** : variante amont reflétée → variante typée équivalente ; autre variante → `Other { name }`. Les champs textuels sont recopiés tels
     quels (déjà masqués par `lymaille`, jamais un secret) ; le `result` d'un `Script` est celui, déjà tronqué, de `ScriptRecord::result`.
   **Amendement du 2026-11-13 (issue #72, arbitré : une seule fonction d'export)** : `export_typescript(dir)` écrit **aussi** un fichier `.ts` par type de définition de `lymaille` (`AgentDefinition`, `ModelProfile`, `Provider`,
-    `Toolset` avec `Skill`, `TypeRequirement`, `ParamDecl`, `RoleDecl`, `ContextType` avec `RoleSpec`, `ToolsetContext` avec `ContextLevel` — dérive `TS` amont, `lymaille` 0.3.0), par `Model` des dix ressources de
+    `Toolset` avec `Skill`, `TypeRequirement`, `ParamDecl`, `RoleDecl`, `ContextType` avec `RoleSpec`, `ToolsetContext` avec `ContextLevel` — dérive `TS` amont, `lymaille` 0.3.0), par `Model` des onze ressources de
     ../definitions/ (`ts_rs::TS` de chacun) et par corps de requête et de réponse de la surface de session de ../http/routes.sdd ; un seul appel, un seul répertoire, la liste rendue contient tous les chemins écrits, et inclut la fermeture complète des types importés par ces fichiers (`AgentKind`, `SandboxLimits`, `SamplingParams`, `ReplayMode`, `ProviderLevel`, `SessionKind`, et `serde_json/JsonValue.ts`, cible figée par la macro) (arbitré par Sébastien le 2026-11-16) ;
     idempotence et erreur `Store(…)` inchangées. L'ensemble des fichiers est **déterministe** (mêmes octets à chaque appel, sans horodatage).
   **Amendement du 2026-11-17 (issue #93, arbitré)** : le fichier d'un `Model` de ressource porte le nom du type TypeScript qu'il déclare, `<PascalCase(entité)>Model.ts` (`AgentModel.ts`, `PrivateAgentModel.ts`, `ProfileModel.ts`, `ProviderModel.ts`, `ToolsetModel.ts`, `PrivateToolsetModel.ts`, `ContextTypeModel.ts`, `McpServerModel.ts`, `CatalogContextModel.ts`, `UserContextModel.ts`), pour les dix, et non plus le nom de l'entité en minuscules : `provider.ts` et `Provider.ts` (type de `lymaille`), `toolset.ts` et `Toolset.ts`, ne différaient que par la casse (refus de `tsc`, TS1149, et perte d'un fichier sur un système de fichiers insensible à la casse). Aucun nom de fichier de la liste rendue ne doit être égal à un autre à la casse près. Le nom du type TS (`#[ts(rename)]`) est déjà `<…>Model` : seul le nom de fichier change.
@@ -77,6 +77,8 @@ Scenario: appel de skill
   Then `type` vaut `skill`, les champs sont repris tels quels, `agent` est vide
 
 Tasks:
+  [x] 0.11.0 : le `Model` de `private_context_type` est exporté (`PrivateContextTypeModel.ts`) comme les autres ; onze `Model` ; test d'abord (liste attendue des exports).
+    Validé 2026-12-27 (validator Sonnet PASS, tests all-features et clippy verts).
   [x] #151 : variante `Skill { agent, form, query, name, document, result, error }` (`form` ∈ `list`, `search`, `load`), issue de `EventKind::SkillCall` de `lymaille`, identique en direct et à la relecture hormis `agent`, exportée en TypeScript. Tests d'abord.
   [x] Alignement `lymaille` 0.2.0 (2026-11-05) — rouverte le 2026-11-06 : livrée au niveau du lot (commit fce0732), à refermer par un cycle qui la touche (un commit par case) : variante `EmptyResponse { will_retry }` (miroir de `EventKind::EmptyResponse`, sinon elle tomberait dans `Other { name }` et le client ne verrait pas le nouvel essai) ; la `From<&Event>` reste infaillible ; test d'abord (conversion + sérialisation `type` = `empty_response`), puis ./event.rs. Avant la tâche « historique complet ».
     Validé 2026-11-06 (validator PASS clôture : variante typée, conversion infaillible, test `une_reponse_vide_est_miroitee_en_empty_response` avec verrou « pas un Other » et `will_retry` des deux valeurs).
@@ -166,7 +168,7 @@ Scenario: un message utilisateur et un appel d'outil se sérialisent sous des no
 Scenario: l'export couvre les définitions, les lignes et les corps de session
   Given un répertoire temporaire
   When `export_typescript(dir)` est appelé, puis une seconde fois
-  Then un fichier existe pour chacun des types de définition de `lymaille`, des dix `Model` et des corps de session, les chemins rendus les listent tous ; le second appel rend les mêmes chemins et les mêmes octets
+  Then un fichier existe pour chacun des types de définition de `lymaille`, des onze `Model` et des corps de session, les chemins rendus les listent tous ; le second appel rend les mêmes chemins et les mêmes octets
 
 Scenario: chaque déclaration exportée correspond à la sérialisation serde
   Given, pour chaque type de définition, une valeur construite par la crate (constructeurs de `lymaille`) et sérialisée en JSON

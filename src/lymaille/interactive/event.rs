@@ -449,7 +449,7 @@ pub fn export_typescript(dir: &Path) -> Result<Vec<PathBuf>, LymailleError> {
         export_one::<::lymaille::Toolset>(dir, "Toolset"),
         export_one::<::lymaille::ContextType>(dir, "ContextType"),
         export_one::<::lymaille::ToolsetContext>(dir, "ToolsetContext"),
-        // Les `Model` des dix ressources, un fichier par entité (nom du `Scenario` de chaque
+        // Les `Model` des onze ressources, un fichier par entité (nom du `Scenario` de chaque
         // spec de `../definitions/`).
         export_one::<crate::lymaille::definitions::agent::Model>(dir, "AgentModel"),
         export_one::<crate::lymaille::definitions::private_agent::Model>(dir, "PrivateAgentModel"),
@@ -461,6 +461,12 @@ pub fn export_typescript(dir: &Path) -> Result<Vec<PathBuf>, LymailleError> {
         export_one::<crate::lymaille::definitions::mcp_server::Model>(dir, "McpServerModel"),
         export_one::<crate::lymaille::definitions::catalog_context::Model>(dir, "CatalogContextModel"),
         export_one::<crate::lymaille::definitions::user_context::Model>(dir, "UserContextModel"),
+        // Case 0.11.0 de ./event.sdd : le `Model` des types de contexte personnels, exporté
+        // comme les dix autres (`#[ts(rename = "PrivateContextTypeModel")]`).
+        export_one::<crate::lymaille::definitions::private_context_type::Model>(
+            dir,
+            "PrivateContextTypeModel",
+        ),
         // Les corps de la surface de session (../http/routes.sdd).
         export_one::<crate::lymaille::http::routes::CreateBody>(dir, "CreateBody"),
         export_one::<crate::lymaille::http::routes::TextBody>(dir, "TextBody"),
@@ -1452,10 +1458,10 @@ pub(crate) mod tests {
     /// Les chemins attendus de `export_typescript` — le contrat de l'amendement du 2026-11-13
     /// (issue #72) : trois fichiers d'événements, le helper `JsonValue` des déclarations amont,
     /// les types que les définitions de `lymaille` importent, les six types de définition, les
-    /// dix `Model` (fichiers nommés d'après l'entité, comme les `Scenario` de
-    /// `../definitions/*.sdd`) et les neuf corps de la surface de session
-    /// (`../http/routes.sdd`).
-    const EXPECTED_EXPORTS: [&str; 42] = [
+    /// onze `Model` (fichiers nommés d'après l'entité, comme les `Scenario` de
+    /// `../definitions/*.sdd`, case 0.11.0 de ./event.sdd) et les neuf corps de la surface de
+    /// session (`../http/routes.sdd`).
+    const EXPECTED_EXPORTS: [&str; 43] = [
         "SessionEvent.ts",
         "SessionEventKind.ts",
         "SessionOutcome.ts",
@@ -1489,6 +1495,7 @@ pub(crate) mod tests {
         "McpServerModel.ts",
         "CatalogContextModel.ts",
         "UserContextModel.ts",
+        "PrivateContextTypeModel.ts",
         "CreateBody.ts",
         "TextBody.ts",
         "SessionBody.ts",

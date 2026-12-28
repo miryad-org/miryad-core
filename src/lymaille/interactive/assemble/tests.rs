@@ -18,12 +18,15 @@ use crate::users::membership::sync_group_memberships;
 use crate::users::resolve_user;
 #[cfg(feature = "workflow")]
 use crate::workflow::subagent_step::{SubagentDeps, SubagentStep};
+#[cfg(feature = "workflow")]
+use ::lymaille::RunOutcome;
 use ::lymaille::rhai_pad_definition;
 use ::lymaille::{
     AgentKind, ContextLevel, ModelProfile, ProviderLevel, Redactor, RunEnv, RunStatus, ScriptedProvider,
     ToolsetContext,
 };
 use ::lymaille::{BoundaryKind, ManualClock, Presentation, Skill, ToolCall, builtin_rhai_pad_skill};
+use ::lymaille::{ImageData, ImageMediaType};
 use ::lymaille::{McpConnector, McpError, McpLister, McpTool};
 #[cfg(feature = "workflow")]
 use ::lymaille::{McpNotification, SubagentStatus, Watcher, WatcherAction};
@@ -756,6 +759,116 @@ impl crate::lymaille::host::LymailleHost for HoteReference {
     }
 }
 
+/// Hôte fixture de l'amendement 0.11.0 (`./assemble.sdd`, DSD
+/// `agent-sessions/delegation#FR-19`) : la liste des sous-agents est commutable en cours de test
+/// (`None` = la liste de la définition s'applique, `Some` la remplace — vide = aucune délégation),
+/// les cibles sont des couples (nom désignable, identifiant `H_…`) et chaque identifiant résout
+/// au contexte posé (`Err(())` = le `resolve_context` de l'hôte est en panne). Les drapeaux de
+/// panne rendent `delegation_subagents` / `delegation_targets` en échec — l'amendement 0.11.0
+/// fait échouer le tour sur une panne de l'hôte.
+#[cfg(feature = "workflow")]
+struct HoteDelegation {
+    sous_agents: Mutex<Option<Vec<String>>>,
+    cibles: Mutex<Vec<(String, String)>>,
+    contextes: Mutex<BTreeMap<String, Result<ToolsetContext, ()>>>,
+    panne_liste: bool,
+    panne_cibles: bool,
+}
+
+#[cfg(feature = "workflow")]
+impl HoteDelegation {
+    fn nouveau() -> Arc<Self> {
+        Arc::new(Self {
+            sous_agents: Mutex::new(None),
+            cibles: Mutex::new(Vec::new()),
+            contextes: Mutex::new(BTreeMap::new()),
+            panne_liste: false,
+            panne_cibles: false,
+        })
+    }
+
+    fn en_panne(panne_liste: bool, panne_cibles: bool) -> Arc<Self> {
+        Arc::new(Self {
+            sous_agents: Mutex::new(None),
+            cibles: Mutex::new(Vec::new()),
+            contextes: Mutex::new(BTreeMap::new()),
+            panne_liste,
+            panne_cibles,
+        })
+    }
+
+    fn set_liste(&self, liste: Option<&[&str]>) {
+        *self.sous_agents.lock().expect("verrou de l'hôte") =
+            liste.map(|noms| noms.iter().map(|nom| (*nom).to_owned()).collect());
+    }
+
+    fn set_cibles(&self, cibles: &[(&str, &str)]) {
+        *self.cibles.lock().expect("verrou de l'hôte") = cibles
+            .iter()
+            .map(|(cible, identifiant)| ((*cible).to_owned(), (*identifiant).to_owned()))
+            .collect();
+    }
+
+    fn poser_contexte(&self, identifiant: &str, contexte: Result<ToolsetContext, ()>) {
+        self.contextes
+            .lock()
+            .expect("verrou de l'hôte")
+            .insert(identifiant.to_owned(), contexte);
+    }
+}
+
+#[cfg(feature = "workflow")]
+#[::async_trait::async_trait]
+impl crate::lymaille::host::LymailleHost for HoteDelegation {
+    async fn delegation_subagents(
+        &self,
+        _context: &str,
+        _caller: &CallerPrincipal,
+    ) -> Result<Option<Vec<String>>, crate::lymaille::host::HostError> {
+        if self.panne_liste {
+            return Err(crate::lymaille::host::HostError);
+        }
+        Ok(self.sous_agents.lock().expect("verrou de l'hôte").clone())
+    }
+
+    async fn delegation_targets(
+        &self,
+        _context: &str,
+        _caller: &CallerPrincipal,
+    ) -> Result<Vec<(String, String)>, crate::lymaille::host::HostError> {
+        if self.panne_cibles {
+            return Err(crate::lymaille::host::HostError);
+        }
+        Ok(self.cibles.lock().expect("verrou de l'hôte").clone())
+    }
+
+    async fn resolve_context(
+        &self,
+        id: &str,
+        _caller: &CallerPrincipal,
+    ) -> Result<Option<ToolsetContext>, crate::lymaille::host::HostError> {
+        match self.contextes.lock().expect("verrou de l'hôte").get(id) {
+            Some(Ok(contexte)) => Ok(Some(contexte.clone())),
+            Some(Err(())) => Err(crate::lymaille::host::HostError),
+            None => Ok(None),
+        }
+    }
+}
+
+/// Contexte cible d'un `Scenario` de l'amendement 0.11.0 : un contexte `H_…` (le niveau est
+/// sans effet sur le contrôle de compatibilité) listant `toolsets`.
+#[cfg(feature = "workflow")]
+fn contexte_cible(nom: &str, toolsets: &[&str]) -> ToolsetContext {
+    let mut context =
+        ToolsetContext::new(nom.to_owned(), ContextLevel::User).expect("le contexte de fixture se construit");
+    for toolset in toolsets {
+        context = context
+            .with_toolset((*toolset).to_owned())
+            .expect("la liste du contexte accepte le toolset");
+    }
+    context
+}
+
 /// Fabrique d'inférence des `Scenario` du profil par défaut : relaie le provider scripté et
 /// note l'adresse de chaque provider résolu — c'est par elle que le test distingue les
 /// profils (`qwen` → `local`, `autre` → le provider d'`http://autre.invalid/v1`).
@@ -1124,6 +1237,448 @@ async fn les_sous_agents_declares_sont_ceux_que_la_definition_autorise() {
     );
 }
 
+// ── Amendement 0.11.0 : liste et cibles de délégation réglées par l'hôte ──────────────
+
+/// Source du toolset de test qui déclare `todo` (DEC-32 : le pad n'atteint ce module que par un
+/// jeu d'outils qui le déclare). Motif de `toolset_delegation()` sans la dépendance `delegate` :
+/// avec une liste vide de l'hôte, `delegate` n'est pas monté et ce toolset serait omis.
+#[cfg(feature = "workflow")]
+fn toolset_todo() -> Toolset {
+    toolset_depends(
+        "G_todo",
+        "import \"todo\" as t;\nfn todos() { t::list().len() }\nfn ajouter(texte) { t::add(texte) }",
+        &["todo"],
+    )
+}
+
+/// État du Scenario « la liste de l'hôte remplace celle de la définition » : principal, hôte à
+/// liste commutable, dépendances (table des pilotes + hôte) et session.
+#[cfg(feature = "workflow")]
+struct ScenariListeHote {
+    alice: CallerPrincipal,
+    hote: Arc<HoteDelegation>,
+    deps: AssembleDeps,
+    session: SessionId,
+}
+
+/// Montage du Scenario « la liste de l'hôte remplace celle de la définition » : catalogue,
+/// toolsets `G_ping`, `G_todo` et `G_dl`, contexte `moncontexte`, agents `dev` (déléguant à
+/// `a`), `a` et `b` (sous-agents à schéma) ; hôte réglé sur la liste `["b"]`, table des
+/// pilotes branchée et session `s-0110-liste` insérée.
+#[cfg(feature = "workflow")]
+async fn monter_scenari_liste_hote() -> ScenariListeHote {
+    let db = db_test().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    put_active_toolset(&db, &toolset("G_ping", "1.0.0", None), None).await;
+    put_active_toolset(&db, &toolset_todo(), None).await;
+    put_active_toolset(&db, &toolset_delegation_noms(), None).await;
+    inserer_contexte(
+        &db,
+        alice.user_id,
+        "moncontexte",
+        &["G_ping", "G_todo", "G_dl"],
+        &[],
+    )
+    .await;
+    put_agent(&db, &alice, &agent_deleguant("dev", &["a"])).await;
+    put_agent(
+        &db,
+        &alice,
+        &sous_agent_avec_schema("a", json!({"type": "object"})),
+    )
+    .await;
+    put_agent(
+        &db,
+        &alice,
+        &sous_agent_avec_schema(
+            "b",
+            json!({"type": "object", "properties": {"verdict": {"type": "string"}}}),
+        ),
+    )
+    .await;
+    let table = table_pilotes().await;
+    let hote = HoteDelegation::nouveau();
+    hote.set_liste(Some(&["b"]));
+    let mut deps = deps_with(
+        db.clone(),
+        Arc::new(ScriptedProvider::new(Vec::new())),
+        SpyFactory::new(),
+    );
+    deps.delegation = Some(Arc::clone(&table));
+    deps.host = Some(Arc::clone(&hote) as SharedHost);
+    let session = SessionId::new("s-0110-liste").expect("identifiant de session de test");
+    inserer_session(&deps, &alice, &session, "moncontexte", SessionKind::Work).await;
+    ScenariListeHote {
+        alice,
+        hote,
+        deps,
+        session,
+    }
+}
+
+/// Exécute `script` dans un pad neuf du moteur de la session, dans l'environnement `dev`
+/// (redactor par défaut, horloge système) — le même contrat que le `pad`/`env` du Scenario.
+#[cfg(feature = "workflow")]
+async fn lancer_script(assembled: &AssembledSession, script: &str) -> RunOutcome {
+    let pad = Scratchpad::new(assembled.engine());
+    let clock = SystemClock::new();
+    let redactor = Redactor::default();
+    let env = RunEnv::new("dev", &redactor, &clock);
+    pad.run(script, &CancelHandle::new(), &env).await
+}
+
+/// Scenario « la liste de l'hôte remplace celle de la définition » (amendement 0.11.0,
+/// `./assemble.sdd`, DSD `agent-sessions/delegation#FR-19`) : la définition autorise `a`, l'hôte
+/// rend `b` — seul `b` est déclaré ; puis l'hôte rend une liste vide : le module `delegate`
+/// n'existe pas, mais le pilote reste (todo monte toujours, observé par le toolset qui le déclare).
+#[cfg(feature = "workflow")]
+#[tokio::test(flavor = "multi_thread")]
+async fn la_liste_de_lhote_remplace_celle_de_la_definition() {
+    let scen = monter_scenari_liste_hote().await;
+    let assembled = assemble_session(
+        &scen.deps,
+        &scen.alice,
+        SessionKind::Work,
+        "dev",
+        &scen.session,
+        None,
+        None,
+    )
+    .await
+    .expect("la session Work s'assemble");
+    let pilote = assembled.delegation.as_ref().expect("le pilote est construit");
+    let mut attendu = BTreeMap::new();
+    attendu.insert(
+        "b".to_owned(),
+        (
+            json!({"type": "object", "properties": {"verdict": {"type": "string"}}}),
+            ::lymaille::DEFAULT_CORRECTIONS,
+        ),
+    );
+    assert_eq!(
+        pilote.fingerprint,
+        serde_json::to_string(&attendu).expect("la sérialisation attendue se construit"),
+        "seul `b` est déclaré : la liste de l'hôte remplace celle de la définition (`a` non déclaré)"
+    );
+
+    // Ligne And du Scenario 0.11.0 : avec `b`, le module `delegate` porte la liste **effective**
+    // de l'hôte — `agents()` ne rend que `b`, `start("b", …)` lance un run et `start("a", …)`
+    // est refusé (la définition autorise `a`, la liste de l'hôte est `b`).
+    let nb = lancer_script(&assembled, "G_dl::nb()").await;
+    assert!(
+        matches!(nb.status(), RunStatus::Ok),
+        "`delegate` répond via le toolset : {:?}",
+        nb.status()
+    );
+    assert_eq!(
+        nb.text().trim(),
+        "1",
+        "`agents()` ne rend qu'un seul nom : {}",
+        nb.text()
+    );
+    let nom = lancer_script(&assembled, "G_dl::nom(0)").await;
+    assert_eq!(
+        nom.text().trim(),
+        "b",
+        "`agents()` ne rend que `b`, pas le `a` de la définition : {}",
+        nom.text()
+    );
+    let lance = lancer_script(&assembled, "G_dl::lancer(\"b\", \"verdict\")").await;
+    assert!(
+        matches!(lance.status(), RunStatus::Ok),
+        "`start(\"b\", …)` lance un run : {:?}",
+        lance.status()
+    );
+    let refuse = lancer_script(&assembled, "G_dl::lancer(\"a\", \"tâche\")").await;
+    assert!(
+        !matches!(refuse.status(), RunStatus::Ok),
+        "`start(\"a\", …)` est refusé — `a` n'est pas dans la liste de l'hôte : {:?}",
+        refuse.status()
+    );
+
+    // L'hôte rend une liste vide : le module `delegate` n'existe pas (Scenario 0.11.0). Le
+    // pilote reste construit (registre figé, case G8) et `todo` monte toujours.
+    scen.hote.set_liste(Some(&[]));
+    let reassembled = assemble_session(
+        &scen.deps,
+        &scen.alice,
+        SessionKind::Work,
+        "dev",
+        &scen.session,
+        None,
+        None,
+    )
+    .await
+    .expect("la session se réassemble avec la liste vide de l'hôte");
+    assert!(
+        reassembled.delegation.is_some(),
+        "le pilote reste construit avec une liste vide de l'hôte"
+    );
+    let delegate = lancer_script(&reassembled, "delegate::agents()").await;
+    assert!(
+        matches!(
+            delegate.status(),
+            RunStatus::Failed(::lymaille::ScriptErrorClass::NotFound)
+        ),
+        "avec la liste vide, le module `delegate` n'existe pas : {:?}",
+        delegate.status()
+    );
+    // DEC-32 : `todo` ne s'atteint que par un toolset qui le déclare — le module brut n'est pas
+    // enregistré dans le moteur ; le toolset `G_todo` monte la todo et répond.
+    let todos = lancer_script(&reassembled, "G_todo::todos()").await;
+    assert!(
+        matches!(todos.status(), RunStatus::Ok),
+        "todo reste monté avec une liste vide, observé par le toolset qui le déclare : {:?}",
+        todos.status()
+    );
+}
+
+/// Amendement 0.11.0 : un nom de la liste de l'hôte illisible pour l'appelant (définition
+/// absente) n'est pas déclaré — l'avis fixe sans nom est inchangé, l'ensemble déclaré reste vide.
+#[cfg(feature = "workflow")]
+#[tokio::test(flavor = "multi_thread")]
+async fn un_nom_de_la_liste_de_lhote_illisible_n_est_pas_declare() {
+    let db = db_test().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    put_active_toolset(&db, &toolset("G_ping", "1.0.0", None), None).await;
+    inserer_contexte(&db, alice.user_id, "moncontexte", &["G_ping"], &[]).await;
+    put_agent(&db, &alice, &agent_deleguant("dev", &[])).await;
+    let table = table_pilotes().await;
+    let hote = HoteDelegation::nouveau();
+    hote.set_liste(Some(&["fantome"]));
+    let mut deps = deps_with(
+        db.clone(),
+        Arc::new(ScriptedProvider::new(Vec::new())),
+        SpyFactory::new(),
+    );
+    deps.delegation = Some(Arc::clone(&table));
+    deps.host = Some(Arc::clone(&hote) as SharedHost);
+    let session = SessionId::new("s-0110-illisible").expect("identifiant de session de test");
+    inserer_session(&deps, &alice, &session, "moncontexte", SessionKind::Work).await;
+
+    let assembled = assemble_session(&deps, &alice, SessionKind::Work, "dev", &session, None, None)
+        .await
+        .expect("la session Work s'assemble");
+    let pilote = assembled.delegation.as_ref().expect("le pilote est construit");
+    let vide: BTreeMap<String, (serde_json::Value, u32)> = BTreeMap::new();
+    assert_eq!(
+        pilote.fingerprint,
+        serde_json::to_string(&vide).expect("la sérialisation attendue se construit"),
+        "le nom illisible n'est pas déclaré : l'ensemble déclaré reste vide"
+    );
+    assert!(
+        assembled.notices().contains(&SOUS_AGENT_NON_DELEGABLE.to_owned()),
+        "l'avis fixe inchangé est rendu : {:?}",
+        assembled.notices()
+    );
+    assert!(
+        !assembled
+            .notices()
+            .iter()
+            .any(|notice| notice.contains("fantome")),
+        "l'avis ne nomme jamais le sous-agent illisible : {:?}",
+        assembled.notices()
+    );
+}
+
+/// Amendement 0.11.0 : les cibles de l'hôte sont relues à chaque tour et remises à la portée de
+/// tour du pilote (nom → contexte résolu) ; une cible dont le contexte n'est pas rendu est
+/// écartée.
+#[cfg(feature = "workflow")]
+#[tokio::test(flavor = "multi_thread")]
+async fn les_cibles_de_lhote_montent_dans_la_portee_de_tour() {
+    let db = db_test().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    put_active_toolset(&db, &toolset("G_ping", "1.0.0", None), None).await;
+    inserer_contexte(&db, alice.user_id, "moncontexte", &["G_ping"], &[]).await;
+    put_agent(&db, &alice, &agent_deleguant("dev", &["reviewer"])).await;
+    put_agent(
+        &db,
+        &alice,
+        &sous_agent_avec_schema("reviewer", json!({"type": "object"})),
+    )
+    .await;
+    let table = table_pilotes().await;
+    let hote = HoteDelegation::nouveau();
+    hote.set_cibles(&[("dev", "H_dev"), ("prod", "H_absent")]);
+    hote.poser_contexte("H_dev", Ok(contexte_cible("H_dev", &["G_ping"])));
+    // « H_absent » ne résout à aucun contexte : sa cible est écartée de la portée.
+    let mut deps = deps_with(
+        db.clone(),
+        Arc::new(ScriptedProvider::new(Vec::new())),
+        SpyFactory::new(),
+    );
+    deps.delegation = Some(Arc::clone(&table));
+    deps.host = Some(Arc::clone(&hote) as SharedHost);
+    let session = SessionId::new("s-0110-cibles").expect("identifiant de session de test");
+    inserer_session(&deps, &alice, &session, "moncontexte", SessionKind::Work).await;
+
+    let assembled = assemble_session(&deps, &alice, SessionKind::Work, "dev", &session, None, None)
+        .await
+        .expect("la session Work s'assemble");
+    let pilote = assembled.delegation.as_ref().expect("le pilote est construit");
+    assert_eq!(
+        pilote.scope.cibles_posees(),
+        vec!["dev".to_owned()],
+        "la portée de tour porte la cible résolue ; la cible sans contexte est écartée"
+    );
+}
+
+/// Amendement 0.11.0 : un sous-agent est déclaré s'il est compatible avec le contexte de la
+/// session OU avec au moins un contexte de cible — un sous-agent restreint à un toolset que
+/// seule la cible liste est déclaré ; sans la cible, il ne l'est pas.
+#[cfg(feature = "workflow")]
+#[tokio::test(flavor = "multi_thread")]
+async fn un_sous_agent_compatible_avec_une_seule_cible_est_declare() {
+    let db = db_test().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    put_active_toolset(&db, &toolset("G_ping", "1.0.0", None), None).await;
+    put_active_toolset(&db, &toolset("G_cible", "1.0.0", None), None).await;
+    inserer_contexte(&db, alice.user_id, "moncontexte", &["G_ping"], &[]).await;
+    put_agent(&db, &alice, &agent_deleguant("dev", &["cible_seule"])).await;
+    put_agent(
+        &db,
+        &alice,
+        &agent_sous_agent("cible_seule", &["G_cible"]).with_output_schema(json!({"type": "object"})),
+    )
+    .await;
+    let table = table_pilotes().await;
+    let hote = HoteDelegation::nouveau();
+    hote.set_cibles(&[("dev", "H_dev")]);
+    hote.poser_contexte("H_dev", Ok(contexte_cible("H_dev", &["G_ping", "G_cible"])));
+    let mut deps = deps_with(
+        db.clone(),
+        Arc::new(ScriptedProvider::new(Vec::new())),
+        SpyFactory::new(),
+    );
+    deps.delegation = Some(Arc::clone(&table));
+    deps.host = Some(Arc::clone(&hote) as SharedHost);
+    let session = SessionId::new("s-0110-or").expect("identifiant de session de test");
+    inserer_session(&deps, &alice, &session, "moncontexte", SessionKind::Work).await;
+
+    let assembled = assemble_session(&deps, &alice, SessionKind::Work, "dev", &session, None, None)
+        .await
+        .expect("la session Work s'assemble");
+    let pilote = assembled.delegation.as_ref().expect("le pilote est construit");
+    let mut attendu = BTreeMap::new();
+    attendu.insert(
+        "cible_seule".to_owned(),
+        (json!({"type": "object"}), ::lymaille::DEFAULT_CORRECTIONS),
+    );
+    assert_eq!(
+        pilote.fingerprint,
+        serde_json::to_string(&attendu).expect("la sérialisation attendue se construit"),
+        "le sous-agent compatible avec la seule cible est déclaré"
+    );
+
+    // Sans la cible (le contexte de session ne liste pas `G_cible`) : le même sous-agent n'est
+    // pas déclaré — c'est bien la cible qui le rend délégable.
+    assert!(table.forget(&session), "l'entrée de la session est retirée");
+    hote.set_cibles(&[]);
+    let sans_cible = assemble_session(&deps, &alice, SessionKind::Work, "dev", &session, None, None)
+        .await
+        .expect("la session se réassemble sans cible");
+    let pilote_sans = sans_cible.delegation.as_ref().expect("le pilote est reconstruit");
+    let vide: BTreeMap<String, (serde_json::Value, u32)> = BTreeMap::new();
+    assert_eq!(
+        pilote_sans.fingerprint,
+        serde_json::to_string(&vide).expect("la sérialisation attendue se construit"),
+        "sans la cible, le sous-agent restreint à `G_cible` n'est pas déclaré"
+    );
+}
+
+/// Amendement 0.11.0 : une panne de l'hôte sur la délégation fait échouer le tour — comme pour
+/// `context_toolsets` (issue #116) : `Store` à message fixe [`HOST_DELEGATION_FAILED`], jamais
+/// un échec ouvert ni un silence. Les trois lectures de l'hôte (liste, cibles, contexte d'une
+/// cible) font échouer le tour, y compris sur un pilote déjà construit.
+#[cfg(feature = "workflow")]
+#[tokio::test(flavor = "multi_thread")]
+async fn une_panne_de_lhote_sur_la_delegation_fait_echouer_le_tour() {
+    let db = db_test().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    put_active_toolset(&db, &toolset("G_ping", "1.0.0", None), None).await;
+    inserer_contexte(&db, alice.user_id, "moncontexte", &["G_ping"], &[]).await;
+    put_agent(&db, &alice, &agent_deleguant("dev", &["reviewer"])).await;
+    put_agent(
+        &db,
+        &alice,
+        &sous_agent_avec_schema("reviewer", json!({"type": "object"})),
+    )
+    .await;
+    let table = table_pilotes().await;
+    let mut deps = deps_with(
+        db.clone(),
+        Arc::new(ScriptedProvider::new(Vec::new())),
+        SpyFactory::new(),
+    );
+    deps.delegation = Some(Arc::clone(&table));
+
+    // Cas 1 : la liste (`delegation_subagents`) est en panne.
+    let hote = HoteDelegation::en_panne(true, false);
+    deps.host = Some(Arc::clone(&hote) as SharedHost);
+    let session = SessionId::new("s-0110-panne-liste").expect("identifiant de session de test");
+    inserer_session(&deps, &alice, &session, "moncontexte", SessionKind::Work).await;
+    let err = assemble_session(&deps, &alice, SessionKind::Work, "dev", &session, None, None)
+        .await
+        .expect_err("une panne de l'hôte sur la liste fait échouer le tour");
+    assert!(
+        matches!(&err, LymailleError::Store(message) if message == HOST_DELEGATION_FAILED),
+        "l'échec est un `Store` à message fixe : {err:?}"
+    );
+
+    // Cas 2 : les cibles (`delegation_targets`) sont en panne.
+    let hote = HoteDelegation::en_panne(false, true);
+    deps.host = Some(Arc::clone(&hote) as SharedHost);
+    let session = SessionId::new("s-0110-panne-cibles").expect("identifiant de session de test");
+    inserer_session(&deps, &alice, &session, "moncontexte", SessionKind::Work).await;
+    let err = assemble_session(&deps, &alice, SessionKind::Work, "dev", &session, None, None)
+        .await
+        .expect_err("une panne de l'hôte sur les cibles fait échouer le tour");
+    assert!(
+        matches!(&err, LymailleError::Store(message) if message == HOST_DELEGATION_FAILED),
+        "l'échec est un `Store` à message fixe : {err:?}"
+    );
+
+    // Cas 3 : le contexte d'une cible (`resolve_context`) est en panne.
+    let hote = HoteDelegation::nouveau();
+    hote.set_cibles(&[("dev", "H_dev")]);
+    hote.poser_contexte("H_dev", Err(()));
+    deps.host = Some(Arc::clone(&hote) as SharedHost);
+    let session = SessionId::new("s-0110-panne-contexte").expect("identifiant de session de test");
+    inserer_session(&deps, &alice, &session, "moncontexte", SessionKind::Work).await;
+    let err = assemble_session(&deps, &alice, SessionKind::Work, "dev", &session, None, None)
+        .await
+        .expect_err("une panne de l'hôte sur le contexte d'une cible fait échouer le tour");
+    assert!(
+        matches!(&err, LymailleError::Store(message) if message == HOST_DELEGATION_FAILED),
+        "l'échec est un `Store` à message fixe : {err:?}"
+    );
+
+    // Cas 4 : un pilote déjà construit ne dispense pas — l'amendement est inconditionnel.
+    let hote = HoteDelegation::nouveau();
+    hote.set_liste(Some(&["reviewer"]));
+    deps.host = Some(Arc::clone(&hote) as SharedHost);
+    let session = SessionId::new("s-0110-panne-existant").expect("identifiant de session de test");
+    inserer_session(&deps, &alice, &session, "moncontexte", SessionKind::Work).await;
+    assemble_session(&deps, &alice, SessionKind::Work, "dev", &session, None, None)
+        .await
+        .expect("le premier assemblage construit le pilote");
+    let hote = HoteDelegation::en_panne(true, false);
+    deps.host = Some(Arc::clone(&hote) as SharedHost);
+    let err = assemble_session(&deps, &alice, SessionKind::Work, "dev", &session, None, None)
+        .await
+        .expect_err("un pilote existant ne dispense pas d'une panne de l'hôte");
+    assert!(
+        matches!(&err, LymailleError::Store(message) if message == HOST_DELEGATION_FAILED),
+        "l'échec est un `Store` à message fixe : {err:?}"
+    );
+}
+
 // ── Lot 9, run G-b, case G3 (`Must` (c)) : modules `delegate` et `todo` ────────────────
 
 /// Source du toolset de test qui déclare `delegate` et `todo` en dépendances (DEC-32 : le
@@ -1135,6 +1690,18 @@ fn toolset_delegation() -> Toolset {
         "G_del",
         "import \"delegate\" as d;\nimport \"todo\" as t;\nfn agents() { d::agents().len() }\nfn ajouter(texte) { t::add(texte) }\nfn todos() { t::list().len() }\nfn lancer(texte) { d::start(\"reviewer\", texte) }\nfn lancer_nom(nom, texte) { d::start(nom, texte) }",
         &["delegate", "todo"],
+    )
+}
+
+/// Source du toolset de test qui déclare `delegate` et expose la liste des sous-agents par leur
+/// nom — pas de dépendance `todo` : c'est le toolset du Scenario « la liste de l'hôte remplace
+/// celle de la définition » (ligne And), qui atteint `agents()` et `start()` par nom.
+#[cfg(feature = "workflow")]
+fn toolset_delegation_noms() -> Toolset {
+    toolset_depends(
+        "G_dl",
+        "import \"delegate\" as d;\nfn nb() { d::agents().len() }\nfn nom(i) { d::agents()[i] }\nfn lancer(nom, texte) { d::start(nom, texte) }",
+        &["delegate"],
     )
 }
 
@@ -2351,7 +2918,7 @@ async fn la_portee_de_tour_est_posée_puis_effacee() {
     // contexte résolu de la session.
     let registre = pilote.driver.registry();
     let handle = registre
-        .start("reviewer", "inspecter", &CancelHandle::new())
+        .start("reviewer", "inspecter", &CancelHandle::new(), None)
         .expect("le run démarre");
     let outcome = registre.wait(handle.run()).await.expect("le run se conclut");
     assert!(
@@ -2370,7 +2937,7 @@ async fn la_portee_de_tour_est_posée_puis_effacee() {
         "la portée effacée ne porte plus de jeton"
     );
     let handle = registre
-        .start("reviewer", "inspecter", &CancelHandle::new())
+        .start("reviewer", "inspecter", &CancelHandle::new(), None)
         .expect("le run démarre");
     let outcome = registre.wait(handle.run()).await.expect("le run se conclut");
     assert!(
@@ -3944,7 +4511,7 @@ async fn un_run_delegue_survient_quand_lhote_ajoute_un_nom_introuvable() {
     let lance = pilote
         .driver
         .registry()
-        .start("reviewer", "inspecter", &CancelHandle::new())
+        .start("reviewer", "inspecter", &CancelHandle::new(), None)
         .expect("le run délégué démarre");
     let outcome = pilote
         .driver
@@ -4021,7 +4588,7 @@ async fn un_run_delegue_sans_contexte_ne_recoit_aucun_ajout_de_lhote() {
     let lance = pilote
         .driver
         .registry()
-        .start("reviewer", "inspecter", &CancelHandle::new())
+        .start("reviewer", "inspecter", &CancelHandle::new(), None)
         .expect("le run délégué démarre");
     let outcome = pilote
         .driver
@@ -4100,7 +4667,7 @@ async fn un_sous_agent_restreint_a_un_toolset_ajoute_par_lhote_est_declare() {
     // Le run délégué voit le toolset : son pad l'appelle et se mène à son terme.
     let registre = pilote.driver.registry();
     let lance = registre
-        .start("reviewer", "inspecter", &CancelHandle::new())
+        .start("reviewer", "inspecter", &CancelHandle::new(), None)
         .expect("le run délégué démarre");
     let outcome = registre.wait(lance.run()).await.expect("le run se conclut");
     assert!(
@@ -9666,5 +10233,96 @@ async fn le_proprietaire_de_la_session_atteint_le_resolveur() {
         fabrique.cles(),
         vec![Some("cle-alice".to_owned()), Some("cle-bob".to_owned())],
         "chaque client d'inférence est construit avec la clé de son utilisateur"
+    );
+}
+
+/// Écrit au catalogue le profil `qwen` **avec** ou **sans** la déclaration vision : `wire_catalog`
+/// l'écrit sans vision ; ce fixture le réécrit (même nom, upsert) pour le `Scenario` des images
+/// (`./assemble.sdd`, amendement 0.11.0). Le profil est relu à l'assemblage, donc deux sessions
+/// assemblées de part et d'autre de la réécriture voient deux profils différents.
+async fn ecrire_profil_qwen(db: &DatabaseConnection, vision: bool) {
+    let root = compte(db, "root", true).await;
+    let _ = root;
+    LymailleStores::new(db.clone(), "root".to_owned())
+        .profiles()
+        .put_profile(
+            &ModelProfile::new("qwen".to_owned(), "local".to_owned(), "qwen-test".to_owned())
+                .with_context_size(262_144)
+                .with_vision(vision),
+        )
+        .await
+        .expect("l'admin écrit le profil");
+}
+
+/// Les octets d'un petit PNG : sa signature, puis une charge — les premiers octets doivent
+/// correspondre au type déclaré (`lymaille` `ImageData::check`).
+fn image_png() -> ImageData {
+    let mut octets = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    octets.extend_from_slice(b"une capture");
+    ImageData::new(ImageMediaType::Png, octets)
+}
+
+/// Amendement 0.11.0 (images, `./assemble.sdd` `Must`) : l'assemblage pose le port d'images sur
+/// chaque session — une session assemblée sur un profil qui déclare vision accepte une image
+/// valide (`check_images`), une session assemblée sans vision la refuse, avec le texte fixe du
+/// refus et jamais d'octet.
+#[tokio::test]
+async fn une_session_avec_un_profil_vision_accepte_une_image_valide() {
+    let db = db_test().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
+    let deps = deps_with(
+        db.clone(),
+        Arc::new(ScriptedProvider::new(Vec::new())),
+        SpyFactory::new(),
+    );
+    let session_avec_vision = SessionId::new("s-images-vision").expect("identifiant de session de test");
+    inserer_session(&deps, &alice, &session_avec_vision, "", SessionKind::Work).await;
+    let session_sans_vision = SessionId::new("s-images-sans-vision").expect("identifiant de session de test");
+    inserer_session(&deps, &alice, &session_sans_vision, "", SessionKind::Work).await;
+
+    // Profil qui déclare vision : le contrôle de soumission passe — le port posé par l'assemblage
+    // rend les octets rangeables.
+    ecrire_profil_qwen(&db, true).await;
+    let avec_vision = assemble_session(
+        &deps,
+        &alice,
+        SessionKind::Work,
+        "dev",
+        &session_avec_vision,
+        None,
+        None,
+    )
+    .await
+    .expect("la session au profil vision s'assemble");
+    avec_vision
+        .check_images(&[image_png()])
+        .expect("une image valide passe le contrôle sur un profil qui déclare vision");
+
+    // Profil sans vision : le refus porte le texte fixe de `lymaille`, sans octet.
+    ecrire_profil_qwen(&db, false).await;
+    let sans_vision = assemble_session(
+        &deps,
+        &alice,
+        SessionKind::Work,
+        "dev",
+        &session_sans_vision,
+        None,
+        None,
+    )
+    .await
+    .expect("la session au profil sans vision s'assemble");
+    let refus = sans_vision
+        .check_images(&[image_png()])
+        .expect_err("un profil qui ne déclare pas vision refuse une image");
+    let texte = refus.to_string();
+    assert!(
+        texte.contains("the model profile does not declare vision"),
+        "le refus porte le texte fixe du contrôle : {texte}"
+    );
+    assert!(
+        !texte.contains("capture"),
+        "aucune erreur ne porte d'octet d'image : {texte}"
     );
 }

@@ -595,6 +595,14 @@ et appels d'MCP externes depuis les scripts.
     - **Consequences:** un non-admin perd aussi les `log_*` de `host` dans ses toolsets privés ; une session dont le contexte nomme un toolset privé déjà stocké avec une telle dépendance est refusée (`Forbidden`) ; correctif livré en 0.5.1.
     - **Source:** user instruction, 2026-12-12
 
+- **DEC-39 - Tout utilisateur crée ses types de contexte** (2026-12-27, amende `DEC-20`)
+    - **Context:** les types n'existaient qu'au catalogue (`AdminOnly`) : un utilisateur ordinaire ne pouvait décrire ses propres environnements.
+    - **Decision:** une seconde ressource `OwnerOnly`, `lymaille_context_types`, en paire avec le catalogue (`DEC-19`). Noms sans préfixe `G_` ni `H_`.
+      Aucun `script_grants` : les droits de script des widgets restent réglés par l'administrateur.
+    - **Alternatives:** types réservés à l'administrateur (écartée par le développeur principal).
+    - **Consequences:** migration additive ; un contexte personnel peut référencer un type privé ; version 0.11.0.
+    - **Source:** user instruction, 2026-12-27
+
 ## Contour du lot 2
 
 Le lot 2 est **un seul lot, sans sous-découpage** (arbitré le 2026-11-03 : la spec Matrix n'a pas besoin du code REST). Il est **spécifié et réalisé**

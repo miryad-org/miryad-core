@@ -547,6 +547,7 @@ mod tests {
                 write_journal: 0,
                 session_events: 0,
                 session_memories: 0,
+                session_images: 0,
             },
             "`purge_sessions` ré-exporté rend un rapport à zéro sur une base neuve"
         );

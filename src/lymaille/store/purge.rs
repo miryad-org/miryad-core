@@ -13,7 +13,9 @@
 //! (`MemoryLevel::Session`) dont (`subject`, référence) désigne une session purgée — rapprochement
 //! par (`subject`, identifiant de session), une seule requête (`FR-7`, `DEC-5`). Le compte
 //! correspondant est `PurgeReport::session_memories`. Les Memory `user` et `shared` ne sont jamais
-//! touchées.
+//! touchées. Amendement 0.11.0 images : elle retire aussi les lignes de `miryad_lymaille_images`
+//! dont `session_id` désigne une session purgée — une seule requête, même patron
+//! (`PurgeReport::session_images`).
 
 use sea_orm::ConnectionTrait;
 use sea_orm::DatabaseConnection;
@@ -41,6 +43,9 @@ const SESSIONS_TABLE: &str = "miryad_lymaille_sessions";
 /// Table des mémoires, nom complet (`../migration.sdd`, `./memory.sdd`).
 const MEMORIES_TABLE: &str = "miryad_lymaille_memories";
 
+/// Table des images, nom complet (`../migration.sdd`, amendement 0.11.0 images).
+const IMAGES_TABLE: &str = "miryad_lymaille_images";
+
 /// Rétention par défaut proposée à l'application (`./purge.sdd`) : 30 jours.
 pub const DEFAULT_RETENTION: Duration = Duration::days(30);
 
@@ -59,15 +64,18 @@ pub struct PurgeReport {
     /// Mémoires de session (`miryad_lymaille_memories`, niveau `session`) supprimées avec leur
     /// session (amendement du 2026-12-01, DSD `memoire-semantique#FR-7`, `DEC-5`).
     pub session_memories: u64,
+    /// Images de `miryad_lymaille_images` supprimées avec leur session (amendement 0.11.0 images).
+    pub session_images: u64,
 }
 
 /// Supprime, dans cet ordre, les Memory de session (`session_memories`) dont la session est
-/// purgée, puis les sessions `updated_at < now - retention`, puis les erreurs de script, les
-/// entrées de journal d'écritures et les événements du journal de session `< cutoff`
-/// (`./purge.sdd`, `FR-7`, `DEC-5`). Chaque suppression dans sa propre requête, sans transaction
-/// englobante : une purge partielle reste valide. Une interruption entre les deux suppressions
-/// laisse la session en place sans sa mémoire, et le passage suivant termine la purge. Idempotente
-/// — un second appel immédiat rend des zéros.
+/// purgée, les images (`session_images`) dont la session est purgée, puis les sessions
+/// `updated_at < now - retention`, puis les erreurs de script, les entrées de journal d'écritures
+/// et les événements du journal de session `< cutoff` (`./purge.sdd`, `FR-7`, `DEC-5`, amendement
+/// 0.11.0 images). Chaque suppression dans sa propre requête, sans transaction englobante : une
+/// purge partielle reste valide. Une interruption entre les deux suppressions laisse la session en
+/// place sans sa mémoire, et le passage suivant termine la purge. Idempotente — un second appel
+/// immédiat rend des zéros.
 ///
 /// # Errors
 ///
@@ -116,6 +124,27 @@ pub async fn purge_sessions(
         .await
         .map_err(|error| LymailleError::Store(db_text(&error)))?
         .rows_affected();
+    // Les images des sessions purgées partent avec elles, avant les sessions (amendement 0.11.0
+    // images) : rapprochement par `session_id`, une seule requête, même patron que les Memory.
+    let session_images = Query::delete()
+        .from_table(Alias::new(IMAGES_TABLE))
+        .and_where(Expr::exists(
+            Query::select()
+                .expr(Expr::val(1))
+                .from(Alias::new(SESSIONS_TABLE))
+                .and_where(
+                    Expr::col((Alias::new(SESSIONS_TABLE), Alias::new("session_id")))
+                        .equals((Alias::new(IMAGES_TABLE), Alias::new("session_id"))),
+                )
+                .and_where(Expr::col((Alias::new(SESSIONS_TABLE), Alias::new("updated_at"))).lt(cutoff))
+                .to_owned(),
+        ))
+        .to_owned();
+    let session_images = db
+        .execute(&session_images)
+        .await
+        .map_err(|error| LymailleError::Store(db_text(&error)))?
+        .rows_affected();
     let statement = Query::delete()
         .from_table(Alias::new(SESSIONS_TABLE))
         .and_where(Expr::col(Alias::new("updated_at")).lt(cutoff))
@@ -135,6 +164,7 @@ pub async fn purge_sessions(
         write_journal: journal,
         session_events,
         session_memories,
+        session_images,
     })
 }
 
@@ -263,6 +293,7 @@ mod tests {
                 write_journal: 1,
                 session_events: 0,
                 session_memories: 0,
+                session_images: 0,
             },
             "une trace de chaque table disparaît"
         );
@@ -301,6 +332,7 @@ mod tests {
                 write_journal: 0,
                 session_events: 0,
                 session_memories: 0,
+                session_images: 0,
             },
             "un second appel immédiat rend trois zéros"
         );
@@ -455,6 +487,7 @@ mod tests {
         let db = test_db().await;
         insert_session_at(&db, "alice", "s-borne", now() - chrono::Duration::days(30)).await;
         insert_memory(&db, "alice", "session", "s-borne", "m-borne").await;
+        insert_image(&db, "s-borne", "img-borne").await;
 
         let report = purge_sessions(&db, now(), DEFAULT_RETENTION)
             .await
@@ -463,6 +496,10 @@ mod tests {
         assert_eq!(
             report.session_memories, 0,
             "sa Memory de session reste : {report:?}"
+        );
+        assert_eq!(
+            report.session_images, 0,
+            "son image reste (amendement 0.11.0 images) : {report:?}"
         );
         assert_eq!(
             count_all(&db, "miryad_lymaille_sessions").await,
@@ -474,6 +511,7 @@ mod tests {
             1,
             "la Memory reste"
         );
+        assert_eq!(count_all(&db, "miryad_lymaille_images").await, 1, "l'image reste");
     }
 
     /// Mémoire posée brutalement (`subject`, niveau, référence, identifiant).
@@ -539,6 +577,56 @@ mod tests {
             2,
             "les Memory user et shared de même référence restent"
         );
+    }
+
+    /// Image posée brutalement (identifiant et octets factices) pour la session donnée
+    /// (`./purge.sdd`, amendement 0.11.0 images) — même motif que [`insert_memory`], octets par
+    /// valeur liée (portable SQLite et PostgreSQL, comme `SeaImageStore::put`).
+    async fn insert_image(db: &DatabaseConnection, session: &str, id: &str) {
+        let statement = Query::insert()
+            .into_table(Alias::new("miryad_lymaille_images"))
+            .columns(["id", "session_id", "media_type", "bytes", "created_at"])
+            .values(vec![
+                Expr::val(id),
+                Expr::val(session),
+                Expr::val("image/png"),
+                Expr::val(b"png".to_vec()),
+                Expr::val(now()),
+            ])
+            .expect("colonnes d'image de test")
+            .to_owned();
+        db.execute(&statement).await.expect("image de test insérée");
+    }
+
+    /// Amendement 0.11.0 images : les images des sessions purgées partent avec leur session —
+    /// même cutoff, même comparaison `< cutoff`, rapprochement par `session_id` ; les images d'une
+    /// session conservée restent ; un second appel immédiat rend zéro.
+    #[tokio::test]
+    async fn the_session_images_follow_their_session() {
+        let db = test_db().await;
+        insert_session(&db, "alice", "s-40j", &ago(40)).await;
+        insert_session(&db, "bob", "s-1j", &ago(1)).await;
+        insert_image(&db, "s-40j", "img-alice-1").await;
+        insert_image(&db, "s-40j", "img-alice-2").await;
+        insert_image(&db, "s-1j", "img-bob").await;
+
+        let report = purge_sessions(&db, now(), DEFAULT_RETENTION)
+            .await
+            .expect("la purge réussit");
+        assert_eq!(
+            report.session_images, 2,
+            "les deux images d'alice partent avec sa session : {report:?}"
+        );
+        assert_eq!(report.sessions, 1, "la session d'alice part : {report:?}");
+        assert_eq!(
+            count_all(&db, "miryad_lymaille_images").await,
+            1,
+            "l'image de bob, session conservée, reste"
+        );
+        let second = purge_sessions(&db, now(), DEFAULT_RETENTION)
+            .await
+            .expect("la seconde purge réussit");
+        assert_eq!(second.session_images, 0, "un second appel rend zéro");
     }
 
     /// Ligne du journal de session posée brutalement (le test n'exerce pas le store, seulement

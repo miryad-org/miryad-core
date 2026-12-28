@@ -26,6 +26,7 @@ Raises:
   `DelegationError::Launch` — **sans** cause, sans nom de sous-agent, sans tâche, sans sujet ni jeton : la cause (`StepError` : définition introuvable, droit réservé refusé, serveur MCP refusé…) reste dans une trace `tracing::warn!` à message fixe.
 
 Must:
+  **Amendement 0.11.0 (cibles, `lymaille` 0.8.0)** — `TurnScope` porte les cibles du tour (nom → `ToolsetContext`). `authorize_target` accepte exactement ces noms (portée non posée : refus). Une requête avec cible mène le run sur le contexte de cette cible à la place du contexte de la session ; une cible absente de la portée donne `Err(Launch)`, jamais le contexte de la session. `delegate` n'existe pas dans le sous-agent.
   `launch` lit la **portée de tour** ; si elle n'est pas posée (aucun tour en cours : un run ne se lance que depuis un tour), `Err(Launch)` sans rien assembler.
   `launch` passe à `SubagentStep::run_delegated` : le nom du sous-agent, la tâche, **le sujet de la session** (le principal est reconstruit depuis la table des utilisateurs à chaque lancement, droits relus, rien de mis en cache), l'identifiant de session du run **tel que la requête le porte**, lancement neuf comme reprise (amendement du 2026-12-08 : le suffixe posé ici n'était pas connu du registre, qui désignait alors une autre session dans `RunInterrupted`, `records` et `resume` ; l'unicité est portée par le parent du registre, ../interactive/assemble.sdd `Must` (b)), la session parente, le contexte de la portée de tour, le jeton de la portée (un **clone** : la portée pourra être effacée à la fin du tour sans toucher un run en cours), la `CancelHandle` de la requête (l'annulation du parent se propage, `lymaille` `delegation#FR-7`) et le collecteur de la requête.
   Un run lancé pendant un tour continue après lui avec **sa** copie du jeton, bornée par la durée maximale d'un run de sous-agent du step (`DEFAULT_MAX_SECS` de ../../workflow/subagent_step.sdd) : le jeton ne survit jamais à son run, et aucun run ne s'en sert après sa fin (`DEC-5` (e)).
@@ -38,6 +39,7 @@ Depends on:
   ../../workflow/subagent_step.rs (`SubagentStep::run_delegated`), `lymaille::{SubagentLauncher, LaunchRequest, DelegationError, SubagentOutcome, SessionId, ToolsetContext}`, @zeroize, @tracing.
 
 Tasks:
+  [ ] 0.11.0 : cibles de délégation ; après interactive/assemble.sdd ; dépendance `lymaille` 0.8.0 ; tests d'abord.
   [x] Après la tâche « `run_delegated` » de ../../workflow/subagent_step.sdd : tests d'abord (un `SubagentStep` à fournisseur scripté comme les tests de ce fichier, un hôte factice), puis ./launcher.rs.
     Validé 2026-12-06 (synthèse validator PASS, aucun écart bloquant ; fmt ; `workflow::` ENTIÈRE sans blocage (309 + 2 ignorés sur `complet`, 292 + 2 sur `vanyline`), `lymaille::driver` 50 passés, `lymaille::` seule 602 passés, clippy `-D warnings` rc 0 sur `complet`, `vanyline`, `workflow,lymaille`, `lymaille`, `defaut`, `socle` ; `cargo doc` ; `specdd lint` 0 erreur ; aucun nouveau subscriber `tracing` dans les tests). Six `Scenario` verts ; mutation du validator sur le `Scenario` du module réservé (rouge avec `admin_only` vidé). Le `Scenario` du jeton cloné attendait par polling : remplacé par un verrou déterministe (`tokio::sync::Notify`, le run est retenu à l'inférence pendant que le test efface la portée), 3 passes consécutives vertes. Non bloquant consigné : le `Scenario` du module réservé n'asserte pas la trace `warn` (message fixe sans champ par construction, aucun subscriber dans les tests). Les `#[allow(dead_code)]` de `subagent_step.rs` (`run_delegated`, `DelegatedRun`) restent : le lanceur est lui-même sans consommateur avant l'assemblage (essai à blanc du validator : 3 erreurs `dead_code` sinon).)
   [x] Identifiant de session de la requête (lot 9, run G-d, redéfinie le 2026-12-08) : tests d'abord (`Scenario` « le lanceur emploie l'identifiant de la requête »), puis ./launcher.rs (le suffixe et sa fonction disparaissent).
@@ -80,3 +82,8 @@ Scenario: le lanceur emploie l'identifiant de la requête (2026-12-08)
   Given un registre construit sur le parent `<parent>-x`, le lanceur portant la session `<parent>`
   When un sous-agent est lancé
   Then la session persistée du run est `<parent>-x-run-1`, la même que celle de `records()`, et son parent est `<parent>`
+
+Scenario: un sous-agent travaille sur la cible désignée
+  Given une portée portant la cible `dev` et son contexte `H_b`, une session sur `H_a`
+  When `launch` reçoit une requête avec la cible `dev`, puis avec `prod`
+  Then le premier run est assemblé sur `H_b` ; le second échoue sans assemblage

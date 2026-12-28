@@ -298,6 +298,267 @@ async fn deux_envois_concurrents() {
     hang.release.add_permits(8);
 }
 
+/// Amendement 0.11.0 (images, `./routes.sdd`) : un envoi portant une image valide sur un profil
+/// qui déclare vision rend `202` — le tour part avec l'image ; aucun refus ne vient de la route
+/// (le refus de `lymaille` est le `Scenario` suivant).
+#[tokio::test(flavor = "multi_thread")]
+async fn un_envoi_avec_une_image_valide_rend_202() {
+    let (db, _hub, manager) = setup().await;
+    profil_avec_vision(&db).await;
+    let alice = token_for(&db, "alice").await;
+    let (status, body) = serve_json(
+        app(manager.clone(), db.clone()),
+        post_json(
+            "/api/v1/lymaille/conversations",
+            &alice,
+            &json!({ "context": "c1" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "ouverture par contexte : {body}");
+    let id = body["id"].as_str().expect("un id est rendu").to_owned();
+    let (status, body) = serve_json(
+        app(manager.clone(), db.clone()),
+        post_json(
+            &format!("/api/v1/lymaille/conversations/{id}/messages"),
+            &alice,
+            &json!({
+                "text": "regarde",
+                "images": [{ "mediaType": "image/png", "data": image_png_base64(20) }],
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::ACCEPTED,
+        "l'envoi avec une image valide part sans attente : {body}"
+    );
+}
+
+/// Amendement 0.11.0 (images, `./routes.sdd`) : « un refus de `lymaille` : `422` portant son
+/// identifiant » — une image refusée par `lymaille` (ici un profil sans vision) sort en `422`
+/// dont le corps porte l'identifiant fixe du refus, jamais le contenu du message.
+#[tokio::test(flavor = "multi_thread")]
+async fn un_refus_lymaille_est_dit_avec_son_identifiant() {
+    let (db, _hub, manager) = setup().await;
+    // `setup` écrit le profil `qwen` SANS vision : `lymaille` refuse toute image.
+    let alice = token_for(&db, "alice").await;
+    let (status, body) = serve_json(
+        app(manager.clone(), db.clone()),
+        post_json(
+            "/api/v1/lymaille/conversations",
+            &alice,
+            &json!({ "context": "c1" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "ouverture par contexte : {body}");
+    let id = body["id"].as_str().expect("un id est rendu").to_owned();
+    let (status, body) = serve_json(
+        app(manager.clone(), db.clone()),
+        post_json(
+            &format!("/api/v1/lymaille/conversations/{id}/messages"),
+            &alice,
+            &json!({
+                "text": "regarde",
+                "images": [{ "mediaType": "image/png", "data": image_png_base64(20) }],
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "le refus d'image est un 422 : {body}"
+    );
+    let texte = body.as_str().expect("le corps du 422 est un texte");
+    assert!(
+        texte.contains("the model profile does not declare vision"),
+        "le 422 porte l'identifiant fixe du refus : {texte}"
+    );
+    assert!(
+        !texte.contains("regarde"),
+        "le 422 ne porte jamais le contenu du message : {texte}"
+    );
+}
+
+/// Scenario « une panne d'assemblage d'un envoi avec image ne sort pas vers le client »
+/// (`../interactive/manager.sdd`, amendement 0.11.0 ; contrat `./routes.sdd` : « toute autre
+/// erreur, assemblage compris, sort à texte fixe ») : un envoi avec image dont l'assemblage
+/// échoue en `InvalidDefinition` (ici l'agent `dev` désigne un profil absent du catalogue)
+/// sort la réponse de `send` pour cette erreur — `422` à texte fixe, **sans son détail** ;
+/// seul un refus des contrôles d'image porte son identifiant.
+#[tokio::test(flavor = "multi_thread")]
+async fn une_panne_d_assemblage_d_un_envoi_avec_image_ne_sort_pas_vers_le_client() {
+    let (db, _hub, manager) = setup().await;
+    // L'agent `dev` (agent par défaut du type `t`, autorisé) est réécrit avec un profil absent
+    // du catalogue : `put_agent` ne contrôle pas son existence, la panne naît à l'assemblage.
+    put_agent(&db, "alice", &agent_profil_inconnu("dev")).await;
+    let alice = token_for(&db, "alice").await;
+    let (status, body) = serve_json(
+        app(manager.clone(), db.clone()),
+        post_json(
+            "/api/v1/lymaille/conversations",
+            &alice,
+            &json!({ "context": "c1" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "ouverture par contexte : {body}");
+    let id = body["id"].as_str().expect("un id est rendu").to_owned();
+    let (status, body) = serve_json(
+        app(manager.clone(), db.clone()),
+        post_json(
+            &format!("/api/v1/lymaille/conversations/{id}/messages"),
+            &alice,
+            &json!({
+                "text": "regarde",
+                "images": [{ "mediaType": "image/png", "data": image_png_base64(20) }],
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "la panne d'assemblage est un 422 : {body}"
+    );
+    let texte = body.as_str().expect("le corps du 422 est un texte");
+    assert!(
+        texte.contains("invalid conversation definition"),
+        "le 422 porte le texte fixe de `send` pour cette erreur : {texte}"
+    );
+    assert!(
+        !texte.contains("profil-inconnu"),
+        "le 422 ne porte jamais le détail interne de la panne : {texte}"
+    );
+    assert!(
+        !texte.contains("regarde"),
+        "le 422 ne porte jamais le contenu du message : {texte}"
+    );
+}
+
+/// Amendement 0.11.0 (images, `./routes.sdd`) : « Base64 ou type invalides : `422` à texte
+/// fixe » — un `data` non décodable en base64 standard est refusé à texte fixe, sans jamais
+/// renvoyer le contenu reçu.
+#[tokio::test(flavor = "multi_thread")]
+async fn un_base64_invalide_est_refuse_a_texte_fixe() {
+    let (db, _hub, manager) = setup().await;
+    let alice = token_for(&db, "alice").await;
+    let (status, body) = serve_json(
+        app(manager.clone(), db.clone()),
+        post_json(
+            "/api/v1/lymaille/conversations",
+            &alice,
+            &json!({ "context": "c1" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "ouverture par contexte : {body}");
+    let id = body["id"].as_str().expect("un id est rendu").to_owned();
+    let (status, body) = serve_json(
+        app(manager.clone(), db.clone()),
+        post_json(
+            &format!("/api/v1/lymaille/conversations/{id}/messages"),
+            &alice,
+            &json!({
+                "text": "regarde",
+                "images": [{ "mediaType": "image/png", "data": "pas!du!base64" }],
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "le base64 invalide est un 422 : {body}"
+    );
+    let texte = body.as_str().expect("le corps du 422 est un texte");
+    assert!(
+        texte.contains("invalid image data"),
+        "le 422 porte le texte fixe du refus : {texte}"
+    );
+    assert!(
+        !texte.contains("pas!du!base64"),
+        "le 422 ne renvoie jamais le contenu reçu : {texte}"
+    );
+}
+
+/// Amendement 0.11.0 (images, `./routes.sdd`) : « Base64 ou type invalides : `422` à texte
+/// fixe » — un `mediaType` hors `image/png`/`image/jpeg`/`image/webp` est refusé à texte fixe.
+#[tokio::test(flavor = "multi_thread")]
+async fn un_media_type_invalide_est_refuse_a_texte_fixe() {
+    let (db, _hub, manager) = setup().await;
+    let alice = token_for(&db, "alice").await;
+    let (status, body) = serve_json(
+        app(manager.clone(), db.clone()),
+        post_json(
+            "/api/v1/lymaille/conversations",
+            &alice,
+            &json!({ "context": "c1" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "ouverture par contexte : {body}");
+    let id = body["id"].as_str().expect("un id est rendu").to_owned();
+    let (status, body) = serve_json(
+        app(manager.clone(), db.clone()),
+        post_json(
+            &format!("/api/v1/lymaille/conversations/{id}/messages"),
+            &alice,
+            &json!({
+                "text": "regarde",
+                "images": [{ "mediaType": "image/gif", "data": image_png_base64(20) }],
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "le type d'image invalide est un 422 : {body}"
+    );
+    let texte = body.as_str().expect("le corps du 422 est un texte");
+    assert!(
+        texte.contains("invalid image media type"),
+        "le 422 porte le texte fixe du refus : {texte}"
+    );
+}
+
+/// Amendement 0.11.0 (images, `./routes.sdd`) : une liste `images` vide vaut un envoi texte —
+/// `202` comme avant l'amendement, sans exigence de vision.
+#[tokio::test(flavor = "multi_thread")]
+async fn une_liste_images_vide_vaut_envoi_texte() {
+    let (db, _hub, manager) = setup().await;
+    let alice = token_for(&db, "alice").await;
+    let (status, body) = serve_json(
+        app(manager.clone(), db.clone()),
+        post_json(
+            "/api/v1/lymaille/conversations",
+            &alice,
+            &json!({ "context": "c1" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "ouverture par contexte : {body}");
+    let id = body["id"].as_str().expect("un id est rendu").to_owned();
+    let (status, body) = serve_json(
+        app(manager.clone(), db.clone()),
+        post_json(
+            &format!("/api/v1/lymaille/conversations/{id}/messages"),
+            &alice,
+            &json!({ "text": "bonjour", "images": [] }),
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::ACCEPTED,
+        "une liste vide vaut l'envoi texte : {body}"
+    );
+}
+
 /// Scenario « la session d'un autre est introuvable » : `messages`, `cancel`, `resume`,
 /// `DELETE` par `bob` rendent le même `404` qu'un identifiant inconnu.
 #[tokio::test(flavor = "multi_thread")]
@@ -1568,15 +1829,16 @@ async fn la_liste_dit_si_une_session_est_epinglee() {
         &sous_agent_avec_schema("reviewer", json!({"type": "object"})),
     )
     .await;
-    put_type(
+    let alice = user_id(&db, "alice").await;
+    put_type_prive(
         &db,
+        alice,
         "t",
         Some(::lymaille::SessionKind::Work),
         Some("dev"),
         &["dev"],
     )
     .await;
-    let alice = user_id(&db, "alice").await;
     inserer_contexte_prive_avec_toolsets(&db, alice, "c1", Some("t"), &["G_watch"]).await;
     let hub = Arc::new(crate::lymaille::interactive::hub::EventHub::new(None, 256));
     let table = Arc::new(
@@ -2671,6 +2933,32 @@ fn les_corps_de_la_surface_de_session_sont_types_pour_typescript() {
         .expect("un corps sans agent reste accepté par serde");
     assert_eq!(sans_agent.context, "c1", "le contexte est lu");
     assert!(sans_agent.agent.is_none(), "l'agent absent tombe sur None");
+    std::fs::remove_dir_all(&dir).expect("le répertoire de test se nettoie");
+}
+
+/// Amendement 0.11.0 (images) : « Le type TypeScript du corps est exporté avec le champ » — la
+/// déclaration `TextBody.ts` porte le champ `images` optionnel, rendu **en ligne** (aucun import
+/// : la liste d'`export_typescript` de ../interactive/event.rs est inchangée) ; côté serde, un
+/// corps sans `images` reste accepté et tombe sur une liste vide.
+#[test]
+fn le_type_du_corps_de_message_porte_les_images() {
+    let dir = crate::lymaille::interactive::event::tests::scratch_dir("export-routes-images");
+    crate::lymaille::interactive::event::export_typescript(&dir).expect("l'export TypeScript réussit");
+    let text_body = std::fs::read_to_string(dir.join("TextBody.ts")).expect("TextBody.ts est écrit");
+    assert!(
+        text_body.contains("images?:"),
+        "la déclaration TextBody.ts porte le champ images optionnel : {text_body}"
+    );
+    assert!(
+        text_body.contains("image/png")
+            && text_body.contains("image/jpeg")
+            && text_body.contains("image/webp"),
+        "le type en ligne de `images` nomme les trois types acceptés : {text_body}"
+    );
+    let sans_images: super::TextBody = serde_json::from_value(json!({ "text": "bonjour" }))
+        .expect("un corps sans images reste accepté par serde");
+    assert_eq!(sans_images.text, "bonjour", "le texte est lu");
+    assert!(sans_images.images.is_empty(), "images absent vaut une liste vide");
     std::fs::remove_dir_all(&dir).expect("le répertoire de test se nettoie");
 }
 

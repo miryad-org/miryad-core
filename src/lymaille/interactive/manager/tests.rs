@@ -49,6 +49,8 @@ use ::lymaille::AgentStore as _;
 use ::lymaille::CancelHandle;
 use ::lymaille::ContextLevel;
 use ::lymaille::ContextType;
+use ::lymaille::ImageData;
+use ::lymaille::ImageMediaType;
 use ::lymaille::InferenceFragment;
 use ::lymaille::InferenceRequest;
 use ::lymaille::InferenceResponse;
@@ -76,6 +78,7 @@ use super::Entry;
 use super::Limits;
 use super::ManagerDeps;
 use super::SESSIONS_TABLE;
+use super::SendImagesError;
 use super::SessionManager;
 #[cfg(feature = "workflow")]
 use super::lock;
@@ -251,19 +254,73 @@ async fn put_type(
     insert_type(db, name, allowed, Expr::val(active), Expr::null()).await;
 }
 
-/// Écrit une ligne de `catalog_context_types` au **seul brouillon** (troisième cas du
-/// `Scenario` « un contexte sans type exploitable est refusé », arbitrage du 2026-11-06) :
-/// `active` nul, `draft` porteur d'un type par ailleurs exploitable — c'est le refus du
-/// repli sur le brouillon qui se joue ici, pas la forme du type.
-async fn put_type_au_seul_draft(
+/// Pose une ligne de `miryad_lymaille_user_context_types` (types de contexte privés du
+/// propriétaire, amendement 0.11.0 `DEC-39`) avec la colonne `owner_id` : même forme que
+/// [`insert_type`] au catalogue, sans colonne `script_grants` (la table ne la porte pas).
+async fn insert_type_prive(
     db: &DatabaseConnection,
+    owner_id: i32,
+    name: &str,
+    allowed: &[&str],
+    active: sea_orm::sea_query::SimpleExpr,
+    draft: sea_orm::sea_query::SimpleExpr,
+) {
+    let mut insert = Query::insert();
+    insert
+        .into_table(Alias::new(super::USER_CONTEXT_TYPES_TABLE))
+        .columns([
+            "owner_id",
+            "name",
+            "version",
+            "allowed_agents",
+            "active",
+            "draft",
+            "created_at",
+        ])
+        .values(vec![
+            Expr::val(owner_id),
+            Expr::val(name),
+            Expr::val("1.0.0"),
+            Expr::val(serde_json::Value::Array(
+                allowed.iter().map(|agent| json!(*agent)).collect(),
+            )),
+            active,
+            draft,
+            Expr::val(chrono::Utc::now()),
+        ])
+        .expect("les colonnes et valeurs de fixture correspondent");
+    db.execute(&insert).await.expect("ligne de type privé insérée");
+}
+
+/// Écrit une ligne de type privé active au nom du `owner_id` (amendement 0.11.0 `DEC-39`) :
+/// même forme que [`put_type`], lue à l'ouverture d'un contexte personnel par le type du
+/// propriétaire du contexte.
+async fn put_type_prive(
+    db: &DatabaseConnection,
+    owner_id: i32,
+    name: &str,
+    session_kind: Option<SessionKind>,
+    default_agent: Option<&str>,
+    allowed: &[&str],
+) {
+    let active = brut_type(name, session_kind, default_agent);
+    insert_type_prive(db, owner_id, name, allowed, Expr::val(active), Expr::null()).await;
+}
+
+/// Variante au seul brouillon de [`put_type_prive`] : `active` nul, `draft` porteur d'un type
+/// par ailleurs exploitable — même motif que le troisième cas du `Scenario` « un contexte sans
+/// type exploitable est refusé » (arbitrage du 2026-11-06), lu au propriétaire du contexte
+/// (amendement 0.11.0 `DEC-39`).
+async fn put_type_prive_au_seul_draft(
+    db: &DatabaseConnection,
+    owner_id: i32,
     name: &str,
     session_kind: Option<SessionKind>,
     default_agent: Option<&str>,
     allowed: &[&str],
 ) {
     let draft = brut_type(name, session_kind, default_agent);
-    insert_type(db, name, allowed, Expr::null(), Expr::val(draft)).await;
+    insert_type_prive(db, owner_id, name, allowed, Expr::null(), Expr::val(draft)).await;
 }
 
 /// Ligne de contexte privé `(owner, name)` de type `context_type` (`None` : colonne non
@@ -593,7 +650,15 @@ async fn setup_work(db: &DatabaseConnection) -> CallerPrincipal {
     wire_catalog(db).await;
     let alice = compte(db, "alice", false).await;
     put_agent(db, &alice, &agent("dev", AgentKind::Work)).await;
-    put_type(db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    put_type_prive(
+        db,
+        alice.user_id,
+        "t",
+        Some(SessionKind::Work),
+        Some("dev"),
+        &["dev"],
+    )
+    .await;
     inserer_contexte_prive(db, alice.user_id, "c1", Some("t")).await;
     alice
 }
@@ -863,6 +928,43 @@ async fn wait_entered(hang: &Hang) {
     }
 }
 
+/// Écrit au catalogue le profil `qwen` **avec** ou **sans** la déclaration vision :
+/// `wire_catalog` l'écrit sans vision ; ce fixture le réécrit (même nom, upsert) pour le
+/// `Scenario` des images (`./manager.sdd`, amendement 0.11.0). Le profil est relu à
+/// l'assemblage, donc réécrire avant l'envoi suffit.
+async fn ecrire_profil_qwen(db: &DatabaseConnection, vision: bool) {
+    let root = compte(db, "root", true).await;
+    let _ = root;
+    LymailleStores::new(db.clone(), "root".to_owned())
+        .profiles()
+        .put_profile(
+            &ModelProfile::new("qwen".to_owned(), "local".to_owned(), "qwen-test".to_owned())
+                .with_context_size(262_144)
+                .with_vision(vision),
+        )
+        .await
+        .expect("l'admin écrit le profil");
+}
+
+/// Les octets d'un petit PNG : sa signature, puis une charge — les premiers octets doivent
+/// correspondre au type déclaré (`lymaille` `ImageData::check`).
+fn image_png() -> ImageData {
+    let mut octets = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    octets.extend_from_slice(b"une capture");
+    ImageData::new(ImageMediaType::Png, octets)
+}
+
+/// Nombre d'images rangées pour la session `id` (table brute `miryad_lymaille_images`, même
+/// motif que [`session_count`]).
+async fn image_count(db: &DatabaseConnection, id: &SessionId) -> usize {
+    let select = Query::select()
+        .columns([Alias::new("id")])
+        .from(Alias::new("miryad_lymaille_images"))
+        .and_where(Expr::col(Alias::new("session_id")).eq(id.as_str()))
+        .to_owned();
+    db.query_all(&select).await.expect("comptage des images").len()
+}
+
 /// Colonne `context` brute de la ligne de session.
 async fn context_column(db: &DatabaseConnection, subject: &str, id: &SessionId) -> Option<String> {
     let select = Query::select()
@@ -971,7 +1073,15 @@ async fn un_echec_dassemblage_termine_le_tour_en_echec_visible() {
     )
     .with_profile("qwen".to_owned());
     inserer_agent_brut(&db, alice.user_id, &gabarit).await;
-    put_type(&db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    put_type_prive(
+        &db,
+        alice.user_id,
+        "t",
+        Some(SessionKind::Work),
+        Some("dev"),
+        &["dev"],
+    )
+    .await;
     inserer_contexte_prive(&db, alice.user_id, "c1", Some("t")).await;
 
     let provider = Arc::new(ScriptedProvider::new(vec![Ok(final_text("jamais rendu"))]));
@@ -1037,7 +1147,15 @@ async fn l_echec_d_assemblage_nomme_son_etape_profil() {
     // Agent SANS profil (pas de `.with_profile`) : `definition.profile()` est `None`.
     let sans_profil = AgentDefinition::new("dev".to_owned(), AgentKind::Work, "le prompt".to_owned());
     inserer_agent_brut(&db, alice.user_id, &sans_profil).await;
-    put_type(&db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    put_type_prive(
+        &db,
+        alice.user_id,
+        "t",
+        Some(SessionKind::Work),
+        Some("dev"),
+        &["dev"],
+    )
+    .await;
     inserer_contexte_prive(&db, alice.user_id, "c1", Some("t")).await;
 
     let provider = Arc::new(ScriptedProvider::new(Vec::new()));
@@ -1101,7 +1219,15 @@ async fn l_echec_d_assemblage_nomme_son_etape_toolset() {
     put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
     // Toolset `G_watch` ACTIF à l'ouverture.
     put_active_toolset(&db, &toolset_watch()).await;
-    put_type(&db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    put_type_prive(
+        &db,
+        alice.user_id,
+        "t",
+        Some(SessionKind::Work),
+        Some("dev"),
+        &["dev"],
+    )
+    .await;
     inserer_contexte_prive_avec_toolsets(&db, alice.user_id, "c1", Some("t"), &["G_watch"]).await;
 
     let provider = Arc::new(ScriptedProvider::new(Vec::new()));
@@ -1181,7 +1307,15 @@ async fn l_echec_d_assemblage_nomme_son_etape_provider() {
     let orphelin = AgentDefinition::new("dev".to_owned(), AgentKind::Work, "le prompt".to_owned())
         .with_profile("p2".to_owned());
     inserer_agent_brut(&db, alice.user_id, &orphelin).await;
-    put_type(&db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    put_type_prive(
+        &db,
+        alice.user_id,
+        "t",
+        Some(SessionKind::Work),
+        Some("dev"),
+        &["dev"],
+    )
+    .await;
     inserer_contexte_prive(&db, alice.user_id, "c1", Some("t")).await;
 
     let provider = Arc::new(ScriptedProvider::new(Vec::new()));
@@ -1239,7 +1373,15 @@ async fn l_echec_d_assemblage_nomme_son_etape_interne() {
     wire_catalog(&db).await;
     let alice = compte(&db, "alice", false).await;
     put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
-    put_type(&db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    put_type_prive(
+        &db,
+        alice.user_id,
+        "t",
+        Some(SessionKind::Work),
+        Some("dev"),
+        &["dev"],
+    )
+    .await;
     inserer_contexte_prive(&db, alice.user_id, "c1", Some("t")).await;
 
     let provider = Arc::new(ScriptedProvider::new(Vec::new()));
@@ -1305,7 +1447,15 @@ async fn l_echec_d_assemblage_nomme_son_etape_mcp() {
     put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
     // Toolset privé déclarant le rôle requis `srv` (aucune dépendance).
     put_toolset_prive_actif(&db, alice.user_id, &toolset_avec_role("srv_outil", "srv")).await;
-    put_type(&db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    put_type_prive(
+        &db,
+        alice.user_id,
+        "t",
+        Some(SessionKind::Work),
+        Some("dev"),
+        &["dev"],
+    )
+    .await;
     inserer_contexte_prive_avec_toolsets(&db, alice.user_id, "c1", Some("t"), &["srv_outil"]).await;
 
     let provider = Arc::new(ScriptedProvider::new(Vec::new()));
@@ -1362,7 +1512,15 @@ async fn une_panne_de_lhote_echoue_louverture() {
     wire_catalog(&db).await;
     let alice = compte(&db, "alice", false).await;
     put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
-    put_type(&db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    put_type_prive(
+        &db,
+        alice.user_id,
+        "t",
+        Some(SessionKind::Work),
+        Some("dev"),
+        &["dev"],
+    )
+    .await;
     inserer_contexte_prive(&db, alice.user_id, "c1", Some("t")).await;
     let provider = Arc::new(ScriptedProvider::new(Vec::new()));
     // Hôte en panne dès le départ : `context_toolsets` échoue.
@@ -1398,7 +1556,15 @@ async fn une_panne_de_lhote_echoue_le_tour() {
     wire_catalog(&db).await;
     let alice = compte(&db, "alice", false).await;
     put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
-    put_type(&db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    put_type_prive(
+        &db,
+        alice.user_id,
+        "t",
+        Some(SessionKind::Work),
+        Some("dev"),
+        &["dev"],
+    )
+    .await;
     inserer_contexte_prive(&db, alice.user_id, "c1", Some("t")).await;
     let provider = Arc::new(ScriptedProvider::new(Vec::new()));
     // Hôte sain à l'ouverture, en panne au tour.
@@ -1457,7 +1623,15 @@ async fn une_panne_de_lhote_echoue_la_reprise() {
     wire_catalog(&db).await;
     let alice = compte(&db, "alice", false).await;
     put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
-    put_type(&db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    put_type_prive(
+        &db,
+        alice.user_id,
+        "t",
+        Some(SessionKind::Work),
+        Some("dev"),
+        &["dev"],
+    )
+    .await;
     inserer_contexte_prive(&db, alice.user_id, "c1", Some("t")).await;
     let provider = Arc::new(ScriptedProvider::new(Vec::new()));
     let hote = HoteToolsetsPanne::new(false);
@@ -1782,8 +1956,9 @@ async fn la_nature_vient_du_type_l_agent_doit_etre_autorise() {
     let alice = compte(&db, "alice", false).await;
     put_agent(&db, &alice, &agent("a_config", AgentKind::Config)).await;
     put_agent(&db, &alice, &agent("a_work", AgentKind::Work)).await;
-    put_type(
+    put_type_prive(
         &db,
+        alice.user_id,
         "t",
         Some(SessionKind::Config),
         Some("a_config"),
@@ -1837,7 +2012,15 @@ async fn un_agent_personnel_accorde_par_l_hote_souvre() {
     let alice = compte(&db, "alice", false).await;
     put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
     put_agent(&db, &alice, &agent("perso", AgentKind::Work)).await;
-    put_type(&db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    put_type_prive(
+        &db,
+        alice.user_id,
+        "t",
+        Some(SessionKind::Work),
+        Some("dev"),
+        &["dev"],
+    )
+    .await;
     inserer_contexte_prive(&db, alice.user_id, "c1", Some("t")).await;
 
     let host: SharedHost = Arc::new(HoteAccordePersonnel);
@@ -1870,7 +2053,15 @@ async fn un_hote_en_panne_refuse_l_agent_explicite() {
     let alice = compte(&db, "alice", false).await;
     put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
     put_agent(&db, &alice, &agent("perso", AgentKind::Work)).await;
-    put_type(&db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    put_type_prive(
+        &db,
+        alice.user_id,
+        "t",
+        Some(SessionKind::Work),
+        Some("dev"),
+        &["dev"],
+    )
+    .await;
     inserer_contexte_prive(&db, alice.user_id, "c1", Some("t")).await;
 
     let (host, appels) = HoteCompteAccords::new(true);
@@ -1915,7 +2106,15 @@ async fn un_agent_deja_permis_ne_consulte_pas_l_hote() {
     wire_catalog(&db).await;
     let alice = compte(&db, "alice", false).await;
     put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
-    put_type(&db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    put_type_prive(
+        &db,
+        alice.user_id,
+        "t",
+        Some(SessionKind::Work),
+        Some("dev"),
+        &["dev"],
+    )
+    .await;
     inserer_contexte_prive(&db, alice.user_id, "c1", Some("t")).await;
 
     let (host, appels) = HoteCompteAccords::new(false);
@@ -1950,7 +2149,7 @@ async fn un_agent_par_defaut_hors_liste_rest_refuse() {
     let alice = compte(&db, "alice", false).await;
     put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
     // Type dont le `default_agent` (`dev`) n'est pas nommé par `allowed_agents` (liste vide).
-    put_type(&db, "t", Some(SessionKind::Work), Some("dev"), &[]).await;
+    put_type_prive(&db, alice.user_id, "t", Some(SessionKind::Work), Some("dev"), &[]).await;
     inserer_contexte_prive(&db, alice.user_id, "c1", Some("t")).await;
 
     let (host, appels) = HoteCompteAccords::new(false);
@@ -1996,7 +2195,15 @@ async fn l_accord_de_l_hote_ne_contourne_rien() {
     put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
     put_agent(&db, &alice, &agent("a_config", AgentKind::Config)).await;
     put_agent(&db, &bob, &agent("perso", AgentKind::Work)).await;
-    put_type(&db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    put_type_prive(
+        &db,
+        alice.user_id,
+        "t",
+        Some(SessionKind::Work),
+        Some("dev"),
+        &["dev"],
+    )
+    .await;
     inserer_contexte_prive(&db, alice.user_id, "c1", Some("t")).await;
 
     let host: SharedHost = Arc::new(HoteAccordeTout);
@@ -2046,7 +2253,7 @@ async fn un_type_sans_defaut_exige_un_agent_explicite() {
     wire_catalog(&db).await;
     let alice = compte(&db, "alice", false).await;
     put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
-    put_type(&db, "t", None, None, &["dev"]).await;
+    put_type_prive(&db, alice.user_id, "t", None, None, &["dev"]).await;
     inserer_contexte_prive(&db, alice.user_id, "c1", Some("t")).await;
 
     let provider = Arc::new(ScriptedProvider::new(Vec::new()));
@@ -2091,7 +2298,15 @@ async fn un_defaut_de_type_introuvable_refuse_l_ouverture() {
     let db = test_db().await;
     wire_catalog(&db).await;
     let alice = compte(&db, "alice", false).await;
-    put_type(&db, "t", Some(SessionKind::Work), Some("ghost"), &["ghost"]).await;
+    put_type_prive(
+        &db,
+        alice.user_id,
+        "t",
+        Some(SessionKind::Work),
+        Some("ghost"),
+        &["ghost"],
+    )
+    .await;
     inserer_contexte_prive(&db, alice.user_id, "c1", Some("t")).await;
 
     let provider = Arc::new(ScriptedProvider::new(Vec::new()));
@@ -2136,7 +2351,15 @@ async fn un_default_agent_introuvable_refuse_meme_avec_agent_explicite() {
     wire_catalog(&db).await;
     let alice = compte(&db, "alice", false).await;
     put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
-    put_type(&db, "t", Some(SessionKind::Work), Some("ghost"), &["dev"]).await;
+    put_type_prive(
+        &db,
+        alice.user_id,
+        "t",
+        Some(SessionKind::Work),
+        Some("ghost"),
+        &["dev"],
+    )
+    .await;
     inserer_contexte_prive(&db, alice.user_id, "c1", Some("t")).await;
 
     let provider = Arc::new(ScriptedProvider::new(Vec::new()));
@@ -2233,7 +2456,15 @@ async fn un_contexte_de_type_au_seul_draft_est_refuse() {
     wire_catalog(&db).await;
     let alice = compte(&db, "alice", false).await;
     put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
-    put_type_au_seul_draft(&db, "t_brouillon", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    put_type_prive_au_seul_draft(
+        &db,
+        alice.user_id,
+        "t_brouillon",
+        Some(SessionKind::Work),
+        Some("dev"),
+        &["dev"],
+    )
+    .await;
     inserer_contexte_prive(&db, alice.user_id, "c_brouillon", Some("t_brouillon")).await;
 
     let provider = Arc::new(ScriptedProvider::new(Vec::new()));
@@ -2256,6 +2487,90 @@ async fn un_contexte_de_type_au_seul_draft_est_refuse() {
         autre => panic!("un `InvalidDefinition` est attendu : {autre:?}"),
     }
     assert_eq!(session_count(&db).await, 0, "aucune session creee");
+}
+
+/// Amendement 0.11.0 (`DEC-39`, `./manager.sdd`) : `Scenario` « un type privé sert à son
+/// propriétaire seul » — un contexte personnel dont le type privé a un agent par défaut, et un
+/// autre utilisateur portant un type du même nom : chacun ouvre **son** contexte et obtient
+/// l'agent de son propre type ; un utilisateur sans type chez lui est refusé par le même
+/// `InvalidDefinition("context has no usable type")` qu'un type inexistant.
+#[tokio::test(flavor = "multi_thread")]
+async fn un_type_prive_sert_a_son_proprietaire_seul() {
+    let db = test_db().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    let bob = compte(&db, "bob", false).await;
+    let carole = compte(&db, "carole", false).await;
+    put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
+    put_agent(&db, &bob, &agent("autre", AgentKind::Work)).await;
+    // Type du même nom `forge` chez deux propriétaires, agents par défaut distincts : la
+    // lecture se fait au propriétaire du contexte, jamais chez un autre.
+    put_type_prive(
+        &db,
+        alice.user_id,
+        "forge",
+        Some(SessionKind::Work),
+        Some("dev"),
+        &["dev"],
+    )
+    .await;
+    put_type_prive(
+        &db,
+        bob.user_id,
+        "forge",
+        Some(SessionKind::Work),
+        Some("autre"),
+        &["autre"],
+    )
+    .await;
+    inserer_contexte_prive(&db, alice.user_id, "c1", Some("forge")).await;
+    inserer_contexte_prive(&db, bob.user_id, "c1", Some("forge")).await;
+    inserer_contexte_prive(&db, carole.user_id, "c1", Some("forge")).await;
+
+    let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+    let manager = SessionManager::new(deps_with(
+        db.clone(),
+        Arc::new(ScriptFactory(Arc::clone(&provider))),
+        None,
+        Limits::default(),
+    ));
+
+    let alice_handle = manager
+        .open("alice", "c1", None)
+        .await
+        .expect("alice ouvre son contexte sur son propre type privé");
+    assert_eq!(
+        alice_handle.agent_id, "dev",
+        "alice obtient l'agent de son propre type"
+    );
+    assert_eq!(alice_handle.kind, SessionKind::Work, "la nature vient du type");
+    let bob_handle = manager
+        .open("bob", "c1", None)
+        .await
+        .expect("bob ouvre son contexte sur son propre type privé");
+    assert_eq!(
+        bob_handle.agent_id, "autre",
+        "bob obtient l'agent de son propre type, pas celui d'alice"
+    );
+
+    // Carole porte le même contexte mais pas de type chez elle : le type d'un autre est
+    // introuvable — même refus qu'un type inexistant, aucune session créée.
+    let refus = manager
+        .open("carole", "c1", None)
+        .await
+        .expect_err("sans son propre type, carole n'ouvre pas");
+    match refus {
+        crate::lymaille::error::LymailleError::InvalidDefinition(message) => assert_eq!(
+            message, "context has no usable type",
+            "le refus nomme la regle : {message}"
+        ),
+        autre => panic!("un `InvalidDefinition` est attendu : {autre:?}"),
+    }
+    assert_eq!(
+        session_count(&db).await,
+        2,
+        "seuls les deux propriétaires ont ouvert une session"
+    );
 }
 
 /// Scenario « un contexte créé par le CRUD s'ouvre » (issue #74) : cohérence hooks ↔
@@ -2375,7 +2690,15 @@ async fn louverture_seme_les_versions_de_la_liste_completee() {
     wire_catalog(&db).await;
     let alice = compte(&db, "alice", false).await;
     put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
-    put_type(&db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    put_type_prive(
+        &db,
+        alice.user_id,
+        "t",
+        Some(SessionKind::Work),
+        Some("dev"),
+        &["dev"],
+    )
+    .await;
     put_toolset_prive_actif(&db, alice.user_id, &toolset_de_test("base")).await;
     put_toolset_prive_actif(&db, alice.user_id, &toolset_de_test("perso")).await;
     inserer_contexte_prive_avec_toolsets(&db, alice.user_id, "c1", Some("t"), &["base"]).await;
@@ -2689,6 +3012,17 @@ async fn list_resume_les_sessions_de_l_appelant() {
     setup_work(&db).await;
     let bob = compte(&db, "bob", false).await;
     put_agent(&db, &bob, &agent("dev", AgentKind::Work)).await;
+    // Amendement 0.11.0 (`DEC-39`) : le type `t` de bob est lu dans SES types privés — le type
+    // d'alice (même nom) ne lui est pas visible.
+    put_type_prive(
+        &db,
+        bob.user_id,
+        "t",
+        Some(SessionKind::Work),
+        Some("dev"),
+        &["dev"],
+    )
+    .await;
     inserer_contexte_prive(&db, bob.user_id, "c1", Some("t")).await;
 
     let provider = Arc::new(ScriptedProvider::new(vec![
@@ -3547,7 +3881,15 @@ async fn setup_work_delegation(db: &DatabaseConnection) {
         &sous_agent_avec_schema("reviewer", json!({"type": "object"})),
     )
     .await;
-    put_type(db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    put_type_prive(
+        db,
+        alice.user_id,
+        "t",
+        Some(SessionKind::Work),
+        Some("dev"),
+        &["dev"],
+    )
+    .await;
     inserer_contexte_prive_avec_toolsets(db, alice.user_id, "c1", Some("t"), &["G_watch"]).await;
 }
 
@@ -4911,7 +5253,15 @@ async fn un_watcher_d_une_session_epinglee_relance_le_tour_de_l_agent() {
         &sous_agent_avec_schema("reviewer", json!({"type": "object"})),
     )
     .await;
-    put_type(&db, "t", Some(SessionKind::Work), Some("dev"), &["dev"]).await;
+    put_type_prive(
+        &db,
+        alice.user_id,
+        "t",
+        Some(SessionKind::Work),
+        Some("dev"),
+        &["dev"],
+    )
+    .await;
     inserer_contexte_prive_avec_toolsets(&db, alice.user_id, "c1", Some("t"), &["G_h9"]).await;
     let horloge = Arc::new(ManualClock::new(Timestamp::from_millis(1_000_000)));
     // Le run de sous-agent lit sa réponse dans le provider scripté : `result::submit` conclut
@@ -5039,5 +5389,270 @@ async fn un_watcher_d_une_session_epinglee_relance_le_tour_de_l_agent() {
     assert!(
         !pilote.driver.watchers().watchers().is_empty(),
         "le watcher est toujours arme dans le pilote"
+    );
+}
+
+/// Amendement 0.11.0 (images, `./manager.sdd`) : un envoi avec image sur un profil qui déclare
+/// vision est accepté — le tour passe par `run_turn_with_images` (la requête porte l'image, les
+/// octets sont rangés par le port de la session) et les événements arrivent en ordre.
+#[tokio::test(flavor = "multi_thread")]
+async fn un_envoi_avec_image_est_accepte_sur_un_profil_vision() {
+    let db = test_db().await;
+    setup_work(&db).await;
+    ecrire_profil_qwen(&db, true).await;
+    let provider = Arc::new(ScriptedProvider::new(vec![Ok(final_text("bonjour toi"))]));
+    let manager = SessionManager::new(deps_with(
+        db.clone(),
+        Arc::new(ScriptFactory(Arc::clone(&provider))),
+        None,
+        Limits::default(),
+    ));
+
+    let handle = manager
+        .open("alice", "c1", None)
+        .await
+        .expect("la session s'ouvre sur le contexte de type work");
+    let mut sub = manager
+        .subscribe("alice", &handle.id)
+        .await
+        .expect("l'abonnement de la proprietaire reussit");
+    manager
+        .send_with_images("alice", &handle.id, "regarde".to_owned(), None, vec![image_png()])
+        .await
+        .expect("l'envoi avec image est accepte sur un profil vision");
+    let kinds = drain(&mut sub).await;
+    assert!(
+        matches!(kinds.first(), Some(SessionEventKind::TurnStarted { .. })),
+        "le tour commence par TurnStarted : {kinds:?}"
+    );
+    assert!(
+        matches!(kinds.last(), Some(SessionEventKind::TurnEnded { .. })),
+        "le tour se termine par TurnEnded : {kinds:?}"
+    );
+    // Le tour est passé par `run_turn_with_images` : la requête portée au fournisseur contient
+    // l'image, et les octets sont rangés par le port posé à l'assemblage.
+    let requetes = provider.requests();
+    let derniere = requetes.last().expect("le tour a appele le fournisseur");
+    let portees: usize = derniere.images().iter().map(Vec::len).sum();
+    assert_eq!(
+        portees,
+        1,
+        "la requete porte exactement une image : {:?}",
+        derniere.images()
+    );
+    assert_eq!(
+        image_count(&db, &handle.id).await,
+        1,
+        "l'image est rangee par le port de la session"
+    );
+}
+
+/// Scenario « une image refusée est dite à l'appelant » (`./manager.sdd`, amendement 0.11.0) :
+/// une session dont le profil ne déclare pas vision (`wire_catalog` l'écrit sans vision) est
+/// refusée avec l'identifiant fixe du refus (`InvalidDefinition`), **avant tout événement** —
+/// aucun `TurnStarted`, aucun appel au fournisseur, aucun octet rangé.
+#[tokio::test(flavor = "multi_thread")]
+async fn une_image_refusee_est_dite_a_l_appelant() {
+    let db = test_db().await;
+    setup_work(&db).await;
+    let provider = Arc::new(ScriptedProvider::new(vec![Ok(final_text("jamais rendu"))]));
+    let manager = SessionManager::new(deps_with(
+        db.clone(),
+        Arc::new(ScriptFactory(Arc::clone(&provider))),
+        None,
+        Limits::default(),
+    ));
+
+    let handle = manager
+        .open("alice", "c1", None)
+        .await
+        .expect("la session s'ouvre sur le contexte de type work");
+    let mut sub = manager
+        .subscribe("alice", &handle.id)
+        .await
+        .expect("l'abonnement de la proprietaire reussit");
+    let erreur = manager
+        .send_with_images("alice", &handle.id, "regarde".to_owned(), None, vec![image_png()])
+        .await
+        .expect_err("le refus d'image sort a l'appelant");
+    assert!(
+        matches!(
+            &erreur,
+            crate::lymaille::error::LymailleError::InvalidDefinition(texte)
+                if texte == "the model profile does not declare vision"
+        ),
+        "le refus porte l'identifiant fixe du refus : {erreur:?}"
+    );
+    // Aucun tour n'a commencé : aucun événement publié sur le hub.
+    let rendu = tokio::time::timeout(Duration::from_millis(300), sub.recv()).await;
+    assert!(
+        rendu.is_err(),
+        "aucun evenement ne doit etre publie apres un refus : {rendu:?}"
+    );
+    assert!(
+        provider.requests().is_empty(),
+        "le fournisseur n'a jamais ete appele"
+    );
+    assert_eq!(
+        image_count(&db, &handle.id).await,
+        0,
+        "aucun octet n'est range apres un refus"
+    );
+}
+
+/// Scenario « un refus d'image ne laisse pas le jeton dans la session » (`./manager.sdd`,
+/// amendement 0.11.0) : l'assemblage d'un envoi d'images pose la portée de tour du pilote
+/// (jeton et cibles) ; quand `check_images` refuse, la portée est close comme à la fin d'un
+/// tour — aucun jeton ne reste posé.
+#[cfg(feature = "workflow")]
+#[tokio::test(flavor = "multi_thread")]
+async fn un_refus_image_ne_laisse_pas_le_jeton_dans_la_session() {
+    let db = test_db().await;
+    setup_work_delegation(&db).await;
+    let table = table_pilotes_avec(db.clone(), DelegationLimits::default());
+    let provider = Arc::new(ScriptedProvider::new(vec![Ok(final_text("jamais rendu"))]));
+    let deps = deps_delegation(
+        db.clone(),
+        Arc::new(ScriptFactory(Arc::clone(&provider))),
+        Arc::new(SystemClock::new()),
+        TurnGate::new(),
+        Some(Arc::clone(&table)),
+        Limits::default(),
+    );
+    let manager = SessionManager::new(deps);
+    let handle = manager
+        .open("alice", "c1", None)
+        .await
+        .expect("la session s'ouvre sur le contexte de type work");
+    let erreur = manager
+        .send_with_images(
+            "alice",
+            &handle.id,
+            "regarde".to_owned(),
+            Some(Zeroizing::new("JETON-REFUS-IMAGE".to_owned())),
+            vec![image_png()],
+        )
+        .await
+        .expect_err("le refus d'image sort a l'appelant");
+    assert!(
+        matches!(
+            &erreur,
+            crate::lymaille::error::LymailleError::InvalidDefinition(texte)
+                if texte == "the model profile does not declare vision"
+        ),
+        "le refus porte l'identifiant fixe du refus : {erreur:?}"
+    );
+    // La portée de tour posée par l'assemblage est close : aucun jeton ne reste posé, comme à
+    // la fin d'un tour.
+    let pilote = table.get(&handle.id).expect("le pilote est dans la table");
+    assert!(
+        !pilote.scope.is_set(),
+        "la portee de tour est close apres un refus d'image"
+    );
+    assert!(
+        !pilote.scope.token_pose(),
+        "aucun jeton ne reste pose dans la session apres un refus d'image"
+    );
+    assert!(
+        provider.requests().is_empty(),
+        "le fournisseur n'a jamais ete appele"
+    );
+}
+
+/// Scenario « une panne d'assemblage d'un envoi avec image ne sort pas vers le client »
+/// (`./manager.sdd`, amendement 0.11.0) — côté gestionnaire : le chemin classifié d'un envoi
+/// avec image dont l'assemblage échoue en `InvalidDefinition` (ici l'agent désigne un profil
+/// absent du catalogue) rend `Autre` — **jamais** `Refus` ; c'est la route des messages
+/// (`../http/routes.sdd`) qui rend ce cas à texte fixe, sans son détail.
+#[tokio::test(flavor = "multi_thread")]
+async fn une_panne_d_assemblage_d_un_envoi_avec_image_est_autre_qu_un_refus() {
+    let db = test_db().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    // Agent désignant un profil absent du catalogue : `put_agent` ne contrôle pas son existence
+    // (seule la définition de l'agent), la panne naît à l'assemblage (`resolve_profile` →
+    // `InvalidDefinition` à détail interne).
+    put_agent(
+        &db,
+        &alice,
+        &AgentDefinition::new("dev".to_owned(), AgentKind::Work, "le prompt".to_owned())
+            .with_profile("profil-inconnu".to_owned()),
+    )
+    .await;
+    put_type_prive(
+        &db,
+        alice.user_id,
+        "t",
+        Some(SessionKind::Work),
+        Some("dev"),
+        &["dev"],
+    )
+    .await;
+    inserer_contexte_prive(&db, alice.user_id, "c1", Some("t")).await;
+    let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+    let manager = SessionManager::new(deps_with(
+        db.clone(),
+        Arc::new(ScriptFactory(Arc::clone(&provider))),
+        None,
+        Limits::default(),
+    ));
+    let handle = manager
+        .open("alice", "c1", None)
+        .await
+        .expect("l'ouverture ne résout pas le profil : la session s'ouvre");
+    let erreur = manager
+        .send_with_images_classifiee("alice", &handle.id, "regarde".to_owned(), None, vec![image_png()])
+        .await
+        .expect_err("la panne d'assemblage sort classée à l'appelant");
+    match erreur {
+        SendImagesError::Autre(crate::lymaille::error::LymailleError::InvalidDefinition(texte)) => {
+            assert!(
+                texte.contains("profil-inconnu"),
+                "l'erreur interne garde son détail côté gestionnaire : {texte}"
+            );
+        }
+        autre => panic!("Autre(InvalidDefinition) attendu, pas un refus d'image : {autre:?}"),
+    }
+    assert!(
+        provider.requests().is_empty(),
+        "le fournisseur n'est jamais appelé"
+    );
+}
+
+/// Scenario « une image refusée est dite à l'appelant » (`./manager.sdd`, amendement 0.11.0) —
+/// côté classification : le refus des contrôles d'image (`check_images`, ici un profil sans
+/// vision) ressort `Refus` portant l'identifiant fixe, distinct de la panne d'assemblage
+/// (`Autre`) ; le chemin public aplati (`send_with_images`) le rend en `InvalidDefinition`
+/// comme avant.
+#[tokio::test(flavor = "multi_thread")]
+async fn un_refus_d_image_ressort_refus_portant_son_identifiant() {
+    let db = test_db().await;
+    setup_work(&db).await;
+    // `setup_work` écrit le profil `qwen` SANS vision : `check_images` refuse toute image.
+    let provider = Arc::new(ScriptedProvider::new(vec![Ok(final_text("jamais rendu"))]));
+    let manager = SessionManager::new(deps_with(
+        db.clone(),
+        Arc::new(ScriptFactory(Arc::clone(&provider))),
+        None,
+        Limits::default(),
+    ));
+    let handle = manager
+        .open("alice", "c1", None)
+        .await
+        .expect("la session s'ouvre sur le contexte de type work");
+    let erreur = manager
+        .send_with_images_classifiee("alice", &handle.id, "regarde".to_owned(), None, vec![image_png()])
+        .await
+        .expect_err("le refus d'image sort classé à l'appelant");
+    assert!(
+        matches!(
+            &erreur,
+            SendImagesError::Refus(texte) if texte == "the model profile does not declare vision"
+        ),
+        "le refus porte l'identifiant fixe : {erreur:?}"
+    );
+    assert!(
+        provider.requests().is_empty(),
+        "le fournisseur n'a jamais été appelé"
     );
 }

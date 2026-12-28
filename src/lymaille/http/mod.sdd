@@ -49,6 +49,7 @@ Exposes:
   `conversations_router`
 
 Tasks:
+  [ ] 0.11.0 images : le corps de `POST /conversations/{id}/messages`, et lui seul avec les écritures de mémoire, a sa propre borne : 32 Mio ; test d'abord.
   [x] `mod.rs` en dernier du dossier ; test d'agrégation de routes (table de routes exacte, méthodes servies).
     Validé 2026-11-06 (validator PASS clôture : table exacte des dix routes méthode comprise (anonyme → 401 partout), six formes hors table jamais 401, rien hors préfixe, slash final 404, corps 70 Ko refusé avant serde — les trois Scenario couverts ; le [?] « 413 » reste ouvert, hors périmètre).
   [x] Tracé dans le `Must` le 2026-11-06 (arbitrage du 2026-11-05) : un corps dépassant la borne de 64 Ko est rendu `422` (le `DefaultBodyLimit`
