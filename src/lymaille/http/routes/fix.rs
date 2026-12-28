@@ -90,6 +90,35 @@ pub const KNOWN_EVENT_TYPES: &[&str] = &[
     "host",
 ];
 
+/// Réécrit au catalogue le profil `qwen` **avec** la déclaration vision (amendement 0.11.0
+/// images, `./routes.sdd`) : `wire_catalog` l'écrit sans vision ; ce fixture le réécrit (même
+/// nom, upsert). Le profil est relu à l'assemblage de chaque tour, donc réécrire avant l'envoi
+/// suffit. Motif de `../interactive/manager/tests.rs` (`ecrire_profil_qwen`).
+pub async fn profil_avec_vision(db: &DatabaseConnection) {
+    LymailleStores::new(db.clone(), "root".to_owned())
+        .profiles()
+        .put_profile(
+            &ModelProfile::new("qwen".to_owned(), "local".to_owned(), "qwen-test".to_owned())
+                .with_context_size(262_144)
+                .with_vision(true),
+        )
+        .await
+        .expect("le profil vision s'écrit");
+}
+
+/// Les octets d'un PNG de `taille` octets en base64 standard (amendement 0.11.0 images) : la
+/// signature PNG puis des zéros — les premiers octets doivent correspondre au type déclaré
+/// (`lymaille` `ImageData::check`), le reste est de la charge. Sert aux tests de la route des
+/// messages (image valide) et de sa borne de corps (`./mod.sdd`, 32 Mio).
+pub fn image_png_base64(taille: usize) -> String {
+    use base64::Engine as _;
+    let signature = [0x89_u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let charge = taille.saturating_sub(signature.len());
+    let mut octets = signature.to_vec();
+    octets.extend(std::iter::repeat_n(0_u8, charge));
+    base64::engine::general_purpose::STANDARD.encode(octets)
+}
+
 pub async fn compte(db: &DatabaseConnection, subject: &str, admin: bool) {
     let account = resolve_user(db, subject, None)
         .await

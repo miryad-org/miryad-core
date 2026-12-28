@@ -13,6 +13,8 @@ use std::time::Duration;
 use zeroize::Zeroizing;
 
 use ::lymaille::DraftKind;
+use ::lymaille::ImageData;
+use ::lymaille::ImageMediaType;
 use ::lymaille::Message;
 use ::lymaille::RHAI_PAD_TOOL;
 use ::lymaille::Reasoning;
@@ -49,7 +51,8 @@ use crate::lymaille::store::LymailleStores;
 use crate::rest::error::RestError;
 
 /// Plafond du texte d'un message (`Must` de `./routes.sdd`) : 32 Ko. Le corps total est borné
-/// plus haut par `DefaultBodyLimit` (64 Ko, ./mod.sdd).
+/// plus haut par `DefaultBodyLimit` — 32 Mio sur cette seule route depuis l'amendement 0.11.0
+/// (images), 64 Ko ailleurs (`./mod.sdd`).
 const MAX_TEXT_BYTES: usize = 32 * 1024;
 
 /// Traduction des erreurs `LymailleError` (`Must` de `./routes.sdd`) : textes fixes, jamais le
@@ -136,12 +139,35 @@ pub(crate) struct CreateBody {
     agent: Option<String>,
 }
 
-/// Le corps `{ "text": "…" }` d'un message.
+/// Le corps `{ "text": "…", "images": [ … ] }` d'un message (amendement 0.11.0 images,
+/// `./routes.sdd`) : `text` non vide et ≤ 32 Ko ; `images` facultatif, chaque entrée portant un
+/// `mediaType` (`image/png`, `image/jpeg`, `image/webp`) et un `data` en base64. Le type
+/// TypeScript du champ est rendu **en ligne** (`#[ts(type = …)]`) : `ImageBody` n'est pas exporté
+/// et la liste d'`export_typescript` de ../interactive/event.rs reste inchangée.
 #[derive(Deserialize, ts_rs::TS)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TextBody {
     /// Texte du message (non vide, ≤ 32 Ko — vérifié par le handler).
     text: String,
+    /// Images jointes au message (amendement 0.11.0) — facultative : absente ou vide, l'envoi
+    /// vaut un envoi texte. Base64 ou type invalides : `422` à texte fixe ; un refus de
+    /// `lymaille` : `422` portant son identifiant.
+    #[serde(default)]
+    #[ts(optional)]
+    #[ts(type = "Array<{ mediaType: \"image/png\" | \"image/jpeg\" | \"image/webp\"; data: string }>")]
+    images: Vec<ImageBody>,
+}
+
+/// Une image du corps d'un message (amendement 0.11.0, `./routes.sdd`) : le nom MIME sérialisé
+/// du type déclaré (la clé JSON est `mediaType`) et les octets en base64 standard (la clé JSON
+/// est `data`). Tout autre type ou base64 invalide est un `422` à texte fixe (`decode_images`).
+#[derive(Deserialize)]
+pub(crate) struct ImageBody {
+    /// Nom MIME sérialisé du type déclaré : `image/png`, `image/jpeg` ou `image/webp`.
+    #[serde(rename = "mediaType")]
+    media_type: String,
+    /// Octets de l'image en base64 standard.
+    data: String,
 }
 
 /// Filtre de liste `?agent=&kind=&limit=&context=` — tout est optionnel, le vide garde tout.
@@ -318,6 +344,9 @@ fn render_review(review: Option<&ReviewState>) -> Option<String> {
 
 /// `POST /conversations/{id}/messages` : lance le tour sans l'attendre (`202`) ; le jeton Bearer
 /// de la requête, s'il existe, est transmis à `send` (usage `forward`, jamais journalisé).
+/// Amendement 0.11.0 (images) : le corps peut porter `images` ; une base64 ou un type invalide
+/// est un `422` à texte fixe (`decode_images`), et un refus d'image de `lymaille` est un `422`
+/// portant son identifiant (`send_error`). Une liste vide vaut l'envoi texte d'avant.
 pub(super) async fn send_message(
     principal: AuthPrincipal,
     Extension(manager): Extension<SessionManager>,
@@ -331,16 +360,54 @@ pub(super) async fn send_message(
             "message text must be non-empty and at most 32 KiB".to_owned(),
         ));
     }
+    let images = decode_images(body.images)?;
     manager
-        .send(
+        .send_with_images(
             &principal.subject,
             &session,
             body.text,
             forward_token(&principal.source),
+            images,
         )
         .await
-        .map_err(to_rest)?;
+        .map_err(send_error)?;
     Ok(StatusCode::ACCEPTED)
+}
+
+/// Décode les images du corps d'un message (amendement 0.11.0, `./routes.sdd`) : chaque entrée
+/// porte un `mediaType` (`image/png`, `image/jpeg`, `image/webp`) et un `data` en base64
+/// standard. Un type hors liste ou une base64 invalide est un `422` à **texte fixe**, jamais le
+/// contenu reçu. Une liste vide rend une liste vide — l'envoi vaut alors l'envoi texte d'avant.
+fn decode_images(images: Vec<ImageBody>) -> Result<Vec<ImageData>, RestError> {
+    use base64::Engine as _;
+    images
+        .into_iter()
+        .map(|image| {
+            let media_type = match image.media_type.as_str() {
+                "image/png" => ImageMediaType::Png,
+                "image/jpeg" => ImageMediaType::Jpeg,
+                "image/webp" => ImageMediaType::Webp,
+                _ => {
+                    return Err(RestError::InvalidInput("invalid image media type".to_owned()));
+                }
+            };
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(image.data.as_bytes())
+                .map_err(|_cause| RestError::InvalidInput("invalid image data".to_owned()))?;
+            Ok(ImageData::new(media_type, bytes))
+        })
+        .collect()
+}
+
+/// Traduction des erreurs de l'envoi d'un message avec images (amendement 0.11.0,
+/// `./routes.sdd`) : comme [`to_rest`], sauf qu'un refus de `lymaille` (`InvalidDefinition`,
+/// image rejetée par `check_images` — texte fixe de `lymaille`, jamais d'octet) sort en `422`
+/// **portant son identifiant**. Les autres erreurs suivent [`to_rest`].
+fn send_error(error: LymailleError) -> RestError {
+    match error {
+        LymailleError::InvalidDefinition(identifiant) => RestError::InvalidInput(identifiant),
+        other => to_rest(other),
+    }
 }
 
 /// `POST /conversations/{id}/cancel` : annulation coopérative du tour actif.
