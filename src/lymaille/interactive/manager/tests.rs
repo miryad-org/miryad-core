@@ -49,6 +49,8 @@ use ::lymaille::AgentStore as _;
 use ::lymaille::CancelHandle;
 use ::lymaille::ContextLevel;
 use ::lymaille::ContextType;
+use ::lymaille::ImageData;
+use ::lymaille::ImageMediaType;
 use ::lymaille::InferenceFragment;
 use ::lymaille::InferenceRequest;
 use ::lymaille::InferenceResponse;
@@ -923,6 +925,43 @@ async fn wait_entered(hang: &Hang) {
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+}
+
+/// Écrit au catalogue le profil `qwen` **avec** ou **sans** la déclaration vision :
+/// `wire_catalog` l'écrit sans vision ; ce fixture le réécrit (même nom, upsert) pour le
+/// `Scenario` des images (`./manager.sdd`, amendement 0.11.0). Le profil est relu à
+/// l'assemblage, donc réécrire avant l'envoi suffit.
+async fn ecrire_profil_qwen(db: &DatabaseConnection, vision: bool) {
+    let root = compte(db, "root", true).await;
+    let _ = root;
+    LymailleStores::new(db.clone(), "root".to_owned())
+        .profiles()
+        .put_profile(
+            &ModelProfile::new("qwen".to_owned(), "local".to_owned(), "qwen-test".to_owned())
+                .with_context_size(262_144)
+                .with_vision(vision),
+        )
+        .await
+        .expect("l'admin écrit le profil");
+}
+
+/// Les octets d'un petit PNG : sa signature, puis une charge — les premiers octets doivent
+/// correspondre au type déclaré (`lymaille` `ImageData::check`).
+fn image_png() -> ImageData {
+    let mut octets = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    octets.extend_from_slice(b"une capture");
+    ImageData::new(ImageMediaType::Png, octets)
+}
+
+/// Nombre d'images rangées pour la session `id` (table brute `miryad_lymaille_images`, même
+/// motif que [`session_count`]).
+async fn image_count(db: &DatabaseConnection, id: &SessionId) -> usize {
+    let select = Query::select()
+        .columns([Alias::new("id")])
+        .from(Alias::new("miryad_lymaille_images"))
+        .and_where(Expr::col(Alias::new("session_id")).eq(id.as_str()))
+        .to_owned();
+    db.query_all(&select).await.expect("comptage des images").len()
 }
 
 /// Colonne `context` brute de la ligne de session.
@@ -5349,5 +5388,113 @@ async fn un_watcher_d_une_session_epinglee_relance_le_tour_de_l_agent() {
     assert!(
         !pilote.driver.watchers().watchers().is_empty(),
         "le watcher est toujours arme dans le pilote"
+    );
+}
+
+/// Amendement 0.11.0 (images, `./manager.sdd`) : un envoi avec image sur un profil qui déclare
+/// vision est accepté — le tour passe par `run_turn_with_images` (la requête porte l'image, les
+/// octets sont rangés par le port de la session) et les événements arrivent en ordre.
+#[tokio::test(flavor = "multi_thread")]
+async fn un_envoi_avec_image_est_accepte_sur_un_profil_vision() {
+    let db = test_db().await;
+    setup_work(&db).await;
+    ecrire_profil_qwen(&db, true).await;
+    let provider = Arc::new(ScriptedProvider::new(vec![Ok(final_text("bonjour toi"))]));
+    let manager = SessionManager::new(deps_with(
+        db.clone(),
+        Arc::new(ScriptFactory(Arc::clone(&provider))),
+        None,
+        Limits::default(),
+    ));
+
+    let handle = manager
+        .open("alice", "c1", None)
+        .await
+        .expect("la session s'ouvre sur le contexte de type work");
+    let mut sub = manager
+        .subscribe("alice", &handle.id)
+        .await
+        .expect("l'abonnement de la proprietaire reussit");
+    manager
+        .send_with_images("alice", &handle.id, "regarde".to_owned(), None, vec![image_png()])
+        .await
+        .expect("l'envoi avec image est accepte sur un profil vision");
+    let kinds = drain(&mut sub).await;
+    assert!(
+        matches!(kinds.first(), Some(SessionEventKind::TurnStarted { .. })),
+        "le tour commence par TurnStarted : {kinds:?}"
+    );
+    assert!(
+        matches!(kinds.last(), Some(SessionEventKind::TurnEnded { .. })),
+        "le tour se termine par TurnEnded : {kinds:?}"
+    );
+    // Le tour est passé par `run_turn_with_images` : la requête portée au fournisseur contient
+    // l'image, et les octets sont rangés par le port posé à l'assemblage.
+    let requetes = provider.requests();
+    let derniere = requetes.last().expect("le tour a appele le fournisseur");
+    let portees: usize = derniere.images().iter().map(Vec::len).sum();
+    assert_eq!(
+        portees,
+        1,
+        "la requete porte exactement une image : {:?}",
+        derniere.images()
+    );
+    assert_eq!(
+        image_count(&db, &handle.id).await,
+        1,
+        "l'image est rangee par le port de la session"
+    );
+}
+
+/// Scenario « une image refusée est dite à l'appelant » (`./manager.sdd`, amendement 0.11.0) :
+/// une session dont le profil ne déclare pas vision (`wire_catalog` l'écrit sans vision) est
+/// refusée avec l'identifiant fixe du refus (`InvalidDefinition`), **avant tout événement** —
+/// aucun `TurnStarted`, aucun appel au fournisseur, aucun octet rangé.
+#[tokio::test(flavor = "multi_thread")]
+async fn une_image_refusee_est_dite_a_l_appelant() {
+    let db = test_db().await;
+    setup_work(&db).await;
+    let provider = Arc::new(ScriptedProvider::new(vec![Ok(final_text("jamais rendu"))]));
+    let manager = SessionManager::new(deps_with(
+        db.clone(),
+        Arc::new(ScriptFactory(Arc::clone(&provider))),
+        None,
+        Limits::default(),
+    ));
+
+    let handle = manager
+        .open("alice", "c1", None)
+        .await
+        .expect("la session s'ouvre sur le contexte de type work");
+    let mut sub = manager
+        .subscribe("alice", &handle.id)
+        .await
+        .expect("l'abonnement de la proprietaire reussit");
+    let erreur = manager
+        .send_with_images("alice", &handle.id, "regarde".to_owned(), None, vec![image_png()])
+        .await
+        .expect_err("le refus d'image sort a l'appelant");
+    assert!(
+        matches!(
+            &erreur,
+            crate::lymaille::error::LymailleError::InvalidDefinition(texte)
+                if texte == "the model profile does not declare vision"
+        ),
+        "le refus porte l'identifiant fixe du refus : {erreur:?}"
+    );
+    // Aucun tour n'a commencé : aucun événement publié sur le hub.
+    let rendu = tokio::time::timeout(Duration::from_millis(300), sub.recv()).await;
+    assert!(
+        rendu.is_err(),
+        "aucun evenement ne doit etre publie apres un refus : {rendu:?}"
+    );
+    assert!(
+        provider.requests().is_empty(),
+        "le fournisseur n'a jamais ete appele"
+    );
+    assert_eq!(
+        image_count(&db, &handle.id).await,
+        0,
+        "aucun octet n'est range apres un refus"
     );
 }

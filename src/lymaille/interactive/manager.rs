@@ -38,6 +38,7 @@ use ::lymaille::AgentStore as _;
 use ::lymaille::CancelHandle;
 use ::lymaille::ContextStore as _;
 use ::lymaille::ContextType;
+use ::lymaille::ImageData;
 use ::lymaille::Redactor;
 use ::lymaille::SessionError;
 use ::lymaille::SessionFilter;
@@ -434,7 +435,7 @@ impl SessionManager {
         text: String,
         token: Option<Zeroizing<String>>,
     ) -> Result<(), LymailleError> {
-        self.start_turn(subject, id, text, token, None).await
+        self.start_turn(subject, id, text, token, None, Vec::new()).await
     }
 
     /// Lance un tour automatique demandé par des watchers (`Must` (d) de ./manager.sdd, case H4) :
@@ -456,7 +457,10 @@ impl SessionManager {
         text: String,
         watchers: Vec<String>,
     ) -> Result<(), LymailleError> {
-        match self.start_turn(subject, id, text, None, Some(watchers)).await {
+        match self
+            .start_turn(subject, id, text, None, Some(watchers), Vec::new())
+            .await
+        {
             Ok(()) => Ok(()),
             // Session fermée ou absente : le `NotFound` indiscernable, et le pilote est oublié de
             // la table (épinglage compris).
@@ -475,12 +479,38 @@ impl SessionManager {
         }
     }
 
-    /// Chemin interne partagé par [`send`](Self::send) et [`send_auto`](Self::send_auto)
-    /// (`Must` (d) de ./manager.sdd) : seuls l'origine du jeton (`None` pour un tour automatique)
-    /// et l'assemblage diffèrent. `watchers` à `Some` désigne un tour automatique : `AutoTurnStarted`
-    /// est publié après les permis (porte locale, puis partagée) et **avant** la tâche détachée —
-    /// jamais après un `Conflict` — et la tâche est assemblée
-    /// en origine automatique, comme [`assemble_auto_session`](super::assemble::assemble_auto_session) (jeton `None`).
+    /// Lance le tour `text` de la session `id` avec les images `images` (amendement 0.11.0,
+    /// ./manager.sdd) : comme [`send`](Self::send), le tour part en tâche détachée ; les
+    /// contrôles de soumission des images passent **avant** la réponse à l'appelant — un refus
+    /// sort en [`LymailleError::InvalidDefinition`] avec son identifiant fixe, sans aucun
+    /// événement. Une liste vide vaut [`send`](Self::send).
+    ///
+    /// # Errors
+    ///
+    /// [`LymailleError::NotFound`] (session absente ou d'un autre), [`LymailleError::Conflict`]
+    /// (`turn active`), [`LymailleError::InvalidDefinition`] (image refusée — identifiant fixe
+    /// de `lymaille`), [`LymailleError::Store`] (panne du store).
+    pub async fn send_with_images(
+        &self,
+        subject: &str,
+        id: &SessionId,
+        text: String,
+        token: Option<Zeroizing<String>>,
+        images: Vec<ImageData>,
+    ) -> Result<(), LymailleError> {
+        self.start_turn(subject, id, text, token, None, images).await
+    }
+
+    /// Chemin interne partagé par [`send`](Self::send), [`send_auto`](Self::send_auto) et
+    /// [`send_with_images`](Self::send_with_images) (`Must` (d) de ./manager.sdd) : seuls
+    /// l'origine du jeton (`None` pour un tour automatique) et l'assemblage diffèrent.
+    /// `watchers` à `Some` désigne un tour automatique : `AutoTurnStarted` est publié après les
+    /// permis (porte locale, puis partagée) et **avant** la tâche détachée — jamais après un
+    /// `Conflict` — et la tâche est assemblée en origine automatique, comme
+    /// [`assemble_auto_session`](super::assemble::assemble_auto_session) (jeton `None`).
+    /// `images` non vide suit l'amendement 0.11.0 : la session est assemblée **dans l'appel**,
+    /// `check_images` passé avant la réponse, puis le tour part en tâche détachée avec cette
+    /// session ; un échec rend l'erreur à l'appelant, permis relâchés, sans événement.
     ///
     /// # Errors
     ///
@@ -501,6 +531,7 @@ impl SessionManager {
         text: String,
         token: Option<Zeroizing<String>>,
         watchers: Option<Vec<String>>,
+        images: Vec<ImageData>,
     ) -> Result<(), LymailleError> {
         let caller = self.principal(subject).await?;
         let state = self.readable(subject, id).await?;
@@ -561,6 +592,73 @@ impl SessionManager {
         let session = id.clone();
         #[cfg(feature = "workflow")]
         let auto = watchers.is_some();
+        // Amendement 0.11.0 (images, ./manager.sdd) : une liste non vide assemble la session
+        // **dans l'appel** (et non dans la tâche), passe `check_images` **avant** la réponse à
+        // l'appelant, puis le tour part en tâche détachée avec cette session ; un échec rend
+        // l'erreur à l'appelant, permis relâchés, sans événement. Une liste vide vaut `send`,
+        // sans changement — le chemin ci-dessous reste intact.
+        if !images.is_empty() {
+            let assembled = match assemble_turn(
+                &inner.deps.assemble,
+                &caller,
+                kind,
+                &agent_id,
+                &session,
+                token,
+                lease,
+                false,
+            )
+            .await
+            {
+                Ok(assembled) => assembled,
+                Err(error) => {
+                    // Pas de `TurnEnded` d'échec ici : l'amendement 0.11.0 rend l'erreur à
+                    // l'appelant, sans événement — le `TurnEnded` publié par le chemin partagé
+                    // ne vise que `send`/`send_auto`.
+                    tracing::warn!(
+                        error = %error.source,
+                        "lymaille manager: assembly failed, image send refused"
+                    );
+                    drop(shared);
+                    drop(permit);
+                    return Err(error.source);
+                }
+            };
+            // Les contrôles de soumission passent avant la réponse : un refus sort en
+            // `InvalidDefinition` avec l'identifiant fixe de `lymaille` (amendement 0.11.0).
+            // `check_images` ne rend que `Run` (refus) ou `Store` (panne) — le `Run` devient
+            // `InvalidDefinition`, toute autre erreur passe telle quelle.
+            if let Err(error) = assembled.check_images(&images) {
+                drop(shared);
+                drop(permit);
+                return Err(match error {
+                    LymailleError::Run { message, .. } => LymailleError::InvalidDefinition(message),
+                    other => other,
+                });
+            }
+            *lock(&entry.cancel) = Some(assembled.cancel().clone());
+            if entry.cancel_requested.load(Ordering::SeqCst) {
+                assembled.cancel().cancel();
+            }
+            tokio::spawn(async move {
+                let _permis_local = permit;
+                let _permis_partage = shared;
+                let mut assembled = assembled;
+                match assembled.run_turn_with_images(&text, images).await {
+                    Ok(output) => {
+                        tracing::debug!(outcome = ?output.outcome(), "lymaille manager: turn ended");
+                    }
+                    Err(error) => {
+                        tracing::warn!(error = %error, "lymaille manager: turn failed");
+                    }
+                }
+                // Fin de tour (`Must` (a) de ./manager.sdd, amendement du 2026-12-07) : comme le
+                // chemin partagé, l'épinglage est rafraîchi quelle qu'ait été l'issue.
+                #[cfg(feature = "workflow")]
+                refresh_pin(&inner, &session, &assembled);
+            });
+            return Ok(());
+        }
         // Le tour est une tâche **détachée** : ni la requête ni l'abonné SSE ne l'annulent ;
         // les deux permis du verrou meurent avec elle (`Must` de `./manager.sdd`). Le jeton
         // `forward` ne vit que dans cette tâche, jamais dans la mémoire du gestionnaire. Un tour
