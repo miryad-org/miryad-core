@@ -44,6 +44,7 @@ use crate::lymaille::interactive::event::SessionEventKind;
 use crate::lymaille::interactive::event::SessionOutcome;
 use crate::lymaille::interactive::event::borne_script;
 use crate::lymaille::interactive::manager::ListedConversation;
+use crate::lymaille::interactive::manager::SendImagesError;
 use crate::lymaille::interactive::manager::SessionHandle;
 use crate::lymaille::interactive::manager::SessionManager;
 use crate::lymaille::reasoning::effective_default;
@@ -362,7 +363,7 @@ pub(super) async fn send_message(
     }
     let images = decode_images(body.images)?;
     manager
-        .send_with_images(
+        .send_with_images_classifiee(
             &principal.subject,
             &session,
             body.text,
@@ -400,13 +401,16 @@ fn decode_images(images: Vec<ImageBody>) -> Result<Vec<ImageData>, RestError> {
 }
 
 /// Traduction des erreurs de l'envoi d'un message avec images (amendement 0.11.0,
-/// `./routes.sdd`) : comme [`to_rest`], sauf qu'un refus de `lymaille` (`InvalidDefinition`,
-/// image rejetée par `check_images` — texte fixe de `lymaille`, jamais d'octet) sort en `422`
-/// **portant son identifiant**. Les autres erreurs suivent [`to_rest`].
-fn send_error(error: LymailleError) -> RestError {
+/// `./routes.sdd`) : comme [`to_rest`], sauf qu'un refus des contrôles d'image de `lymaille`
+/// ([`SendImagesError::Refus`] — image rejetée par `check_images`, texte fixe de `lymaille`,
+/// jamais d'octet) sort en `422` **portant son identifiant**. Toute autre erreur
+/// ([`SendImagesError::Autre`], assemblage compris) suit [`to_rest`] — `InvalidDefinition` y
+/// sort à texte fixe, sans son détail interne (`Scenario` « une panne d'assemblage d'un envoi
+/// avec image ne sort pas vers le client » de `../interactive/manager.sdd`).
+fn send_error(error: SendImagesError) -> RestError {
     match error {
-        LymailleError::InvalidDefinition(identifiant) => RestError::InvalidInput(identifiant),
-        other => to_rest(other),
+        SendImagesError::Refus(identifiant) => RestError::InvalidInput(identifiant),
+        SendImagesError::Autre(erreur) => to_rest(erreur),
     }
 }
 

@@ -162,6 +162,16 @@ pub fn agent(id: &str, kind: AgentKind) -> AgentDefinition {
     AgentDefinition::new(id.to_owned(), kind, "le prompt".to_owned()).with_profile("qwen".to_owned())
 }
 
+/// Agent `work` désignant un profil **inconnu** du catalogue (amendement 0.11.0 images,
+/// `Scenario` « une panne d'assemblage d'un envoi avec image ne sort pas vers le client » de
+/// `../interactive/manager.sdd`) : `put_agent` ne contrôle pas l'existence du profil (seule la
+/// définition de l'agent), la panne naît à l'assemblage — `resolve_profile` la rend en
+/// `InvalidDefinition` à détail interne (`from_agents`).
+pub fn agent_profil_inconnu(id: &str) -> AgentDefinition {
+    AgentDefinition::new(id.to_owned(), AgentKind::Work, "le prompt".to_owned())
+        .with_profile("profil-inconnu".to_owned())
+}
+
 pub async fn put_agent(db: &DatabaseConnection, owner: &str, definition: &AgentDefinition) {
     LymailleStores::new(db.clone(), owner.to_owned())
         .agents()

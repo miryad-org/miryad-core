@@ -78,6 +78,7 @@ use super::Entry;
 use super::Limits;
 use super::ManagerDeps;
 use super::SESSIONS_TABLE;
+use super::SendImagesError;
 use super::SessionManager;
 #[cfg(feature = "workflow")]
 use super::lock;
@@ -5555,5 +5556,103 @@ async fn un_refus_image_ne_laisse_pas_le_jeton_dans_la_session() {
     assert!(
         provider.requests().is_empty(),
         "le fournisseur n'a jamais ete appele"
+    );
+}
+
+/// Scenario « une panne d'assemblage d'un envoi avec image ne sort pas vers le client »
+/// (`./manager.sdd`, amendement 0.11.0) — côté gestionnaire : le chemin classifié d'un envoi
+/// avec image dont l'assemblage échoue en `InvalidDefinition` (ici l'agent désigne un profil
+/// absent du catalogue) rend `Autre` — **jamais** `Refus` ; c'est la route des messages
+/// (`../http/routes.sdd`) qui rend ce cas à texte fixe, sans son détail.
+#[tokio::test(flavor = "multi_thread")]
+async fn une_panne_d_assemblage_d_un_envoi_avec_image_est_autre_qu_un_refus() {
+    let db = test_db().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    // Agent désignant un profil absent du catalogue : `put_agent` ne contrôle pas son existence
+    // (seule la définition de l'agent), la panne naît à l'assemblage (`resolve_profile` →
+    // `InvalidDefinition` à détail interne).
+    put_agent(
+        &db,
+        &alice,
+        &AgentDefinition::new("dev".to_owned(), AgentKind::Work, "le prompt".to_owned())
+            .with_profile("profil-inconnu".to_owned()),
+    )
+    .await;
+    put_type_prive(
+        &db,
+        alice.user_id,
+        "t",
+        Some(SessionKind::Work),
+        Some("dev"),
+        &["dev"],
+    )
+    .await;
+    inserer_contexte_prive(&db, alice.user_id, "c1", Some("t")).await;
+    let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+    let manager = SessionManager::new(deps_with(
+        db.clone(),
+        Arc::new(ScriptFactory(Arc::clone(&provider))),
+        None,
+        Limits::default(),
+    ));
+    let handle = manager
+        .open("alice", "c1", None)
+        .await
+        .expect("l'ouverture ne résout pas le profil : la session s'ouvre");
+    let erreur = manager
+        .send_with_images_classifiee("alice", &handle.id, "regarde".to_owned(), None, vec![image_png()])
+        .await
+        .expect_err("la panne d'assemblage sort classée à l'appelant");
+    match erreur {
+        SendImagesError::Autre(crate::lymaille::error::LymailleError::InvalidDefinition(texte)) => {
+            assert!(
+                texte.contains("profil-inconnu"),
+                "l'erreur interne garde son détail côté gestionnaire : {texte}"
+            );
+        }
+        autre => panic!("Autre(InvalidDefinition) attendu, pas un refus d'image : {autre:?}"),
+    }
+    assert!(
+        provider.requests().is_empty(),
+        "le fournisseur n'est jamais appelé"
+    );
+}
+
+/// Scenario « une image refusée est dite à l'appelant » (`./manager.sdd`, amendement 0.11.0) —
+/// côté classification : le refus des contrôles d'image (`check_images`, ici un profil sans
+/// vision) ressort `Refus` portant l'identifiant fixe, distinct de la panne d'assemblage
+/// (`Autre`) ; le chemin public aplati (`send_with_images`) le rend en `InvalidDefinition`
+/// comme avant.
+#[tokio::test(flavor = "multi_thread")]
+async fn un_refus_d_image_ressort_refus_portant_son_identifiant() {
+    let db = test_db().await;
+    setup_work(&db).await;
+    // `setup_work` écrit le profil `qwen` SANS vision : `check_images` refuse toute image.
+    let provider = Arc::new(ScriptedProvider::new(vec![Ok(final_text("jamais rendu"))]));
+    let manager = SessionManager::new(deps_with(
+        db.clone(),
+        Arc::new(ScriptFactory(Arc::clone(&provider))),
+        None,
+        Limits::default(),
+    ));
+    let handle = manager
+        .open("alice", "c1", None)
+        .await
+        .expect("la session s'ouvre sur le contexte de type work");
+    let erreur = manager
+        .send_with_images_classifiee("alice", &handle.id, "regarde".to_owned(), None, vec![image_png()])
+        .await
+        .expect_err("le refus d'image sort classé à l'appelant");
+    assert!(
+        matches!(
+            &erreur,
+            SendImagesError::Refus(texte) if texte == "the model profile does not declare vision"
+        ),
+        "le refus porte l'identifiant fixe : {erreur:?}"
+    );
+    assert!(
+        provider.requests().is_empty(),
+        "le fournisseur n'a jamais été appelé"
     );
 }

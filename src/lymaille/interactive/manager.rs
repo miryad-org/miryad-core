@@ -179,6 +179,39 @@ pub struct SessionHandle {
     pub notices: Vec<String>,
 }
 
+/// Erreur **classifiée** d'un envoi d'images (amendement 0.11.0, ./manager.sdd) : le refus des
+/// contrôles d'image (`check_images` — identifiant fixe de `lymaille`, jamais d'octet) est
+/// distingué de toute autre erreur (session, permis, assemblage, store). La route des messages
+/// (`../http/routes.rs`) en tire son contrat : un refus des contrôles d'image sort en `422`
+/// portant son identifiant, toute autre erreur — assemblage compris — sort à texte fixe
+/// (`Scenario` « une panne d'assemblage d'un envoi avec image ne sort pas vers le client »).
+#[derive(Debug)]
+pub(crate) enum SendImagesError {
+    /// Refus des contrôles d'image (`check_images`) — identifiant fixe de `lymaille`.
+    Refus(String),
+    /// Toute autre erreur (session, permis, assemblage, store) — rendue telle quelle par les
+    /// chemins publics aplatis ([`SendImagesError::aplatir`]).
+    Autre(LymailleError),
+}
+
+impl From<LymailleError> for SendImagesError {
+    fn from(error: LymailleError) -> Self {
+        Self::Autre(error)
+    }
+}
+
+impl SendImagesError {
+    /// Aplatit la classification en `LymailleError` (chemins publics [`SessionManager::send`],
+    /// [`SessionManager::send_auto`] et [`SessionManager::send_with_images`]) : le refus redevient
+    /// `InvalidDefinition` à son identifiant fixe, comme avant la classification.
+    fn aplatir(self) -> LymailleError {
+        match self {
+            Self::Refus(identifiant) => LymailleError::InvalidDefinition(identifiant),
+            Self::Autre(error) => error,
+        }
+    }
+}
+
 /// Mémoire d'une session ouverte : l'anse d'annulation du tour courant (publiée dès que le moteur
 /// est assemblé), le drapeau d'annulation demandée avant cette publication, et l'instant du
 /// dernier usage pour le déchargement `idle_ttl`.
@@ -435,7 +468,9 @@ impl SessionManager {
         text: String,
         token: Option<Zeroizing<String>>,
     ) -> Result<(), LymailleError> {
-        self.start_turn(subject, id, text, token, None, Vec::new()).await
+        self.start_turn(subject, id, text, token, None, Vec::new())
+            .await
+            .map_err(SendImagesError::aplatir)
     }
 
     /// Lance un tour automatique demandé par des watchers (`Must` (d) de ./manager.sdd, case H4) :
@@ -460,6 +495,7 @@ impl SessionManager {
         match self
             .start_turn(subject, id, text, None, Some(watchers), Vec::new())
             .await
+            .map_err(SendImagesError::aplatir)
         {
             Ok(()) => Ok(()),
             // Session fermée ou absente : le `NotFound` indiscernable, et le pilote est oublié de
@@ -498,6 +534,32 @@ impl SessionManager {
         token: Option<Zeroizing<String>>,
         images: Vec<ImageData>,
     ) -> Result<(), LymailleError> {
+        self.send_with_images_classifiee(subject, id, text, token, images)
+            .await
+            .map_err(SendImagesError::aplatir)
+    }
+
+    /// Version **classifiée** de [`send_with_images`](Self::send_with_images) (amendement 0.11.0,
+    /// ./manager.sdd) : même chemin, mais l'erreur rend distingué le refus des contrôles d'image
+    /// ([`SendImagesError::Refus`], issu de `check_images`) de toute autre erreur
+    /// ([`SendImagesError::Autre`], assemblage compris). Consommé par la route des messages
+    /// (`../http/routes.rs`) : un refus sort en `422` portant son identifiant, toute autre erreur
+    /// sort à texte fixe (`Scenario` « une panne d'assemblage d'un envoi avec image ne sort pas
+    /// vers le client »).
+    ///
+    /// # Errors
+    ///
+    /// [`SendImagesError::Refus`] (image refusée par `check_images` — identifiant fixe de
+    /// `lymaille`), [`SendImagesError::Autre`] (session absente ou d'un autre, principal inconnu,
+    /// tour actif, panne d'assemblage, panne du store).
+    pub(crate) async fn send_with_images_classifiee(
+        &self,
+        subject: &str,
+        id: &SessionId,
+        text: String,
+        token: Option<Zeroizing<String>>,
+        images: Vec<ImageData>,
+    ) -> Result<(), SendImagesError> {
         self.start_turn(subject, id, text, token, None, images).await
     }
 
@@ -514,8 +576,11 @@ impl SessionManager {
     ///
     /// # Errors
     ///
-    /// [`LymailleError::NotFound`] (session absente, fermée ou d'un autre),
-    /// [`LymailleError::Forbidden`] (principal inconnu), [`LymailleError::Conflict`] (`turn active`).
+    /// [`SendImagesError::Autre`] enveloppant [`LymailleError::NotFound`] (session absente,
+    /// fermée ou d'un autre), [`LymailleError::Forbidden`] (principal inconnu),
+    /// [`LymailleError::Conflict`] (`turn active`) ; branche images : [`SendImagesError::Refus`]
+    /// (image refusée par `check_images` — identifiant fixe de `lymaille`) ou
+    /// [`SendImagesError::Autre`] (panne d'assemblage, panne du store).
     // manager.sdd (`Must` (d)) : le chemin partagé `send`/`send_auto` suit la spec dans l'ordre
     // cloisonnement → session fermée → permis locaux → permis partagés → publication de
     // `AutoTurnStarted` → tâche détachée ; le découper en sous-fonctions masquerait l'ordre du
@@ -532,20 +597,20 @@ impl SessionManager {
         token: Option<Zeroizing<String>>,
         watchers: Option<Vec<String>>,
         images: Vec<ImageData>,
-    ) -> Result<(), LymailleError> {
+    ) -> Result<(), SendImagesError> {
         let caller = self.principal(subject).await?;
         let state = self.readable(subject, id).await?;
         // Session fermée par `close` et non encore reprise : le même `NotFound` indiscernable
         // qu'une session absente (`Scenario` « fermer libère la session » de ./manager.sdd).
         if lock(&self.inner.turns).is_closed(id) {
-            return Err(LymailleError::NotFound(SESSION_NOT_FOUND.to_string()));
+            return Err(LymailleError::NotFound(SESSION_NOT_FOUND.to_string()).into());
         }
         let permit = match self.inner.deps.gate.try_begin(id.clone()) {
             Ok(permit) => permit,
             Err(SessionError::TurnActive(_)) => {
-                return Err(LymailleError::Conflict("turn active".to_string()));
+                return Err(LymailleError::Conflict("turn active".to_string()).into());
             }
-            Err(other) => return Err(from_session(other)),
+            Err(other) => return Err(from_session(other).into()),
         };
         // Porte partagée (`Must` amendé de `./manager.sdd`, issue #81 lot 1) : second permis,
         // pris **après** le permis local et tenu comme lui jusqu'à la fin du tour. Un conflit
@@ -557,11 +622,11 @@ impl SessionManager {
                 Ok(shared) => Some(shared),
                 Err(SessionError::TurnActive(_)) => {
                     drop(permit);
-                    return Err(LymailleError::Conflict("turn active".to_string()));
+                    return Err(LymailleError::Conflict("turn active".to_string()).into());
                 }
                 Err(other) => {
                     drop(permit);
-                    return Err(from_session(other));
+                    return Err(from_session(other).into());
                 }
             },
         };
@@ -614,20 +679,22 @@ impl SessionManager {
                 Err(error) => {
                     // Pas de `TurnEnded` d'échec ici : l'amendement 0.11.0 rend l'erreur à
                     // l'appelant, sans événement — le `TurnEnded` publié par le chemin partagé
-                    // ne vise que `send`/`send_auto`.
+                    // ne vise que `send`/`send_auto`. La panne d'assemblage est `Autre` — jamais
+                    // un `Refus` : seul `check_images` refuse une image (`Scenario` « une panne
+                    // d'assemblage d'un envoi avec image ne sort pas vers le client »).
                     tracing::warn!(
                         error = %error.source,
                         "lymaille manager: assembly failed, image send refused"
                     );
                     drop(shared);
                     drop(permit);
-                    return Err(error.source);
+                    return Err(SendImagesError::Autre(error.source));
                 }
             };
-            // Les contrôles de soumission passent avant la réponse : un refus sort en
-            // `InvalidDefinition` avec l'identifiant fixe de `lymaille` (amendement 0.11.0).
-            // `check_images` ne rend que `Run` (refus) ou `Store` (panne) — le `Run` devient
-            // `InvalidDefinition`, toute autre erreur passe telle quelle.
+            // Les contrôles de soumission passent avant la réponse : un refus sort classé
+            // `Refus` avec l'identifiant fixe de `lymaille` (amendement 0.11.0 ; le chemin public
+            // l'aplatit en `InvalidDefinition`). `check_images` ne rend que `Run` (refus) ou
+            // `Store` (panne) — le `Run` devient `Refus`, toute autre erreur passe en `Autre`.
             if let Err(error) = assembled.check_images(&images) {
                 // La portée de tour posée par l'assemblage (jeton et cibles) est close comme à
                 // la fin d'un tour, quelle qu'ait été l'issue des contrôles : aucun jeton ne
@@ -638,8 +705,8 @@ impl SessionManager {
                 drop(shared);
                 drop(permit);
                 return Err(match error {
-                    LymailleError::Run { message, .. } => LymailleError::InvalidDefinition(message),
-                    other => other,
+                    LymailleError::Run { message, .. } => SendImagesError::Refus(message),
+                    other => SendImagesError::Autre(other),
                 });
             }
             *lock(&entry.cancel) = Some(assembled.cancel().clone());

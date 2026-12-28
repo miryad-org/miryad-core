@@ -383,6 +383,62 @@ async fn un_refus_lymaille_est_dit_avec_son_identifiant() {
     );
 }
 
+/// Scenario « une panne d'assemblage d'un envoi avec image ne sort pas vers le client »
+/// (`../interactive/manager.sdd`, amendement 0.11.0 ; contrat `./routes.sdd` : « toute autre
+/// erreur, assemblage compris, sort à texte fixe ») : un envoi avec image dont l'assemblage
+/// échoue en `InvalidDefinition` (ici l'agent `dev` désigne un profil absent du catalogue)
+/// sort la réponse de `send` pour cette erreur — `422` à texte fixe, **sans son détail** ;
+/// seul un refus des contrôles d'image porte son identifiant.
+#[tokio::test(flavor = "multi_thread")]
+async fn une_panne_d_assemblage_d_un_envoi_avec_image_ne_sort_pas_vers_le_client() {
+    let (db, _hub, manager) = setup().await;
+    // L'agent `dev` (agent par défaut du type `t`, autorisé) est réécrit avec un profil absent
+    // du catalogue : `put_agent` ne contrôle pas son existence, la panne naît à l'assemblage.
+    put_agent(&db, "alice", &agent_profil_inconnu("dev")).await;
+    let alice = token_for(&db, "alice").await;
+    let (status, body) = serve_json(
+        app(manager.clone(), db.clone()),
+        post_json(
+            "/api/v1/lymaille/conversations",
+            &alice,
+            &json!({ "context": "c1" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "ouverture par contexte : {body}");
+    let id = body["id"].as_str().expect("un id est rendu").to_owned();
+    let (status, body) = serve_json(
+        app(manager.clone(), db.clone()),
+        post_json(
+            &format!("/api/v1/lymaille/conversations/{id}/messages"),
+            &alice,
+            &json!({
+                "text": "regarde",
+                "images": [{ "mediaType": "image/png", "data": image_png_base64(20) }],
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "la panne d'assemblage est un 422 : {body}"
+    );
+    let texte = body.as_str().expect("le corps du 422 est un texte");
+    assert!(
+        texte.contains("invalid conversation definition"),
+        "le 422 porte le texte fixe de `send` pour cette erreur : {texte}"
+    );
+    assert!(
+        !texte.contains("profil-inconnu"),
+        "le 422 ne porte jamais le détail interne de la panne : {texte}"
+    );
+    assert!(
+        !texte.contains("regarde"),
+        "le 422 ne porte jamais le contenu du message : {texte}"
+    );
+}
+
 /// Amendement 0.11.0 (images, `./routes.sdd`) : « Base64 ou type invalides : `422` à texte
 /// fixe » — un `data` non décodable en base64 standard est refusé à texte fixe, sans jamais
 /// renvoyer le contenu reçu.
