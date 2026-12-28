@@ -862,52 +862,12 @@ mod tests {
             Some("m20261228_000001_lymaille_images"),
             "sous notifications et lymaille sans feeds ni dashboards, les images ferment le tracking"
         );
-        // Amendement 2026-12-28 (tâche 0.11.0 images) : sous `lymaille`, la migration des images
-        // se défait en tête.
-        #[cfg(feature = "lymaille")]
-        Migrator::down(&db, Some(1))
-            .await
-            .expect("down Some(1) défait la migration des images (amendement 2026-12-28)");
-        // Amendement 2026-12-27 (DSD `miryad-core/lymaille#DEC-39`) : sous `lymaille`, la
-        // migration des types de contexte personnels se défait en tête — no-op hors PostgreSQL.
-        #[cfg(feature = "lymaille")]
-        Migrator::down(&db, Some(1)).await.expect(
-            "down Some(1) défait la migration des types de contexte personnels (amendement 2026-12-27)",
-        );
-        // Amendement 2026-12-12 (issue #121) : sous `dashboards`, la migration de la clé
-        // propriétaire ferme la liste (avec ou sans `lymaille`) : elle se défait en tête, no-op
-        // hors PostgreSQL.
-        #[cfg(feature = "dashboards")]
-        Migrator::down(&db, Some(1)).await.expect(
-            "down Some(1) défait d'abord la migration de la clé propriétaire (amendement 2026-12-12)",
-        );
-        // Amendement 2026-12-12 (issue #119) : sous `lymaille`, la relecture des définitions
-        // d'agents 0.3 se défait en tête — après la clé propriétaire sous `dashboards`, avant les
-        // brouillons sinon ; no-op hors PostgreSQL.
-        #[cfg(feature = "lymaille")]
-        Migrator::down(&db, Some(1))
-            .await
-            .expect("down Some(1) défait la relecture des définitions d'agents (amendement 2026-12-12)");
-        // Sous `lymaille`, la migration des brouillons jsonb ferme la liste (amendement 2026-12-04,
-        // lot 7 case Q1) : elle se défait en tête, no-op hors PostgreSQL.
-        #[cfg(feature = "lymaille")]
-        Migrator::down(&db, Some(1))
-            .await
-            .expect("down Some(1) défait la migration des brouillons jsonb, sous lymaille");
-        // Sous `lymaille` et `embedding`, la vectorisation des Memory ferme la liste : elle se
-        // défait en tête (amendement 2026-12-03, lot 7 case S2).
-        #[cfg(all(feature = "lymaille", feature = "embedding"))]
-        Migrator::down(&db, Some(1))
-            .await
-            .expect("down Some(1) défait d'abord la vectorisation des Memory, en tête sous lymaille");
-        #[cfg(all(feature = "feeds", feature = "embedding"))]
-        Migrator::down(&db, Some(1))
-            .await
-            .expect("down Some(1) défait d'abord la migration de vectorisation des entrées de flux (amendement 2026-11-29, case V3 du lot 3, en toute fin de liste après celle des flux)");
-        #[cfg(feature = "feeds")]
-        Migrator::down(&db, Some(1))
-            .await
-            .expect("down Some(1) défait puis la migration du module feeds (amendement 2026-11-27, case F3 du lot 2, en toute fin de liste après la sienne)");
+        // Les migrations qui ferment la liste au-dessus des notifications (images, types de
+        // contexte personnels, clé propriétaire, relecture des agents 0.3, brouillons jsonb,
+        // vectorisations, flux — selon les features) se défont en tête, une par une : fonction
+        // d'aide séparée pour la limite `too_many_lines` du harnais, même raison que la
+        // séparation de `undo_module_tails` plus bas.
+        undo_migrations_above_notifications(&db).await;
         Migrator::down(&db, Some(1))
             .await
             .expect("down Some(1) défait la migration des notifications en tête");
@@ -930,6 +890,69 @@ mod tests {
                 "les tables d'`events` restent en place après le pas : {table}"
             );
         }
+    }
+
+    /// Défait une par une, en tête du tracking, les migrations des modules ajoutés en fin de
+    /// liste au-dessus des notifications, selon les features actives — images sous `lymaille`
+    /// (amendement du 2026-12-28, tâche 0.11.0), types de contexte personnels (amendement
+    /// 2026-12-27, DSD `miryad-core/lymaille#DEC-39`), clé propriétaire sous `dashboards`
+    /// (issue #121), relecture des définitions d'agents 0.3 et brouillons jsonb sous `lymaille`
+    /// (amendement 2026-12-12, issue #119 ; amendement 2026-12-04, lot 7 case Q1), vectorisation
+    /// des Memory sous `lymaille` **et** `embedding` (amendement 2026-12-03, lot 7 case S2),
+    /// vectorisation des entrées de flux sous `feeds` **et** `embedding` (amendement 2026-11-29,
+    /// case V3 du lot 3) puis le module feeds lui-même (amendement 2026-11-27, case F3 du lot 2)
+    /// — pour que le cran suivant du test reste bien celui des notifications. Les crans no-op
+    /// hors PostgreSQL laissent leurs tables en place. Fonction d'aide du test N3 ci-dessus,
+    /// séparée pour la limite `too_many_lines` du harnais, même raison que `undo_module_tails`
+    /// plus bas.
+    #[cfg(feature = "notifications")]
+    async fn undo_migrations_above_notifications(db: &sea_orm::DatabaseConnection) {
+        // Amendement 2026-12-28 (tâche 0.11.0 images) : sous `lymaille`, la migration des images
+        // se défait en tête.
+        #[cfg(feature = "lymaille")]
+        Migrator::down(db, Some(1))
+            .await
+            .expect("down Some(1) défait la migration des images (amendement 2026-12-28)");
+        // Amendement 2026-12-27 (DSD `miryad-core/lymaille#DEC-39`) : sous `lymaille`, la
+        // migration des types de contexte personnels se défait en tête — no-op hors PostgreSQL.
+        #[cfg(feature = "lymaille")]
+        Migrator::down(db, Some(1)).await.expect(
+            "down Some(1) défait la migration des types de contexte personnels (amendement 2026-12-27)",
+        );
+        // Amendement 2026-12-12 (issue #121) : sous `dashboards`, la migration de la clé
+        // propriétaire ferme la liste (avec ou sans `lymaille`) : elle se défait en tête, no-op
+        // hors PostgreSQL.
+        #[cfg(feature = "dashboards")]
+        Migrator::down(db, Some(1)).await.expect(
+            "down Some(1) défait d'abord la migration de la clé propriétaire (amendement 2026-12-12)",
+        );
+        // Amendement 2026-12-12 (issue #119) : sous `lymaille`, la relecture des définitions
+        // d'agents 0.3 se défait en tête — après la clé propriétaire sous `dashboards`, avant les
+        // brouillons sinon ; no-op hors PostgreSQL.
+        #[cfg(feature = "lymaille")]
+        Migrator::down(db, Some(1))
+            .await
+            .expect("down Some(1) défait la relecture des définitions d'agents (amendement 2026-12-12)");
+        // Sous `lymaille`, la migration des brouillons jsonb ferme la liste (amendement 2026-12-04,
+        // lot 7 case Q1) : elle se défait en tête, no-op hors PostgreSQL.
+        #[cfg(feature = "lymaille")]
+        Migrator::down(db, Some(1))
+            .await
+            .expect("down Some(1) défait la migration des brouillons jsonb, sous lymaille");
+        // Sous `lymaille` et `embedding`, la vectorisation des Memory ferme la liste : elle se
+        // défait en tête (amendement 2026-12-03, lot 7 case S2).
+        #[cfg(all(feature = "lymaille", feature = "embedding"))]
+        Migrator::down(db, Some(1))
+            .await
+            .expect("down Some(1) défait d'abord la vectorisation des Memory, en tête sous lymaille");
+        #[cfg(all(feature = "feeds", feature = "embedding"))]
+        Migrator::down(db, Some(1))
+            .await
+            .expect("down Some(1) défait d'abord la migration de vectorisation des entrées de flux (amendement 2026-11-29, case V3 du lot 3, en toute fin de liste après celle des flux)");
+        #[cfg(feature = "feeds")]
+        Migrator::down(db, Some(1))
+            .await
+            .expect("down Some(1) défait puis la migration du module feeds (amendement 2026-11-27, case F3 du lot 2, en toute fin de liste après la sienne)");
     }
 
     /// Amendement 2026-12-12 (issue #121) : sous `notifications` + `dashboards` sans `lymaille`
