@@ -3535,6 +3535,129 @@ async fn l_echec_d_assemblage_d_un_run_delegue_est_une_erreur_sans_contenu() {
     );
 }
 
+/// `Scenario` « un sous-agent délégué omet le toolset qu'il ne peut pas monter » (tâche 0.11.1) :
+/// sous `run_delegated`, un toolset dont une dépendance est absente du registre des capacités est
+/// retiré de la liste avant l'assemblage — la tâche s'ouvre sur l'avis « toolset omitted » nommant
+/// le toolset et le module, sans autre contenu — et le run aboutit avec l'autre toolset. Le pas de
+/// workflow (`run`) sur le même contexte reste un échec non retryable « unknown module ». Le refus
+/// d'un module réservé aux administrateurs demandé par un non-admin (`check_grants`, qui précède
+/// l'assemblage) reste un refus, jamais une omission : il est verrouillé par
+/// `un_run_delegue_refuse_un_module_reserve_admin_pour_un_non_admin`.
+#[tokio::test(flavor = "multi_thread")]
+async fn un_sous_agent_delegue_omet_le_toolset_qu_il_ne_peut_pas_monter() {
+    let db = test_db().await;
+    user(&db, "alice", false).await;
+    user(&db, "root", true).await;
+    wire_catalog(&db).await;
+    put_catalog_agent(&db, &sub_agent("G_sub", "tu rends un verdict")).await;
+    // Un toolset sans dépendance (il monte) et un autre dépendant d'un module absent du registre
+    // des capacités du sous-agent (il est omit sous `run_delegated`).
+    put_active_toolset(&db, &toolset_depends("G_ok", "fn ping() { 1 }", &[])).await;
+    put_active_toolset(
+        &db,
+        &toolset_depends("G_k8s", "import \"k8s\" as k;\nfn pods() { k::list() }", &["k8s"]),
+    )
+    .await;
+    // Le même contexte pour les deux surfaces : listé en lié pour le pas de workflow, donné à la
+    // requête pour le run délégué.
+    lier_contexte_avec_toolsets(&db, "alice", &["G_ok", "G_k8s"], &[]).await;
+    let provider = Arc::new(ScriptedProvider::new(vec![Ok(pad_call(
+        r#"G_ok::ping(); result::submit(#{ verdict: "ok" })"#,
+    ))]));
+    let step = step_with(db.clone(), Arc::new(ScriptFactory(Arc::clone(&provider))));
+
+    // Run délégué : le toolset à dépendance absente est omit, le run aboutit avec l'autre.
+    let collector = Arc::new(
+        ResultCollector::new("G_sub", &verdict_schema(), DEFAULT_CORRECTIONS)
+            .expect("le schéma de test se compile"),
+    );
+    let contexte = ToolsetContext::new("session_deleguee".to_owned(), ContextLevel::Session)
+        .expect("le contexte de test se construit")
+        .with_toolset("G_ok".to_owned())
+        .expect("lister un toolset de test est accepté")
+        .with_toolset("G_k8s".to_owned())
+        .expect("lister un toolset de test est accepté");
+    let req = DelegatedRun {
+        agent: "G_sub".to_owned(),
+        task: "TACHE-OMISSION".to_owned(),
+        subject: "alice".to_owned(),
+        session_id: SessionId::new("delegue-omission").expect("un identifiant non vide est valide"),
+        parent: SessionId::new("session-parente").expect("un identifiant non vide est valide"),
+        context: Some(contexte),
+        token: None,
+        cancel: CancelHandle::new(),
+        collector: Arc::clone(&collector),
+    };
+    let outcome = step
+        .run_delegated(req)
+        .await
+        .expect("le run délégué aboutit sans le toolset omis");
+    assert!(
+        matches!(outcome.status(), SubagentStatus::Valid),
+        "le run conclut valide : {outcome:?}"
+    );
+    let concluded = collector
+        .outcome()
+        .expect("le collecteur se lit")
+        .expect("le collecteur est conclu");
+    assert_eq!(
+        concluded.result(),
+        Some(&json!({ "verdict": "ok" })),
+        "le collecteur porte le résultat soumis"
+    );
+    // La tâche s'ouvre sur l'avis « toolset omitted » nommant le toolset et le module, sans autre
+    // contenu (ni la tâche, ni le sujet).
+    let requetes = provider.requests();
+    assert_eq!(requetes.len(), 1, "une seule requête d'inférence");
+    let premiere = requetes.first().expect("une requête d'inférence");
+    let avis = premiere
+        .messages()
+        .iter()
+        .find_map(|message| match message {
+            Message::User { content, .. } if content.contains("toolset omitted") => Some(content),
+            _ => None,
+        })
+        .expect("la tâche s'ouvre sur l'avis « toolset omitted »");
+    let bloc = avis
+        .split("\n\n")
+        .next()
+        .expect("le bloc d'avis est le premier segment");
+    assert!(
+        bloc.contains("G_k8s") && bloc.contains("k8s"),
+        "l'avis nomme le toolset et le module : {bloc}"
+    );
+    assert!(
+        !bloc.contains("TACHE-OMISSION") && !bloc.contains("alice"),
+        "l'avis ne porte aucun autre contenu : {bloc}"
+    );
+
+    // Le pas de workflow sur le même contexte : même fixture, échec non retryable
+    // « unknown module » — le batch des workflows ne change pas.
+    let provider_workflow = Arc::new(ScriptedProvider::new(Vec::new()));
+    let step_workflow = step_with(
+        db.clone(),
+        Arc::new(ScriptFactory(Arc::clone(&provider_workflow))),
+    );
+    let error = step_workflow
+        .run(
+            &run_info("t-omission-workflow", "s1", Some("alice")),
+            config("G_sub", "inspecter"),
+            HashMap::new(),
+        )
+        .await
+        .expect_err("le pas de workflow reste fatal sur la même fixture");
+    assert!(
+        !error.retryable,
+        "l'échec n'est pas retryable : {}",
+        error.message
+    );
+    assert_eq!(error.message, "unknown module: k8s");
+    assert!(
+        provider_workflow.requests().is_empty(),
+        "aucune inférence, aucun tour"
+    );
+}
+
 // ── Amendement 2026-12-06, cases 3/4 et 4/4 : droits et contexte, reprise et annulation ────
 
 // ——— Capture des traces (patron des tests de ../auth/mod.rs) : preuve négative sur le texte
