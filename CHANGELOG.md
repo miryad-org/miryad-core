@@ -3,6 +3,23 @@
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/). L'API reste
 instable avant `1.0` : un changement de version mineure peut être cassant.
 
+## [0.11.0] — 2026-12-28
+
+Images dans les conversations, sous-agents réglés par l'hôte, types de contexte privés, recherche mixte des mémoires.
+
+### Ruptures
+
+- **Types de contexte** : un contexte personnel désigne un type privé par son nom seul, ou un type du catalogue par son nom préfixé `G_`. Un contexte qui désignait un type du catalogue par son nom seul, sans `G_`, ne s'ouvre plus. Un type privé ne donne aucun droit de script.
+- **`PurgeReport`** gagne `session_images` (structure littérale à compléter).
+- **`lymaille`** 0.8.0.
+
+### Ajouts
+
+- **Images** : la route des messages accepte `images` (corps borné à 32 Mio sur cette route) ; elles sont rangées dans une table dédiée, relues par le modèle sur deux tours, et purgées avec leur session. Un modèle sans vision ou une image invalide est refusé avant le tour.
+- **Délégation** : l'hôte fournit la liste des sous-agents et les cibles désignables ; un sous-agent peut travailler sur une cible désignée.
+- **Types de contexte privés** : chacun crée les siens.
+- **Mémoire** : recherche mixte, les mots exacts passent devant le sens ; les mots de moins de trois lettres ne déclenchent pas seuls la recherche par mots.
+
 ## [0.10.0] — 2026-12-27
 
 Embedding sans `pgvector` et modèle remplaçable à chaud, cross-signing du bot Matrix, agents personnels, routes de tableaux de bord.
