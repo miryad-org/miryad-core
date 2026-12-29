@@ -1,6 +1,6 @@
 [package]
 name = "miryad-core"
-version = "0.11.1"
+version = "0.12.0"
 edition = "2024"
 description = "Moteur générique (auth OIDC, RBAC, REST/MCP, workflow) derrière le template d'application miryad — une ligne de trait par entité, tout le reste est fourni"
 license = "BSD-3-Clause AND Apache-2.0"
@@ -84,18 +84,19 @@ tower-http = { version = "0.6", default-features = false, features = ["fs"], opt
 restate-sdk = { version = "0.12", features = ["http_server"], optional = true }
 uuid = { version = "1", features = ["v4"], optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"], optional = true }
-# Client Matrix (src/matrix/mod.sdd) : 0.19 depuis l'arbitrage 2026-11-18 (DSD `matrix` `DEC-4`) ; le pin
-# en 0.18 tenait au conflit `libsqlite3-sys` avec `sqlx`, il a disparu. La feature `sqlite` n'est jamais activée.
-matrix-sdk = { version = "0.19", default-features = false, features = ["e2e-encryption"], optional = true }
-matrix-sdk-crypto = { version = "0.19", optional = true }
-matrix-sdk-store-encryption = { version = "0.19", optional = true }
+# Client Matrix (src/matrix/mod.sdd) : 0.20 depuis la montée RustSec (messages envoyés en clair
+# dans un salon chiffré neuf) ; le pin 0.18 tenait au conflit `libsqlite3-sys` avec `sqlx`, il a
+# disparu. La feature `sqlite` n'est jamais activée.
+matrix-sdk = { version = "0.20", default-features = false, features = ["e2e-encryption"], optional = true }
+matrix-sdk-crypto = { version = "0.20", optional = true }
+matrix-sdk-store-encryption = { version = "0.20", optional = true }
 # `Zeroizing<String>` apparaît dans la signature du trait CryptoStore (secrets de la boîte) ; déjà dans le graphe.
 zeroize = { version = "1.9.1", optional = true }
 # Hôte de la bibliothèque `lymaille` (src/lymaille/mod.sdd) : features par défaut conservées
 # (`mcp-http`, `rig`) ; `fs` et `shell` ne sont jamais activés (relais de `vynil-core`, DSD `OI-1`).
 # La feature amont `ts-rs` (montée 0.3.0, mod.sdd amendement 2026-11-13) dérive `TS` sur les types de
 # définition ; elle ne tire `ts-rs` dans le graphe que sous notre feature `lymaille`.
-lymaille = { version = "0.8.0", optional = true, features = ["ts-rs"] }
+lymaille = { version = "0.9.0", optional = true, features = ["ts-rs"] }
 # Provider `ring` du provider TLS de src/lymaille/tls.sdd (DSD `DEC-4`) ; `rustls` est déjà dans
 # le graphe via `reqwest`, aucune dépendance de fond nouvelle.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"], optional = true }
@@ -153,7 +154,7 @@ workflow = ["db", "dep:restate-sdk", "dep:uuid", "dep:vynil-core", "vynil-core?/
 systemone = []
 # Client Matrix de bot (src/matrix/mod.sdd), hors `default` (arbitrage 2026-10-06).
 # `dep:rustls` (arbitrage 2026-11-18, DSD `matrix` `DEC-4`) : provider `ring` de src/matrix/tls.sdd,
-# sans lequel `reqwest` 0.13 panique à la construction du client HTTP sous `matrix-sdk` 0.19.
+# sans lequel `reqwest` 0.13 panique à la construction du client HTTP sous `matrix-sdk` 0.20.
 matrix = ["db", "dep:matrix-sdk", "dep:matrix-sdk-crypto", "dep:matrix-sdk-store-encryption", "dep:zeroize", "dep:tokio", "dep:rustls"]
 # Faux homeserver Matrix public (src/matrix/testing.sdd), pour les tests de la crate et des hôtes
 # (issue #150, `matrix#FR-19`) : jamais dans un binaire de production ; `tokio` réseau (écoute du
@@ -220,11 +221,13 @@ sea-orm = { version = "2", features = ["sqlx-sqlite", "sqlx-postgres", "runtime-
 sea-orm-migration = { version = "2", features = ["sqlx-sqlite", "sqlx-postgres"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util", "net"] }
 tower = { version = "0.5", features = ["util"] }
-# Suite de conformité officielle du store de chiffrement (src/matrix/store/crypto.sdd), versions alignées sur 0.19 (DSD `matrix` `DEC-4`).
-matrix-sdk-crypto = { version = "0.19", features = ["testing"] }
-matrix-sdk-test = "0.19"
-matrix-sdk-common = "0.19"
-ruma = "0.17"
+# Suite de conformité officielle du store de chiffrement (src/matrix/store/crypto.sdd), versions alignées sur 0.20.
+matrix-sdk-crypto = { version = "0.20", features = ["testing"] }
+matrix-sdk-test = "0.20"
+matrix-sdk-common = "0.20"
+# `matrix-sdk` 0.20 exige ruma 0.18 : la dev-dépendance directe monte avec lui, sinon les types
+# `ruma` des tests (erreurs API, réponses HTTP) sont deux crates distinctes de celles du SDK.
+ruma = "0.18"
 assert_matches = "1"
 # Capture des `tracing::error` des chemins d'échec d'échange dans les tests de `auth/oidc.rs`
 # (stratégie fixture arbitrée `[x]` 2026-09-27, `Depends on` de `oidc.sdd`).

@@ -47,6 +47,7 @@ Must:
     publication.
   Lancer les tests avant `cargo publish` dans le job de publication.
   Créer la release GitHub uniquement après la réussite du job de publication (`needs: publish`).
+  Les notes de la release sont l'entrée de la version dans `CHANGELOG.md` (entrée absente : le job échoue, la release n'est pas créée vide).
   Publier avec `CARGO_REGISTRY_TOKEN` lu depuis les secrets, jamais en clair dans le workflow.
   Auditer les dépendances (advisories RustSec) avec `cargo audit` dans un workflow dédié `./audit.yml`
     (amendement 2026-10-18, arbitré par Sébastien : OUI en CI, fichier séparé, informatif) : déclenché sur

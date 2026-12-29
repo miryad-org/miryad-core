@@ -263,6 +263,13 @@ impl SeaOrmCryptoStore {
         self.get_sealed(KEY_NEXT_BATCH).await
     }
 
+    /// Supprime le jeton `next_batch` des requêtes to-device s'il existe (méthode
+    /// `delete_next_batch_token` du trait `CryptoStore`, montée matrix-sdk-crypto 0.20) ;
+    /// supprimer un jeton absent n'est pas une erreur.
+    pub(super) async fn delete_next_batch_token(&self) -> Result<(), StoreError> {
+        self.kv.delete(&self.db, KEY_NEXT_BATCH).await
+    }
+
     /// Sans effet : la connexion appartient à l'hôte (`src/matrix/store/mod.sdd`).
     // async imposé par la délégation du trait CryptoStore (src/matrix/store/crypto.sdd, Must).
     #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
@@ -434,6 +441,38 @@ mod tests {
             store.next_batch_token().await.expect("read after commit"),
             Some("t1".to_owned())
         );
+    }
+
+    // Amendement montée matrix-sdk-crypto 0.20 : `delete_next_batch_token` efface le jeton
+    // to-device (nouvelle méthode requise du trait `CryptoStore`) ; supprimer un jeton absent
+    // n'est pas une erreur, comme pour les valeurs personnalisées.
+    #[tokio::test]
+    async fn delete_next_batch_token_removes_the_token() {
+        let store = fresh_store("acc").await;
+        let changes = Changes {
+            next_batch_token: Some("t1".to_owned()),
+            ..Default::default()
+        };
+        let txn = store.db.begin().await.expect("begin");
+        store.apply_account(&txn, &changes).await.expect("apply");
+        txn.commit().await.expect("commit");
+        assert_eq!(
+            store.next_batch_token().await.expect("read"),
+            Some("t1".to_owned())
+        );
+        store.delete_next_batch_token().await.expect("delete");
+        assert!(
+            store
+                .next_batch_token()
+                .await
+                .expect("read after delete")
+                .is_none(),
+            "le jeton doit être effacé"
+        );
+        store
+            .delete_next_batch_token()
+            .await
+            .expect("delete of an absent token succeeds");
     }
 
     // Handles : supprimer une clé absente n'est pas une erreur

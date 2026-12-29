@@ -10326,3 +10326,374 @@ async fn une_session_avec_un_profil_vision_accepte_une_image_valide() {
         "aucune erreur ne porte d'octet d'image : {texte}"
     );
 }
+
+// ── Tâche 0.12.0 (`assemble.sdd`) : inspecter un serveur MCP sans contexte ────────────
+
+/// Hôte fixture du Scenario « inspecter un serveur MCP sans contexte (0.12.0) » :
+/// `forward_token` rend le jeton posé (ou `None`) ; `resolve_mcp` garde son défaut
+/// (`Unprovided`, repli sur la table). Non gated `workflow` : l'inspection n'en dépend pas.
+struct HoteJetonInspection {
+    rendu: Option<String>,
+}
+
+#[::async_trait::async_trait]
+impl crate::lymaille::host::LymailleHost for HoteJetonInspection {
+    async fn forward_token(
+        &self,
+        _request: &crate::lymaille::host::McpRequest<'_>,
+        _caller: &CallerPrincipal,
+    ) -> Result<Option<Zeroizing<String>>, crate::lymaille::host::HostError> {
+        Ok(self.rendu.clone().map(Zeroizing::new))
+    }
+}
+
+/// Connecteur dont le listage échoue — fixture du Scenario « inspecter un serveur MCP sans
+/// contexte (0.12.0) » : son erreur porte une URL, pour prouver qu'aucune source d'erreur ne
+/// traverse l'inspection.
+struct EchecConnector;
+
+impl McpLister for EchecConnector {
+    fn list_tools(&self) -> impl Future<Output = Result<Vec<McpTool>, McpError>> + Send {
+        std::future::ready(Err(McpError::Unreachable(
+            "http://mcp.invalid/grafana : le serveur ne répond pas".to_owned(),
+        )))
+    }
+}
+
+impl McpConnector for EchecConnector {
+    fn call_tool(
+        &self,
+        _name: &str,
+        _arguments: &serde_json::Value,
+    ) -> impl Future<Output = Result<serde_json::Value, McpError>> + Send {
+        std::future::ready(Err(McpError::Unreachable("jamais appelé".to_owned())))
+    }
+
+    fn reconnect(&self) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
+}
+
+/// Fabrique MCP qui rend un [`EchecConnector`] — le listage échoue toujours.
+struct EchecFactory;
+
+impl McpConnectorFactory for EchecFactory {
+    fn make(
+        &self,
+        _url: &str,
+        _request_timeout: Duration,
+        _connect_timeout: Duration,
+        _auth: Option<Arc<dyn DynMcpAuth>>,
+    ) -> Arc<dyn DynMcpConnector> {
+        Arc::new(EchecConnector)
+    }
+}
+
+/// Scenario « inspecter un serveur MCP sans contexte (0.12.0) », première clause : le serveur
+/// `grafana` de la table (mode `none`) qu'aucun contexte ne lie, ouvert à l'appelante ; la cible
+/// ouverte est `McpServer`. `modules()` liste le module `mcp` et les fonctions portent les noms
+/// réels, signatures et documentation du listage ; aucun tool n'est appelé, aucun résultat ne
+/// porte l'URL ni le secret.
+#[tokio::test(flavor = "multi_thread")]
+async fn inspecter_un_serveur_mcp_sans_contexte() {
+    let db = db_test().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    put_agent(&db, &alice, &agent("cfg", AgentKind::Config)).await;
+    // Le serveur de la table est ouvert à tous ; aucun contexte ne le lie.
+    inserer_serveur(
+        &db,
+        "grafana",
+        "http://mcp.invalid/grafana",
+        "none",
+        json!(["all"]),
+    )
+    .await;
+
+    let recording = RecordingFactory::new();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        Ok(appel_rhai_pad("p1", "inspect::open_mcp(\"grafana\")")),
+        Ok(appel_rhai_prod_inspect("p2", "modules()")),
+        Ok(appel_rhai_prod_inspect(
+            "p3",
+            r#"let f = functions("mcp")[0]; f.path + " | " + f.signature + " | " + f.doc"#,
+        )),
+        Ok(final_text("fin")),
+    ]));
+    let deps = deps_with(
+        db.clone(),
+        Arc::clone(&provider),
+        Arc::clone(&recording) as Arc<dyn McpConnectorFactory>,
+    );
+    let session = SessionId::new("s-mcp-sans-contexte").expect("identifiant de session de test");
+    inserer_session(&deps, &alice, &session, "", SessionKind::Config).await;
+    let mut assembled = assemble_session(&deps, &alice, SessionKind::Config, "cfg", &session, None, None)
+        .await
+        .expect("l'assemblage Config réussit");
+    let _tour = assembled.run_turn("inspecte").await.expect("le tour se joue");
+
+    let requetes = provider.requests();
+    assert_eq!(
+        requetes.len(),
+        4,
+        "quatre requêtes : ouverture, deux inspections, la finale"
+    );
+    // Le module `mcp` est listé, quel que soit le nom du serveur.
+    let phase_modules = resultats_d_outil(&requetes[2]);
+    assert!(
+        phase_modules.iter().any(|resultat| resultat.contains("mcp")),
+        "le module `mcp` apparaît dans modules() : {phase_modules:?}"
+    );
+    // Les fonctions portent les noms réels, signatures et documentation du listage.
+    let phase_fonctions = resultats_d_outil(&requetes[3]);
+    let texte = phase_fonctions.join("\n");
+    assert!(
+        texte.contains("mcp::ping"),
+        "le nom réel du tool figure : {phase_fonctions:?}"
+    );
+    assert!(
+        texte.contains("ping(arguments)"),
+        "la signature réelle du tool figure : {phase_fonctions:?}"
+    );
+    assert!(
+        texte.contains("le ping"),
+        "la documentation réelle du tool figure : {phase_fonctions:?}"
+    );
+    // Aucun tool n'est appelé, et aucun résultat ne porte l'URL ni le secret.
+    assert!(
+        recording.calls().is_empty(),
+        "aucun tool de serveur n'est appelé : {:?}",
+        recording.calls()
+    );
+    assert!(
+        !texte.contains("http://mcp.invalid") && !texte.contains("cle-fixe"),
+        "aucun résultat ne porte l'URL ni le secret : {phase_fonctions:?}"
+    );
+}
+
+/// Scenario « inspecter un serveur MCP sans contexte (0.12.0) », deuxième clause : un serveur
+/// absent ou non autorisé à l'appelante rend le même texte fixe `mcp server unavailable`
+/// (`../mcp_access.sdd`, pas d'oracle), sans aucune connexion — aucun connecteur n'est construit.
+#[tokio::test(flavor = "multi_thread")]
+async fn un_serveur_absent_ou_non_autorise_reste_indescriptible() {
+    let db = db_test().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    put_agent(&db, &alice, &agent("cfg", AgentKind::Config)).await;
+    // Réservé au groupe admin : alice (non admin) n'y est pas autorisée. `fantome` n'existe pas.
+    inserer_serveur(
+        &db,
+        "interdit",
+        "http://mcp.invalid/interdit",
+        "none",
+        json!(["admin"]),
+    )
+    .await;
+
+    let spy = SpyFactory::new();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        Ok(appel_rhai_pad("p1", "inspect::open_mcp(\"interdit\")")),
+        Ok(appel_rhai_prod_inspect("p2", "modules()")),
+        Ok(appel_rhai_pad("p3", "inspect::open_mcp(\"fantome\")")),
+        Ok(appel_rhai_prod_inspect("p4", "modules()")),
+        Ok(final_text("fin")),
+    ]));
+    let deps = deps_with(
+        db.clone(),
+        Arc::clone(&provider),
+        Arc::clone(&spy) as Arc<dyn McpConnectorFactory>,
+    );
+    let session = SessionId::new("s-mcp-oracle").expect("identifiant de session de test");
+    inserer_session(&deps, &alice, &session, "", SessionKind::Config).await;
+    let mut assembled = assemble_session(&deps, &alice, SessionKind::Config, "cfg", &session, None, None)
+        .await
+        .expect("l'assemblage Config réussit");
+    let _tour = assembled.run_turn("inspecte").await.expect("le tour se joue");
+
+    let requetes = provider.requests();
+    assert_eq!(
+        requetes.len(),
+        5,
+        "cinq requêtes : deux ouvertures, deux inspections, la finale"
+    );
+    let texte = |index: usize| resultats_d_outil(&requetes[index]).join("\n");
+    assert!(
+        texte(2).contains("mcp server unavailable"),
+        "le serveur non autorisé rend le texte fixe : {:?}",
+        requetes[2]
+    );
+    assert!(
+        texte(4).contains("mcp server unavailable"),
+        "le serveur absent rend le même texte, pas d'oracle d'existence : {:?}",
+        requetes[4]
+    );
+    assert!(
+        !texte(2).contains("http://mcp.invalid") && !texte(4).contains("http://mcp.invalid"),
+        "aucun refus ne porte l'URL du serveur"
+    );
+    assert_eq!(
+        spy.calls(),
+        0,
+        "sans aucune connexion : aucun connecteur n'est construit pour un refus d'usage"
+    );
+}
+
+/// Scenario « inspecter un serveur MCP sans contexte (0.12.0) », troisième clause : un listage en
+/// échec rend `mcp server cannot be described: grafana`, sans URL, secret ni source d'erreur.
+#[tokio::test(flavor = "multi_thread")]
+async fn un_listage_en_echec_nomme_le_serveur() {
+    let db = db_test().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    put_agent(&db, &alice, &agent("cfg", AgentKind::Config)).await;
+    inserer_serveur(
+        &db,
+        "grafana",
+        "http://mcp.invalid/grafana",
+        "none",
+        json!(["all"]),
+    )
+    .await;
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        Ok(appel_rhai_pad("p1", "inspect::open_mcp(\"grafana\")")),
+        Ok(appel_rhai_prod_inspect("p2", "modules()")),
+        Ok(final_text("fin")),
+    ]));
+    let deps = deps_with(
+        db.clone(),
+        Arc::clone(&provider),
+        Arc::new(EchecFactory) as Arc<dyn McpConnectorFactory>,
+    );
+    let session = SessionId::new("s-mcp-listage-ko").expect("identifiant de session de test");
+    inserer_session(&deps, &alice, &session, "", SessionKind::Config).await;
+    let mut assembled = assemble_session(&deps, &alice, SessionKind::Config, "cfg", &session, None, None)
+        .await
+        .expect("l'assemblage Config réussit");
+    let _tour = assembled.run_turn("inspecte").await.expect("le tour se joue");
+
+    let requetes = provider.requests();
+    assert_eq!(
+        requetes.len(),
+        3,
+        "trois requêtes : ouverture, inspection, la finale"
+    );
+    let texte = resultats_d_outil(&requetes[2]).join("\n");
+    assert!(
+        texte.contains("mcp server cannot be described: grafana"),
+        "le listage en échec rend la phrase fixe qui nomme le serveur : {texte}"
+    );
+    assert!(
+        !texte.contains("http://mcp.invalid")
+            && !texte.contains("cle-fixe")
+            && !texte.contains("ne répond pas"),
+        "aucune URL, aucun secret, aucune source d'erreur : {texte}"
+    );
+}
+
+/// Scenario « inspecter un serveur MCP sans contexte (0.12.0) », quatrième clause : le serveur en
+/// mode `forward` se liste avec le jeton que l'hôte fournit pour l'appelante — le connecteur est
+/// listé avec le porteur du jeton, et le jeton ne figure dans aucun texte. L'inspection exige la
+/// fonction réellement listée (`ping`, seul tool que rend [`SpyFactory`]) : `contains("mcp")` seul
+/// passerait aussi sur un listage en échec (`mcp server cannot be described: fwd`).
+#[tokio::test(flavor = "multi_thread")]
+async fn un_serveur_forward_se_liste_avec_le_jeton_de_lhote() {
+    let db = db_test().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    put_agent(&db, &alice, &agent("cfg", AgentKind::Config)).await;
+    inserer_serveur(&db, "fwd", "http://mcp.invalid/fwd", "forward", json!(["all"])).await;
+
+    let spy = SpyFactory::new();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        Ok(appel_rhai_pad("p1", "inspect::open_mcp(\"fwd\")")),
+        Ok(appel_rhai_prod_inspect(
+            "p2",
+            r#"modules(); functions("mcp")[0].path"#,
+        )),
+        Ok(final_text("fin")),
+    ]));
+    let mut deps = deps_with(
+        db.clone(),
+        Arc::clone(&provider),
+        Arc::clone(&spy) as Arc<dyn McpConnectorFactory>,
+    );
+    deps.host = Some(Arc::new(HoteJetonInspection {
+        rendu: Some("jeton-hote".to_owned()),
+    }));
+    let session = SessionId::new("s-mcp-forward").expect("identifiant de session de test");
+    inserer_session(&deps, &alice, &session, "", SessionKind::Config).await;
+    let mut assembled = assemble_session(&deps, &alice, SessionKind::Config, "cfg", &session, None, None)
+        .await
+        .expect("l'assemblage Config réussit");
+    let _tour = assembled.run_turn("inspecte").await.expect("le tour se joue");
+
+    let log = spy.log();
+    let bearer = log
+        .iter()
+        .find(|(url, _)| url == "http://mcp.invalid/fwd")
+        .map(|(_, bearer)| *bearer);
+    assert_eq!(
+        bearer,
+        Some(true),
+        "le serveur forward est listé avec le porteur du jeton de l'hôte : {log:?}"
+    );
+    let requetes = provider.requests();
+    let texte = resultats_d_outil(&requetes[2]).join("\n");
+    assert!(
+        texte.contains("mcp::ping"),
+        "la fonction réellement listée par le connecteur figure dans l'inspection : {texte}"
+    );
+    assert!(
+        !texte.contains("cannot be described"),
+        "le listage a réussi — aucune phrase d'échec : {texte}"
+    );
+    assert!(
+        !texte.contains("jeton-hote"),
+        "le jeton de l'hôte ne figure dans aucun texte : {texte}"
+    );
+}
+
+/// Scenario « inspecter un serveur MCP sans contexte (0.12.0) », quatrième clause (sans jeton) :
+/// le serveur `forward` dont l'hôte ne fournit aucun jeton rend le refus fixe, sans aucune
+/// connexion.
+#[tokio::test(flavor = "multi_thread")]
+async fn un_serveur_forward_sans_jeton_reste_refuse() {
+    let db = db_test().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    put_agent(&db, &alice, &agent("cfg", AgentKind::Config)).await;
+    inserer_serveur(&db, "fwd", "http://mcp.invalid/fwd", "forward", json!(["all"])).await;
+
+    let spy = SpyFactory::new();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        Ok(appel_rhai_pad("p1", "inspect::open_mcp(\"fwd\")")),
+        Ok(appel_rhai_prod_inspect("p2", "modules()")),
+        Ok(final_text("fin")),
+    ]));
+    let mut deps = deps_with(
+        db.clone(),
+        Arc::clone(&provider),
+        Arc::clone(&spy) as Arc<dyn McpConnectorFactory>,
+    );
+    // L'hôte ne fournit aucun jeton pour l'appelante.
+    deps.host = Some(Arc::new(HoteJetonInspection { rendu: None }));
+    let session = SessionId::new("s-mcp-forward-sans-jeton").expect("identifiant de session de test");
+    inserer_session(&deps, &alice, &session, "", SessionKind::Config).await;
+    let mut assembled = assemble_session(&deps, &alice, SessionKind::Config, "cfg", &session, None, None)
+        .await
+        .expect("l'assemblage Config réussit");
+    let _tour = assembled.run_turn("inspecte").await.expect("le tour se joue");
+
+    let requetes = provider.requests();
+    let texte = resultats_d_outil(&requetes[2]).join("\n");
+    assert!(
+        texte.contains("forward auth needs an interactive session"),
+        "le refus fixe du `forward` sans jeton : {texte}"
+    );
+    assert_eq!(
+        spy.calls(),
+        0,
+        "sans aucune connexion : le refus porte avant tout connecteur"
+    );
+}
