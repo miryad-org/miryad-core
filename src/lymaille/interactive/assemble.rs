@@ -120,7 +120,7 @@ use crate::lymaille::identity::{
 use crate::lymaille::install_crypto_provider;
 use crate::lymaille::interactive::images::SeaImageStore;
 use crate::lymaille::mcp_access::{
-    McpAuthMode, RoleBinding, SeaHostMcpAuth, auth_mode, build_auth, forward_token, resolve_role,
+    McpAuthMode, RoleBinding, SeaHostMcpAuth, auth_mode, build_auth, forward_token, resolve_role, server_for,
 };
 use crate::lymaille::mcp_mount::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, DynConnector, DynMcpAuth, DynMcpConnector,
@@ -1865,6 +1865,42 @@ impl InspectionHostSession {
             }
         }
     }
+
+    /// Descripteur du serveur MCP `server` ouvert comme cible d'inspection **sans contexte**
+    /// (tâche 0.12.0, `assemble.sdd`) : droit et serveur par le même chemin que les rôles —
+    /// `server_for` (absent et non autorisé rendent le même texte fixe, pas d'oracle) — puis le
+    /// connecteur éphémère de `connecteur_de_role`, sans jeton interactif, et le listage seul de
+    /// `mcp_shell_descriptor("mcp", …)`. Aucun tool n'est appelé ; les erreurs rendues par cette
+    /// méthode portent soit le texte fixe d'un refus d'usage (`../mcp_access.rs`), soit la phrase
+    /// fixe `server_indescriptible`, jamais l'URL, un secret ni la source.
+    ///
+    /// Aucun contexte ne lie le serveur : le contexte de la requête `forward` est vide et le nom
+    /// du serveur passe pour le rôle — c'est le seul identifiant dont dispose l'hôte pour
+    /// fournir le jeton `forward` de l'appelant.
+    ///
+    /// # Errors
+    ///
+    /// [`LymailleError::Forbidden`] : serveur absent, non autorisé, ou `forward` sans jeton —
+    /// les textes fixes de `../mcp_access.sdd`. [`LymailleError::Store`] : panne de base ou
+    /// listage en échec.
+    async fn descripteur_de_serveur(&self, server: &str) -> Result<ModuleDescriptor, LymailleError> {
+        // Droit et serveur par le même chemin que les rôles : `server_for` tranche l'usage et
+        // rend la ligne de la table — absent et non autorisé portent le même texte fixe
+        // (`SERVER_UNAVAILABLE`), sans aucune connexion.
+        let modele = server_for(&self.db, &self.caller, server).await?;
+        // Connecteur éphémère par le même chemin que les rôles (`connecteur_de_role`), sans jeton
+        // interactif : un `forward` s'appuie sur le jeton de l'hôte (`forward_token`), un
+        // `static` sur son secret, un `none` sur aucune auth.
+        let connecteur = self
+            .connecteur_de_role("", server, RoleBinding::Table(modele))
+            .await?;
+        // Listage seul : la coquille porte les noms réels, signatures et documentation des
+        // tools (`mcp_shell_descriptor`), le module étant nommé `mcp` quel que soit le serveur.
+        let lister = DynConnector(connecteur);
+        mcp_shell_descriptor("mcp", &lister)
+            .await
+            .map_err(|error| LymailleError::Store(error.to_string()))
+    }
 }
 
 impl InspectionHost for InspectionHostSession {
@@ -1907,6 +1943,25 @@ impl InspectionHost for InspectionHostSession {
         }
         Ok(described)
     }
+
+    /// Descripteur du serveur MCP `server` ouvert comme cible d'inspection **sans contexte**
+    /// (tâche 0.12.0, `assemble.sdd`) : droit et connecteur par le même chemin que les rôles
+    /// (`server_for` de `../mcp_access.rs`, `connecteur_de_role`), puis listage seul de
+    /// `mcp_shell_descriptor("mcp", …)`. Aucun tool n'est appelé ; un refus d'usage rend le texte
+    /// fixe de `../mcp_access.rs` (pas d'oracle d'existence), un listage en échec la phrase fixe
+    /// `server_indescriptible` — jamais l'URL, un secret ni la source de l'erreur.
+    async fn server_descriptors(&self, server: &str) -> Result<ModuleDescriptor, String> {
+        match self.descripteur_de_serveur(server).await {
+            Ok(descriptor) => Ok(descriptor),
+            Err(erreur) => {
+                // Refus d'usage : le texte fixe de `../mcp_access.sdd` (`mcp server unavailable`,
+                // `forward auth needs an interactive session` — jamais un secret) ; toute autre
+                // erreur ferme sur la phrase fixe qui nomme le serveur, jamais la source.
+                tracing::warn!("mcp server inspection failed");
+                Err(texte_refus_serveur(erreur, server))
+            }
+        }
+    }
 }
 
 /// Phrase fixe d'une inspection MCP dont la cible ne se relit pas (défense — voir
@@ -1918,6 +1973,27 @@ const ROLES_INDESCRIVIBLES: &str = "mcp roles cannot be described";
 #[must_use]
 fn role_indescriptible(role: &str) -> String {
     format!("mcp role cannot be described: {role}")
+}
+
+/// Texte fixe d'un serveur MCP indescriptible (tâche 0.12.0, `assemble.sdd`) : il nomme le
+/// serveur, jamais une URL, un secret ni la source de l'erreur.
+#[must_use]
+fn server_indescriptible(server: &str) -> String {
+    format!("mcp server cannot be described: {server}")
+}
+
+/// Texte d'un refus d'inspection de serveur MCP (tâche 0.12.0, `assemble.sdd`) : un refus
+/// d'usage porte le texte fixe de `../mcp_access.rs` (`mcp server unavailable` pour un serveur
+/// absent ou non autorisé — pas d'oracle d'existence ; `forward auth needs an interactive
+/// session` pour un `forward` sans jeton — aucun des deux ne porte de secret) ; toute autre
+/// erreur (panne de base, listage en échec) ferme sur la phrase fixe qui nomme le serveur,
+/// jamais la source.
+#[must_use]
+fn texte_refus_serveur(erreur: LymailleError, server: &str) -> String {
+    match erreur {
+        LymailleError::Forbidden(message) => message,
+        _ => server_indescriptible(server),
+    }
 }
 
 /// L'outil d'inspection `rhai_prod_inspect` d'une session `Config` (tâche du 2026-12-24,

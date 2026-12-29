@@ -3707,9 +3707,9 @@ checksum = "112b39cec0b298b6c1999fee3e31427f74f676e4cb9879ed1a121b43661a4154"
 
 [[package]]
 name = "lymaille"
-version = "0.8.0"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5148e7e24cdc63de7b387922334907d643789ba201c0c8db1e7d535dd8a7ae71"
+checksum = "9ea457dc216671f34bf8edd2faca8dba75df8f4b3f27fb9313be8bb2efda9212"
 dependencies = [
  "base64 0.23.1",
  "futures-core",
