@@ -298,6 +298,7 @@ Handles:
     toute trace du module se limite aux deux @tracing citées en `Must`.
 
 Tasks:
+  [ ] 0.13.0 route `POST /auth/refresh`, pose au callback, retrait au logout ; après oidc et cookie ; tests d'abord.
   [x] #153 : page de reprise sur échec d'échange (Scenario « page de reprise ») ; test d'abord.
   [x] `Secure` sur le cookie pending (revue 2026-09-29) : appliquer `MiryadAuthState::secure_cookies`
     à la pose et au retrait de `miryad_oidc_pending` (mêmes règles que la session, `SameSite=Lax`
@@ -509,3 +510,15 @@ Scenario: callback de login sous db synchronise inchangé (2026-10-19)
   Given un build `db`, le même contexte et une @MockDatabase préparée
   When le callback est appelé
   Then @resolve_user et @sync_group_memberships s'exécutent comme avant et la réponse est identique
+
+Scenario: POST /auth/refresh
+  Given un cookie `miryad_refresh` valide
+  When `POST /auth/refresh`
+  Then `204`, un cookie de session neuf et le cookie de rafraîchissement renouvelé ; les groupes sont resynchronisés comme au
+    callback
+  And sans cookie, avec un cookie altéré ou refusé par le fournisseur : `401`, les deux cookies retirés
+
+Scenario: callback et logout avec rafraîchissement
+  Given un fournisseur qui rend un jeton de rafraîchissement, puis un qui n'en rend pas
+  When le callback aboutit puis l'utilisateur se déconnecte
+  Then le cookie `miryad_refresh` n'est posé que dans le premier cas ; le logout retire les deux

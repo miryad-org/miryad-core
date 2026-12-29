@@ -262,6 +262,7 @@ Handles:
     leurs conversions en @Option::None suivies de `?` sont des branches vivantes de la lecture
 
 Tasks:
+  [ ] 0.13.0 cookie `miryad_refresh` (le cookie de session est inchangé octet pour octet) ; tests d'abord.
   [ ] Dette assumée (revue 2026-09-29, Sébastien) : la vérification en navigateur réel de
     `SameSite=Strict` sur `miryad_session` (Chrome/Firefox + Authentik : la toute première
     requête d'atterrissage après le callback part-elle avec le cookie ?) n'est pas planifiée. Si le
@@ -521,3 +522,10 @@ Scenario: Lecture — doublon de session et première ligne invalide rend MRD-AU
   Then l’erreur est @AuthError::InvalidSession — @Iterator::find_map retient la première occurrence
     du nom et ne retombe jamais sur la seconde occurrence valide : dupliquer le cookie de session
     ne force aucun rattrapage
+
+Scenario: cookie de rafraîchissement
+  Given un jeton de rafraîchissement et le sujet
+  When le cookie est posé puis relu
+  Then `miryad_refresh` est chiffré comme la session, `HttpOnly; SameSite=Strict; Path=/auth/refresh; Max-Age=604800`
+    (`Secure` selon le paramètre), relu à l'identique ; altéré ou renommé, il est refusé ; le retrait pose `Max-Age=0` sur le
+    même chemin ; une valeur trop grosse pour un cookie (plus de 4000 octets) n'est pas posée
