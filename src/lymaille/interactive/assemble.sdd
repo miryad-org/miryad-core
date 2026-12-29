@@ -135,6 +135,7 @@ Scenario: une session de configuration persistée gagne l'outil
   Then un segment `Restore` s'ouvre avec `rhai_prod_inspect`
 
 Tasks:
+  [ ] 0.12.0 `InspectionHost::server_descriptors` (Scenario « inspecter un serveur MCP sans contexte »), `lymaille` 0.9.0 ; test d'abord.
   [ ] 0.11.0 : liste de l'hôte et cibles ; après host.sdd ; tests d'abord.
   [x] Session de configuration à trois tools (2026-12-24, `lymaille` `agent-sessions#FR-1`, `AC-6bis`) : quand `kind == Config`, les définitions du segment sont `session_tool_definitions(Config)` (`rhai_pad`, `skill`, `rhai_prod_inspect`) et `InspectTool` est enregistré, sur les mêmes stores et le même `InspectionSlot` que les modules de configuration ; l'`InspectionHost` décrit les rôles MCP par un listage seul (aucun tool de serveur appelé, aucun secret dans ses erreurs). Les autres natures sont inchangées. Une session déjà persistée gagne un segment `Restore`. Tests d'abord.
   [x] Réalignement R9 (DSD `DEC-27, DEC-28`, 2026-11-03) : Après R1, R5, R6, R8 : résoudre contexte (`G_`, privé, `H_` par `resolve_context`) et rôles MCP (`resolve_mcp` puis repli) à l'assemblage ; nature et agent
@@ -648,6 +649,14 @@ Scenario: la configuration reçoit rhai_prod_inspect
   Given un tour d'une session de nature `Config`, puis d'une session `Work`
   When les requêtes d'inférence sont observées
   Then la première annonce `rhai_pad`, `skill`, `rhai_prod_inspect` et l'appel de `rhai_prod_inspect` répond (jamais « unknown tool ») ; la seconde n'annonce que `rhai_pad` et `skill`
+
+Scenario: inspecter un serveur MCP sans contexte (0.12.0)
+  Given un serveur `grafana` de la table ouvert à l'appelant (mode `none` ou `static`), qu'aucun contexte ne lie, et une cible d'inspection `McpServer`
+  When l'outil d'inspection demande `server_descriptors("grafana")`
+  Then il rend `mcp_shell_descriptor("mcp", connecteur)` : les noms réels, signatures et documentation des outils ; aucun outil n'est appelé
+  And un serveur absent ou non autorisé à l'appelant rend le même texte fixe `mcp server unavailable` (`../mcp_access.sdd`, sans oracle) sans
+    aucune connexion ; un listage en échec rend `mcp server cannot be described: grafana`, sans URL, secret ni source d'erreur
+  And un serveur en mode `forward` se liste avec le jeton que l'hôte fournit pour l'appelant ; sans jeton, le refus fixe
 
 Scenario: la liste de l'hôte remplace celle de la définition
   Given un agent dont la définition autorise `a`, un hôte qui rend `b`, puis une liste vide
