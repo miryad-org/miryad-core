@@ -364,6 +364,10 @@ impl CryptoStore for SeaOrmCryptoStore {
         self.next_batch_token().await
     }
 
+    async fn delete_next_batch_token(&self) -> Result<(), StoreError> {
+        self.delete_next_batch_token().await
+    }
+
     async fn close(&self) -> Result<(), StoreError> {
         self.close().await
     }
@@ -1047,6 +1051,10 @@ mod conformance {
 
         async fn next_batch_token(&self) -> Result<Option<String>, StoreError> {
             CryptoStore::next_batch_token(&self.inner).await
+        }
+
+        async fn delete_next_batch_token(&self) -> Result<(), StoreError> {
+            CryptoStore::delete_next_batch_token(&self.inner).await
         }
 
         async fn close(&self) -> Result<(), StoreError> {
