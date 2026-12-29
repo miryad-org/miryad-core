@@ -3,6 +3,21 @@
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/). L'API reste
 instable avant `1.0` : un changement de version mineure peut être cassant.
 
+## [0.12.0] — 2026-12-29
+
+### Ruptures
+
+- **`matrix-sdk`** 0.20 (feature `matrix`) : corrige des alertes RustSec (messages envoyés en clair dans un salon chiffré neuf).
+- **`lymaille`** 0.9.0.
+
+### Ajouts
+
+- **Inspection d'un serveur MCP** : `inspect::open_mcp(<serveur>)` décrit les outils d'un serveur sans le lier à un contexte et sans rien exécuter.
+
+### Corrections
+
+- **Notes de release** : la release GitHub reprend la section du changelog.
+
 ## [0.11.1] — 2026-12-28
 
 ### Corrections

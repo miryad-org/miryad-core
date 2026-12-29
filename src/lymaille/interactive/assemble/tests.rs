@@ -10593,7 +10593,9 @@ async fn un_listage_en_echec_nomme_le_serveur() {
 
 /// Scenario « inspecter un serveur MCP sans contexte (0.12.0) », quatrième clause : le serveur en
 /// mode `forward` se liste avec le jeton que l'hôte fournit pour l'appelante — le connecteur est
-/// listé avec le porteur du jeton, et le jeton ne figure dans aucun texte.
+/// listé avec le porteur du jeton, et le jeton ne figure dans aucun texte. L'inspection exige la
+/// fonction réellement listée (`ping`, seul tool que rend [`SpyFactory`]) : `contains("mcp")` seul
+/// passerait aussi sur un listage en échec (`mcp server cannot be described: fwd`).
 #[tokio::test(flavor = "multi_thread")]
 async fn un_serveur_forward_se_liste_avec_le_jeton_de_lhote() {
     let db = db_test().await;
@@ -10605,7 +10607,10 @@ async fn un_serveur_forward_se_liste_avec_le_jeton_de_lhote() {
     let spy = SpyFactory::new();
     let provider = Arc::new(ScriptedProvider::new(vec![
         Ok(appel_rhai_pad("p1", "inspect::open_mcp(\"fwd\")")),
-        Ok(appel_rhai_prod_inspect("p2", "modules()")),
+        Ok(appel_rhai_prod_inspect(
+            "p2",
+            r#"modules(); functions("mcp")[0].path"#,
+        )),
         Ok(final_text("fin")),
     ]));
     let mut deps = deps_with(
@@ -10635,7 +10640,14 @@ async fn un_serveur_forward_se_liste_avec_le_jeton_de_lhote() {
     );
     let requetes = provider.requests();
     let texte = resultats_d_outil(&requetes[2]).join("\n");
-    assert!(texte.contains("mcp"), "le module `mcp` est listé : {texte}");
+    assert!(
+        texte.contains("mcp::ping"),
+        "la fonction réellement listée par le connecteur figure dans l'inspection : {texte}"
+    );
+    assert!(
+        !texte.contains("cannot be described"),
+        "le listage a réussi — aucune phrase d'échec : {texte}"
+    );
     assert!(
         !texte.contains("jeton-hote"),
         "le jeton de l'hôte ne figure dans aucun texte : {texte}"

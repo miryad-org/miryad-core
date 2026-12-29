@@ -1,6 +1,6 @@
 [package]
 name = "miryad-core"
-version = "0.11.1"
+version = "0.12.0"
 edition = "2024"
 description = "Moteur générique (auth OIDC, RBAC, REST/MCP, workflow) derrière le template d'application miryad — une ligne de trait par entité, tout le reste est fourni"
 license = "BSD-3-Clause AND Apache-2.0"
@@ -86,7 +86,7 @@ uuid = { version = "1", features = ["v4"], optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"], optional = true }
 # Client Matrix (src/matrix/mod.sdd) : 0.20 depuis la montée RustSec (messages envoyés en clair
 # dans un salon chiffré neuf) ; le pin 0.18 tenait au conflit `libsqlite3-sys` avec `sqlx`, il a
-# disparu. La feature `sqlite` n'est jamais activée. Amendement DSD `matrix` à porter par spec-dd.
+# disparu. La feature `sqlite` n'est jamais activée.
 matrix-sdk = { version = "0.20", default-features = false, features = ["e2e-encryption"], optional = true }
 matrix-sdk-crypto = { version = "0.20", optional = true }
 matrix-sdk-store-encryption = { version = "0.20", optional = true }
