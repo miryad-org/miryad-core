@@ -39,6 +39,7 @@ Depends on:
   ../../workflow/subagent_step.rs (`SubagentStep::run_delegated`), `lymaille::{SubagentLauncher, LaunchRequest, DelegationError, SubagentOutcome, SessionId, ToolsetContext}`, @zeroize, @tracing.
 
 Tasks:
+  [ ] 0.13.0 publier `subagent_started` au lancement d'un run ; après event ; tests d'abord.
   [ ] 0.11.0 : cibles de délégation ; après interactive/assemble.sdd ; dépendance `lymaille` 0.8.0 ; tests d'abord.
   [x] Après la tâche « `run_delegated` » de ../../workflow/subagent_step.sdd : tests d'abord (un `SubagentStep` à fournisseur scripté comme les tests de ce fichier, un hôte factice), puis ./launcher.rs.
     Validé 2026-12-06 (synthèse validator PASS, aucun écart bloquant ; fmt ; `workflow::` ENTIÈRE sans blocage (309 + 2 ignorés sur `complet`, 292 + 2 sur `vanyline`), `lymaille::driver` 50 passés, `lymaille::` seule 602 passés, clippy `-D warnings` rc 0 sur `complet`, `vanyline`, `workflow,lymaille`, `lymaille`, `defaut`, `socle` ; `cargo doc` ; `specdd lint` 0 erreur ; aucun nouveau subscriber `tracing` dans les tests). Six `Scenario` verts ; mutation du validator sur le `Scenario` du module réservé (rouge avec `admin_only` vidé). Le `Scenario` du jeton cloné attendait par polling : remplacé par un verrou déterministe (`tokio::sync::Notify`, le run est retenu à l'inférence pendant que le test efface la portée), 3 passes consécutives vertes. Non bloquant consigné : le `Scenario` du module réservé n'asserte pas la trace `warn` (message fixe sans champ par construction, aucun subscriber dans les tests). Les `#[allow(dead_code)]` de `subagent_step.rs` (`run_delegated`, `DelegatedRun`) restent : le lanceur est lui-même sans consommateur avant l'assemblage (essai à blanc du validator : 3 erreurs `dead_code` sinon).)
@@ -87,3 +88,11 @@ Scenario: un sous-agent travaille sur la cible désignée
   Given une portée portant la cible `dev` et son contexte `H_b`, une session sur `H_a`
   When `launch` reçoit une requête avec la cible `dev`, puis avec `prod`
   Then le premier run est assemblé sur `H_b` ; le second échoue sans assemblage
+
+Scenario: un lancement publie son démarrage et sa session se relit
+  Given un tour qui lance le sous-agent `sub`
+  When le run démarre puis finit
+  Then les abonnés de la session mère reçoivent `subagent_started` (run, session du run, `sub`) avant `run_ended` du même
+    run, et l'événement est rejoué à la relecture de la session mère comme les autres
+  And la session du run se relit par le propriétaire (historique HTTP : la tâche est son premier message) et par
+    personne d'autre
