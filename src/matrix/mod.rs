@@ -2,7 +2,7 @@
 //! (historique et flux) et rejoindre une salle, sans logique de conversation — la couche chatbot
 //! consomme [`MatrixEventHandler`](crate::matrix::MatrixEventHandler).
 //!
-//! Construit sur `matrix-sdk` **`0.19`** : l'ancien pin `0.18` et le conflit annoncé entre
+//! Construit sur `matrix-sdk` **`0.20`** : l'ancien pin `0.18` et le conflit annoncé entre
 //! `matrix-sdk` et SeaORM ont disparu. Pour `libsqlite3-sys`, cas relevé par un hôte : si la
 //! résolution choisit `0.40.0` pour une dépendance sqlite de l'hôte et que la construction échoue,
 //! `cargo update -p libsqlite3-sys --precise 0.38.2`. La feature `matrix` elle-même n'impose aucun

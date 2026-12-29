@@ -8,7 +8,7 @@ Purpose:
     flux), rejoindre — sans logique de conversation : la couche chatbot viendra du harnais (hors de cette
     spécification, `dsd/miryad-core/matrix.md`), qui consommera `MatrixEventHandler`.
   Construit sur `matrix-sdk` (décision de Sébastien 2026-10-06 : ne pas réinventer la cryptographie ni
-    l'authentification), **en `0.19` depuis le 2026-11-18** (DSD `matrix` `DEC-4`) : le pin en `0.18` du spike du 2026-10-06 tenait à un conflit
+    l'authentification), **en `0.20` depuis le 2026-12-29** (DSD `matrix` `DEC-4` puis amendement de `CON-1`) : le pin en `0.18` du spike du 2026-10-06 tenait à un conflit
     `libsqlite3-sys` (`links = "sqlite3"`) avec le `sqlx-sqlite` de SeaORM, disparu (une seule version dans le lock).
     Aucune feature `sqlite` de `matrix-sdk` n'est activée : l'état de chiffrement est dans la base de
     l'application (./store/mod.sdd). Le homeserver visé est Palpo avec MAS (authentification déléguée,
@@ -43,14 +43,14 @@ Must:
     `matrix = ["dep:matrix-sdk", "dep:matrix-sdk-crypto", "dep:matrix-sdk-store-encryption", "dep:tokio", "dep:rustls"]` (`dep:rustls` ajouté le 2026-11-18 : provider `ring` de ./tls.sdd ; `rustls` est déjà une dépendance optionnelle, features `ring` et `std`, partagée avec `lymaille`)
     (`tokio` est déjà une dépendance optionnelle, partagée avec `workflow` — ses features passent à
     `["rt-multi-thread", "macros", "time", "sync"]`) ;
-    `matrix-sdk = { version = "0.19", default-features = false, features = ["e2e-encryption"], optional = true }` ;
-    `matrix-sdk-crypto = { version = "0.19", optional = true }` ;
+    `matrix-sdk = { version = "0.20", default-features = false, features = ["e2e-encryption"], optional = true }` ;
+    `matrix-sdk-crypto = { version = "0.20", optional = true }` ;
     `zeroize = { version = "1", optional = true }` (ajoutée à la feature : `dep:zeroize`, amendement 2026-10-17 —
     `Zeroizing<String>` figure dans la signature du trait, voir ./store/crypto_devices.sdd ; déjà dans le graphe) ;
-    `matrix-sdk-store-encryption = { version = "0.19", optional = true }` — noms et features à confirmer à
+    `matrix-sdk-store-encryption = { version = "0.20", optional = true }` — noms et features à confirmer à
     l'implémentation (l'implémenteur lève un `[?]` si un type requis n'est pas atteignable) ;
-    dev-dependencies : `matrix-sdk-crypto = { version = "0.19", features = ["testing"] }`, `matrix-sdk-test`,
-    `matrix-sdk-common` (0.19), `ruma` (0.17), `assert_matches` (suite de conformité du store, ./store/crypto.sdd).
+    dev-dependencies : `matrix-sdk-crypto = { version = "0.20", features = ["testing"] }`, `matrix-sdk-test`,
+    `matrix-sdk-common` (0.20), `ruma` (0.18), `assert_matches` (suite de conformité du store, ./store/crypto.sdd).
     La feature n'est **pas** dans `default` ; `[package.metadata.docs.rs].features` y ajoute `matrix`.
     `reqwest` (déjà direct) sert ./device_code.sdd.
   **Amendement 2026-10-19 (feature `db`)** — la feature `matrix` implique `db` dans `[features]` de /Cargo.toml (`matrix = ["db", …]`) : tout build
@@ -60,7 +60,7 @@ Must:
     ré-exporter à plat `events::{MatrixEventsBridge, MatrixAudienceRule, register_matrix_kind, MATRIX_MESSAGE_KIND, MATRIX_BODY_MAX_BYTES}`. Aucune feature neuve, aucun changement de `Cargo.toml` : sans l'une des deux features
     le module n'existe pas. Le rustdoc du module ajoute au paragraphe « pas de rattrapage » que les messages reçus pendant une coupure ne deviennent jamais des événements.
   **Amendement 2026-12-12 (issues #132, #135)** : ré-exporter à plat `config::{validate_user_id, validate_room_id}`. Le `//!` dit `matrix-sdk`
-    **`0.19`** (plus de pin `0.18` ni de conflit annoncé entre `matrix-sdk` et SeaORM) et, pour `libsqlite3-sys`, le cas relevé par un hôte :
+    **`0.20`** (plus de pin `0.18` ni de conflit annoncé entre `matrix-sdk` et SeaORM) et, pour `libsqlite3-sys`, le cas relevé par un hôte :
     si la résolution choisit `0.40.0` pour une dépendance sqlite de l'hôte et que la construction échoue,
     `cargo update -p libsqlite3-sys --precise 0.38.2`. La feature `matrix` elle-même n'impose aucun épinglage.
 

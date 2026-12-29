@@ -32,7 +32,7 @@ Must:
     tableau de délégation :
     ./crypto_account.rs → `load_account`, `load_identity`, `save_pending_changes`, `load_backup_keys`,
       `load_dehydrated_device_pickle_key`, `delete_dehydrated_device_pickle_key`, `get_custom_value`,
-      `set_custom_value`, `remove_custom_value`, `try_take_leased_lock`, `next_batch_token`, `close`,
+      `set_custom_value`, `remove_custom_value`, `try_take_leased_lock`, `next_batch_token`, `delete_next_batch_token` (matrix-sdk-crypto 0.20 : efface le jeton, sans erreur s'il est absent), `close`,
       `reopen`, `get_size` (14)
     ./crypto_sessions.rs → `save_inbound_group_sessions`, `get_sessions`, `get_inbound_group_session`,
       `get_withheld_info`, `get_withheld_sessions_by_room_id`, `get_inbound_group_sessions`,

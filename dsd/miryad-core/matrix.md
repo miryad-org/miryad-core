@@ -141,7 +141,7 @@ dont la remontée de code et de spec n'est pas prête) consommera `MatrixEventHa
 
 ## Constraints
 
-- **CON-1 - MUST:** `matrix-sdk` est en `0.19` (depuis le 2026-11-18, `DEC-4`), sans la feature `sqlite`.
+- **CON-1 - MUST:** `matrix-sdk` est en `0.20` (depuis le 2026-12-29 ; `0.19` depuis le 2026-11-18, `DEC-4`), sans la feature `sqlite`. La montée vers `0.20` répond aux alertes RustSec de 0.19 (dont des messages envoyés en clair dans un salon chiffré neuf).
     - **Source:** `arch@c62a184`, « Client Matrix de bot »
     - **Rationale:** le pin en `0.18` (spike du 2026-10-06) tenait au conflit `links = "sqlite3"` entre `libsqlite3-sys` de
       `matrix-sdk-sqlite` et celui du `sqlx-sqlite` de SeaORM. **Levé** : mesuré le 2026-11-18 (essai jetable sur `matrix-sdk` 0.19.1), le
