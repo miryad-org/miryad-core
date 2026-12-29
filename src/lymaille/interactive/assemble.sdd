@@ -135,8 +135,8 @@ Scenario: une session de configuration persistée gagne l'outil
   Then un segment `Restore` s'ouvre avec `rhai_prod_inspect`
 
 Tasks:
-  [ ] 0.12.0 `InspectionHost::server_descriptors` (Scenario « inspecter un serveur MCP sans contexte »), `lymaille` 0.9.0 ; test d'abord.
-  [ ] 0.11.0 : liste de l'hôte et cibles ; après host.sdd ; tests d'abord.
+  [x] 0.12.0 `InspectionHost::server_descriptors` (Scenario « inspecter un serveur MCP sans contexte »), `lymaille` 0.9.0 ; test d'abord.
+  [x] 0.11.0 : liste de l'hôte et cibles ; après host.sdd ; tests d'abord.
   [x] Session de configuration à trois tools (2026-12-24, `lymaille` `agent-sessions#FR-1`, `AC-6bis`) : quand `kind == Config`, les définitions du segment sont `session_tool_definitions(Config)` (`rhai_pad`, `skill`, `rhai_prod_inspect`) et `InspectTool` est enregistré, sur les mêmes stores et le même `InspectionSlot` que les modules de configuration ; l'`InspectionHost` décrit les rôles MCP par un listage seul (aucun tool de serveur appelé, aucun secret dans ses erreurs). Les autres natures sont inchangées. Une session déjà persistée gagne un segment `Restore`. Tests d'abord.
   [x] Réalignement R9 (DSD `DEC-27, DEC-28`, 2026-11-03) : Après R1, R5, R6, R8 : résoudre contexte (`G_`, privé, `H_` par `resolve_context`) et rôles MCP (`resolve_mcp` puis repli) à l'assemblage ; nature et agent
     par défaut issus du type de contexte ; la session `Config` voit les liaisons de l'hôte en lecture seule, sans client MCP. Spec seule.
