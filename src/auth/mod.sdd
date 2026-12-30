@@ -518,6 +518,17 @@ Scenario: POST /auth/refresh
     callback
   And sans cookie, avec un cookie altéré ou refusé par le fournisseur : `401`, les deux cookies retirés
 
+Scenario: fournisseur injoignable au rafraîchissement
+  Given un cookie `miryad_refresh` valide et un fournisseur qui ne répond pas (`refresh` rend `AuthError::Oidc`)
+  When `POST /auth/refresh`
+  Then `502`, aucun `Set-Cookie` : la session et le cookie de rafraîchissement restent
+  And quand `refresh` rend `AuthError::InvalidSession` : `401`, les deux cookies retirés
+
+Scenario: le rafraîchissement d'un autre ne survit pas à une connexion
+  Given un navigateur qui porte un `miryad_refresh` d'un autre utilisateur
+  When un callback aboutit sans jeton de rafraîchissement, ou avec un jeton trop gros pour un cookie
+  Then la réponse retire `miryad_refresh` (`Max-Age=0`)
+
 Scenario: callback et logout avec rafraîchissement
   Given un fournisseur qui rend un jeton de rafraîchissement, puis un qui n'en rend pas
   When le callback aboutit puis l'utilisateur se déconnecte

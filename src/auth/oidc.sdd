@@ -757,4 +757,11 @@ Scenario: rafraîchir une session
 Scenario: rafraîchissement refusé
   Given un fournisseur qui refuse le jeton, puis une réponse sans `id_token`, puis un `id_token` d'un autre sujet
   When `refresh` est appelé
-  Then une erreur à chaque fois, sans jeton dans aucun texte ni trace
+  Then `AuthError::InvalidSession` à chaque fois, sans jeton dans aucun texte ni trace ; un client sans capacité de
+    rafraîchissement (corps par défaut du trait) rend la même erreur
+
+Scenario: panne au rafraîchissement
+  Given un point de jeton qui ferme la connexion, ou répond `500` avec un corps qui n'est pas une erreur OAuth, puis un
+    `id_token` signé d'une clé inconnue (`kid` absent du JWKS)
+  When `refresh` est appelé
+  Then `AuthError::Oidc` (panne, pas un refus) ; la clé inconnue arme le signal de rotation JWKS
