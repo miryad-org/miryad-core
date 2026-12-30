@@ -57,6 +57,8 @@ Exposes:
     `RmcpConnectorFactory`, `timeout`, `DEFAULT_REQUEST_TIMEOUT`, `DEFAULT_CONNECT_TIMEOUT` (`pub(crate)`, sans autre contrat que celui d'avoir été déplacés tels quels)
 
 Tasks:
+  [ ] 0.13.0 `DynConnector` transmet `call_tool_with_images` (sans quoi aucune image ne passe) et la taille d'une réponse MCP
+    est portée à 6 Mio (images de 4 Mio en base64) sur la configuration des connecteurs montés ; tests d'abord.
   [x] Tests d'abord depuis les `Scenario` (SQLite mémoire, hôte factice de ./host.sdd, connecteur espion), puis ./mcp_mount.rs : déplacement de la couture
     hors de ./interactive/assemble.rs et `mount_role` ; ./interactive/assemble.rs ne garde que la boucle et la politique (amendement ci-dessous).
     Validé 2026-11-07 (validator PASS : les 7 Scenario ont leur test au Then réel, couture déplacée à l'identique, aucun jeton ni URL tracé ; batterie complète 38/38 conforme, `specdd lint` vert, rustdoc sans nouveau warning).
@@ -152,3 +154,8 @@ Scenario: un rôle forward au jeton interactif n'a pas de source (2026-12-07)
   Given un serveur `forward` de la table, puis un serveur `static`
   When `mount_role_watched` est appelé avec un jeton interactif, puis sans jeton avec un hôte qui en émet un
   Then le premier appel sur `forward` rend `source: None` (module accordé), l'appel sur `static` rend `Some`, et l'appel sur `forward` au jeton de l'hôte rend `Some`
+
+Scenario: les images traversent le connecteur
+  Given un connecteur monté derrière `DynConnector` dont `call_tool_with_images` rend une image, puis une réponse de 3 Mio
+  When il est appelé à travers `DynConnector`
+  Then l'image est rendue, et la configuration du client accepte la réponse (`max_response_bytes` = 6 Mio)
