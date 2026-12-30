@@ -298,11 +298,11 @@ impl EventHub {
         Ok(())
     }
 
-    /// Diffuse un événement de délégation propre à miryad (`AutoTurnStarted`,
-    /// `WatcherDisarmed` — amendement du 2026-12-07 de ./hub.sdd, DSD `DEC-5` (c), (d)) aux
-    /// abonnés de `id` avec l'horodatage courant, **par le même chemin que**
-    /// [`publish_host`](Self::publish_host) (journal, curseur et relais de réplique compris).
-    /// Sans abonné, l'événement est abandonné comme tout autre ; pas d'audit.
+    /// Diffuse un événement de délégation propre à miryad (`AutoTurnStarted`, `WatcherDisarmed` —
+    /// amendement du 2026-12-07 de ./hub.sdd, DSD `DEC-5` (c), (d) ; `SubagentStarted` — tâche
+    /// 0.13.0, ./../driver/launcher.sdd) aux abonnés de `id` avec l'horodatage courant, **par le
+    /// même chemin que** [`publish_host`](Self::publish_host) (journal, curseur et relais de
+    /// réplique compris). Sans abonné, l'événement est abandonné comme tout autre ; pas d'audit.
     /// `RunInterrupted` n'y passe pas : il arrive par [`emit`](EventSink::emit) (le `RunRegistry`
     /// a le hub pour `EventSink`).
     ///
@@ -310,7 +310,8 @@ impl EventHub {
     ///
     /// [`LymailleError::InvalidDefinition`] (`MRD-LYMAILLE-004`, texte `delegation event invalid`) :
     /// toute autre variante, liste `watchers` vide ou de plus de [`DELEGATION_WATCHERS_MAX`]
-    /// entrées, ou identifiant de watcher vide — rien n'est alors diffusé.
+    /// entrées, identifiant de watcher vide, ou (tâche 0.13.0) identifiant de run, de session ou de
+    /// sous-agent vide de `SubagentStarted` — rien n'est alors diffusé.
     pub(crate) fn publish_delegation(
         &self,
         id: &SessionId,
@@ -357,7 +358,9 @@ impl EventHub {
     /// La variante est-elle un événement de délégation valide (`publish_delegation`, `Must` de
     /// ./hub.sdd, amendement du 2026-12-07) ? `AutoTurnStarted` exige une liste `watchers` non
     /// vide, d'au plus [`DELEGATION_WATCHERS_MAX`] entrées, aucune vide ; `WatcherDisarmed` exige
-    /// un identifiant non vide ; toute autre variante est refusée.
+    /// un identifiant non vide ; `SubagentStarted` (tâche 0.13.0, ./../driver/launcher.sdd) exige
+    /// un identifiant de run, de session et de sous-agent non vides ; toute autre variante est
+    /// refusée.
     fn delegation_kind_is_valid(kind: &SessionEventKind) -> bool {
         match kind {
             SessionEventKind::AutoTurnStarted { watchers } => {
@@ -366,6 +369,9 @@ impl EventHub {
                     && watchers.iter().all(|watcher| !watcher.is_empty())
             }
             SessionEventKind::WatcherDisarmed { watcher } => !watcher.is_empty(),
+            SessionEventKind::SubagentStarted { run, session, agent } => {
+                !run.is_empty() && !session.is_empty() && !agent.is_empty()
+            }
             _ => false,
         }
     }

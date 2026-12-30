@@ -406,6 +406,9 @@ mod tests {
             "alice".to_owned(),
             session_id(tag),
             scope,
+            // Hub miryad neutre : la table ne lance aucun run (la publication n'est jamais
+            // atteinte depuis ces fixtures).
+            Arc::new(crate::lymaille::interactive::hub::EventHub::new(None, 256)),
         ));
         let hub = Arc::new(EventHub::new());
         let mut declared = BTreeMap::new();

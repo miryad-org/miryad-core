@@ -1159,10 +1159,11 @@ async fn une_session_config_n_a_pas_de_pilote() {
 }
 
 /// Scenario « les sous-agents déclarés sont ceux que la définition autorise » (lot 9, G2) :
-/// `reviewer` (présent, avec schéma) est déclaré, `ghost` (absent du catalogue) ne l'est pas —
-/// un avis fixe sans nom — et l'empreinte change si le schéma de `reviewer` change. Le
-/// registre n'a pas d'accesseur public des déclarés : la preuve passe par l'empreinte (la
-/// sérialisation canonique de l'ensemble déclaré) et par l'avis.
+/// `reviewer` (présent, avec schéma) est déclaré, `ghost` (absent du catalogue) ne l'est pas — un
+/// avis **nommé** portant sa raison `definition missing` (tâche 0.13.0, cedant l'« avis sans nom »
+/// du 2026-12-07 ; écart de spec remonté) — et l'empreinte change si le schéma de `reviewer`
+/// change. Le registre n'a pas d'accesseur public des déclarés : la preuve passe par l'empreinte
+/// (la sérialisation canonique de l'ensemble déclaré) et par l'avis.
 #[cfg(feature = "workflow")]
 #[tokio::test(flavor = "multi_thread")]
 async fn les_sous_agents_declares_sont_ceux_que_la_definition_autorise() {
@@ -1202,14 +1203,15 @@ async fn les_sous_agents_declares_sont_ceux_que_la_definition_autorise() {
         serde_json::to_string(&attendu).expect("la sérialisation attendue se construit"),
         "seul `reviewer` est déclaré, avec son schéma et les corrections par défaut"
     );
+    // Tâche 0.13.0 : un écarté reçoit un avis **nommé** — le sous-agent et sa raison. `ghost` est
+    // absent du catalogue → `definition missing`. L'ancien Scenario 2026-12-07 (« un avis sans nom
+    // est rendu ») est surcedé par le Scenario 0.13.0 « un sous-agent sans schéma de sortie n'est
+    // pas annoncé » — écart de spec remonté au rapport.
     assert!(
-        assembled.notices().contains(&SOUS_AGENT_NON_DELEGABLE.to_owned()),
-        "un avis fixe sans nom est rendu : {:?}",
-        assembled.notices()
-    );
-    assert!(
-        !assembled.notices().iter().any(|notice| notice.contains("ghost")),
-        "l'avis ne nomme jamais le sous-agent absent : {:?}",
+        assembled
+            .notices()
+            .contains(&format!("{SOUS_AGENT_NON_DELEGABLE}: ghost (definition missing)")),
+        "l'avis nommé porte `ghost` et sa raison `definition missing` : {:?}",
         assembled.notices()
     );
 
@@ -1235,6 +1237,115 @@ async fn les_sous_agents_declares_sont_ceux_que_la_definition_autorise() {
         pilote_neuf.fingerprint, empreinte_avant,
         "l'empreinte change si le schéma de `reviewer` change"
     );
+}
+
+/// Scenario « un sous-agent sans schéma de sortie n'est pas annoncé » (0.13.0, `./assemble.sdd`) :
+/// `bon` (définition, schéma, toolsets disponibles) est déclaré ; `sans_schema` (définition sans
+/// schéma de sortie), `hors_toolsets` (toolsets non disponibles ici) et `fantome` (aucune
+/// définition) sont écartés, chacun avec **un avis nommé** portant sa raison (`no output schema`,
+/// `toolsets not available here`, `definition missing`). Le `Given` du Scenario nomme trois
+/// candidats mais son `Then` rend les trois raisons : le quatrième candidat (`fantome`) couvre la
+/// raison `definition missing`, sinon le `Then` n'est pas vérifiable. La preuve de l'ensemble
+/// déclaré passe par l'empreinte (le registre n'a pas d'accesseur public des déclarés) et par
+/// `delegate::agents()`, qui ne rend que `bon`.
+#[cfg(feature = "workflow")]
+#[tokio::test(flavor = "multi_thread")]
+async fn un_sous_agent_sans_schema_de_sortie_n_est_pas_annonce() {
+    let db = db_test().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    put_active_toolset(&db, &toolset("G_ping", "1.0.0", None), None).await;
+    put_active_toolset(&db, &toolset_delegation_noms(), None).await;
+    inserer_contexte(&db, alice.user_id, "moncontexte", &["G_ping", "G_dl"], &[]).await;
+    put_agent(
+        &db,
+        &alice,
+        &agent_deleguant("dev", &["bon", "sans_schema", "hors_toolsets", "fantome"]),
+    )
+    .await;
+    put_agent(
+        &db,
+        &alice,
+        &sous_agent_avec_schema("bon", json!({"type": "object"})),
+    )
+    .await;
+    // `sans_schema` : définition présente, aucun schéma de sortie (même fixture que
+    // `un_sous_agent_sans_schema_ne_remplit_pas_le_registre_fige`).
+    put_agent(
+        &db,
+        &alice,
+        &AgentDefinition::new("sans_schema".to_owned(), AgentKind::Sub, "le prompt".to_owned()),
+    )
+    .await;
+    // `hors_toolsets` : définition présente, restreinte à un toolset que le contexte de la
+    // session ne porte pas. `fantome` : aucune définition au catalogue.
+    put_agent(&db, &alice, &agent_sous_agent("hors_toolsets", &["G_inconnu"])).await;
+    let table = table_pilotes().await;
+    let mut deps = deps_with(
+        db.clone(),
+        Arc::new(ScriptedProvider::new(Vec::new())),
+        SpyFactory::new(),
+    );
+    deps.delegation = Some(Arc::clone(&table));
+    let session = SessionId::new("s-0130-sans-schema").expect("identifiant de session de test");
+    inserer_session(&deps, &alice, &session, "moncontexte", SessionKind::Work).await;
+
+    let assembled = assemble_session(&deps, &alice, SessionKind::Work, "dev", &session, None, None)
+        .await
+        .expect("la session Work s'assemble");
+    let pilote = assembled.delegation.as_ref().expect("le pilote est construit");
+    let mut attendu = BTreeMap::new();
+    attendu.insert(
+        "bon".to_owned(),
+        (json!({"type": "object"}), ::lymaille::DEFAULT_CORRECTIONS),
+    );
+    assert_eq!(
+        pilote.fingerprint,
+        serde_json::to_string(&attendu).expect("la sérialisation attendue se construit"),
+        "seul `bon` est déclaré"
+    );
+    // Ligne Then du Scenario : `delegate::agents()` ne rend que `bon` — le montage du module
+    // `delegate` porte les candidats réellement déclarés au registre du pilote (les clés de la
+    // map sérialisée dans l'empreinte), pas la liste brute des candidats.
+    let nb = lancer_script(&assembled, "G_dl::nb()").await;
+    assert!(
+        matches!(nb.status(), RunStatus::Ok),
+        "`delegate` répond via le toolset : {:?}",
+        nb.status()
+    );
+    assert_eq!(
+        nb.text().trim(),
+        "1",
+        "`agents()` ne rend qu'un seul nom : {}",
+        nb.text()
+    );
+    let nom = lancer_script(&assembled, "G_dl::nom(0)").await;
+    assert_eq!(
+        nom.text().trim(),
+        "bon",
+        "`agents()` ne rend que `bon`, pas les candidats écartés : {}",
+        nom.text()
+    );
+    // Un avis par écarté nomme le sous-agent et sa raison — aucun avis fixe sans nom, aucun avis
+    // pour le déclaré. Seuls les avis « sub-agent not delegable » sont comptés : la fixture
+    // persiste la session et la reprise ajoute ses propres avis de provenance.
+    let avis: Vec<&String> = assembled
+        .notices()
+        .iter()
+        .filter(|notice| notice.starts_with(SOUS_AGENT_NON_DELEGABLE))
+        .collect();
+    assert_eq!(avis.len(), 3, "un avis par écarté, aucun autre : {avis:?}");
+    for (nom, raison) in [
+        ("sans_schema", "no output schema"),
+        ("hors_toolsets", "toolsets not available here"),
+        ("fantome", "definition missing"),
+    ] {
+        assert!(
+            avis.iter()
+                .any(|notice| notice.contains(nom) && notice.contains(raison)),
+            "un avis nommé porte `{nom}` et sa raison `{raison}` : {avis:?}"
+        );
+    }
 }
 
 // ── Amendement 0.11.0 : liste et cibles de délégation réglées par l'hôte ──────────────
@@ -1435,7 +1546,8 @@ async fn la_liste_de_lhote_remplace_celle_de_la_definition() {
 }
 
 /// Amendement 0.11.0 : un nom de la liste de l'hôte illisible pour l'appelant (définition
-/// absente) n'est pas déclaré — l'avis fixe sans nom est inchangé, l'ensemble déclaré reste vide.
+/// absente) n'est pas déclaré — un avis **nommé** portant sa raison `definition missing` (tâche
+/// 0.13.0, cedant l'« avis fixe sans nom » ; écart de spec remonté), l'ensemble déclaré reste vide.
 #[cfg(feature = "workflow")]
 #[tokio::test(flavor = "multi_thread")]
 async fn un_nom_de_la_liste_de_lhote_illisible_n_est_pas_declare() {
@@ -1468,17 +1580,14 @@ async fn un_nom_de_la_liste_de_lhote_illisible_n_est_pas_declare() {
         serde_json::to_string(&vide).expect("la sérialisation attendue se construit"),
         "le nom illisible n'est pas déclaré : l'ensemble déclaré reste vide"
     );
+    // Tâche 0.13.0 : l'écarté reçoit un avis **nommé** — le sous-agent et sa raison. `fantome` n'a
+    // aucune définition → `definition missing`. (L'ancien amendement 0.11.0 disait « l'avis fixe
+    // sans nom est inchangé » ; le Scenario 0.13.0 l'a cedé — écart de spec remonté.)
     assert!(
-        assembled.notices().contains(&SOUS_AGENT_NON_DELEGABLE.to_owned()),
-        "l'avis fixe inchangé est rendu : {:?}",
-        assembled.notices()
-    );
-    assert!(
-        !assembled
-            .notices()
-            .iter()
-            .any(|notice| notice.contains("fantome")),
-        "l'avis ne nomme jamais le sous-agent illisible : {:?}",
+        assembled.notices().contains(&format!(
+            "{SOUS_AGENT_NON_DELEGABLE}: fantome (definition missing)"
+        )),
+        "l'avis nommé porte `fantome` et sa raison `definition missing` : {:?}",
         assembled.notices()
     );
 }

@@ -26,6 +26,8 @@ use ::lymaille::{
     ToolsetContext,
 };
 
+use crate::lymaille::interactive::event::SessionEventKind;
+use crate::lymaille::interactive::hub::EventHub;
 use crate::workflow::subagent_step::{DelegatedRun, SubagentStep};
 
 /// Portée de tour (`./launcher.sdd`) : le contexte de toolsets de la session, le jeton
@@ -138,6 +140,11 @@ pub(crate) struct SessionSubagentLauncher {
     subject: String,
     parent: SessionId,
     scope: LauncherScope,
+    /// Le hub miryad de la session mère (tâche 0.13.0) : il publie `SubagentStarted` au
+    /// lancement d'un run, **après** les contrôles de portée et de cible, **avant** que le run ne
+    /// soit mené (`Scenario` « un lancement publie son démarrage et sa session se relit »). Jamais
+    /// rendu par le `Debug`.
+    hub: Arc<EventHub>,
 }
 
 impl fmt::Debug for SessionSubagentLauncher {
@@ -147,19 +154,21 @@ impl fmt::Debug for SessionSubagentLauncher {
 }
 
 impl SessionSubagentLauncher {
-    /// Construit le lanceur sur le step, le sujet de la session, la session parente et la portée de
-    /// tour partagée avec l'assemblage.
+    /// Construit le lanceur sur le step, le sujet de la session, la session parente, la portée de
+    /// tour partagée avec l'assemblage et le hub miryad de la session parente (tâche 0.13.0).
     pub(crate) fn new(
         step: Arc<SubagentStep>,
         subject: String,
         parent: SessionId,
         scope: LauncherScope,
+        hub: Arc<EventHub>,
     ) -> Self {
         Self {
             step,
             subject,
             parent,
             scope,
+            hub,
         }
     }
 }
@@ -171,6 +180,15 @@ impl SessionSubagentLauncher {
 /// (un subscriber installerait un test global susceptible de bloquer la suite).
 fn warn_launch_failed() {
     tracing::warn!("delegated sub-agent launch failed");
+}
+
+/// Trace fixe de l'échec de publication du `SubagentStarted` sur le hub miryad (tâche 0.13.0,
+/// `./launcher.sdd`) : l'échec de publication ne fait **pas** échouer le lancement — le run est
+/// mené quand même. Message fixe, sans champ — jamais le sujet, le jeton, le nom du sous-agent,
+/// l'identifiant du run, la session ni le texte de l'erreur. Fonction à part pour que les Scenario
+/// en prouvent le contenu sans capture de trace.
+fn warn_subagent_start_publication_failed() {
+    tracing::warn!("subagent start publication failed");
 }
 
 impl SubagentLauncher for SessionSubagentLauncher {
@@ -197,6 +215,26 @@ impl SubagentLauncher for SessionSubagentLauncher {
                 }
             }
         };
+        // Tâche 0.13.0 (`./launcher.sdd`, `Scenario` « un lancement publie son démarrage et sa
+        // session se relit ») : le démarrage du run est publié sur le hub miryad de la session
+        // mère — **après** les contrôles de portée et de cible (sans portée ou cible inconnue, rien
+        // n'est publié), **avant** que le run ne soit mené (donc avant tout `run_ended`). Des
+        // identifiants seulement, jamais la tâche confiée ni son résultat (`CON-4`). Un échec de
+        // publication ne fait **pas** échouer le lancement : trace fixe, le run continue.
+        if self
+            .hub
+            .publish_delegation(
+                &self.parent,
+                SessionEventKind::SubagentStarted {
+                    run: request.run().as_str().to_owned(),
+                    session: request.session().as_str().to_owned(),
+                    agent: request.subagent().to_owned(),
+                },
+            )
+            .is_err()
+        {
+            warn_subagent_start_publication_failed();
+        }
         // Identifiant de session du run (`./launcher.sdd`, `Must`, amendement du 2026-12-08) :
         // **celui de la requête**, tel quel — neuf comme reprise. Le registre en dérive tout
         // (`<parent de registre>-run-N`) sur un parent unique par pilote
@@ -258,16 +296,19 @@ mod tests {
     use vynil_core::Semver;
 
     use ::lymaille::ProfileStore as _;
+    use ::lymaille::SessionStore as _;
     use ::lymaille::{
-        AgentDefinition, AgentKind, AgentStore as _, CancelHandle, ContextLevel, EventHub, InferenceError,
-        InferenceFragment, InferenceRequest, InferenceResponse, Message, ModelProfile, NullSink, Provider,
-        ProviderLevel, ProviderStore as _, RHAI_PAD_TOOL, RunRegistry, ScriptedProvider, SubagentStatus,
-        SystemClock, ToolCall, Toolset,
+        AgentDefinition, AgentKind, AgentStore as _, CancelHandle, ContextLevel, EventHub, EventSink,
+        InferenceError, InferenceFragment, InferenceRequest, InferenceResponse, Message, ModelProfile,
+        NullSink, Provider, ProviderLevel, ProviderStore as _, RHAI_PAD_TOOL, RunRegistry, ScriptedProvider,
+        SubagentStatus, SystemClock, ToolCall, Toolset,
     };
 
     use super::*;
 
     use crate::lymaille::error::LymailleError;
+    use crate::lymaille::interactive::event::SessionEventKind;
+    use crate::lymaille::interactive::event::SessionOutcome;
     use crate::lymaille::resource_module::ResourceRegistry;
     use crate::lymaille::secret::SecretResolver;
     use crate::lymaille::store::LymailleStores;
@@ -618,6 +659,12 @@ mod tests {
         }
     }
 
+    /// Hub miryad neutre des tests qui ne publient rien (la publication est le Sujet du
+    /// Scenario « un lancement publie son démarrage et sa session se relit », seul abonné).
+    fn hub_miryad() -> Arc<crate::lymaille::interactive::hub::EventHub> {
+        Arc::new(crate::lymaille::interactive::hub::EventHub::new(None, 256))
+    }
+
     /// Identifiants de session persistés d'un sujet (`miryad_lymaille_sessions`).
     async fn sessions_de_sujet(db: &DatabaseConnection, subject: &str) -> Vec<String> {
         let mut select = sea_orm::sea_query::Query::select();
@@ -654,6 +701,7 @@ mod tests {
             "alice".to_owned(),
             parent("sans-portee"),
             scope,
+            hub_miryad(),
         ));
         let registry = registry(Arc::clone(&launcher), "sans-portee");
         let handle = registry
@@ -693,6 +741,7 @@ mod tests {
             "alice".to_owned(),
             parent("droits"),
             scope,
+            hub_miryad(),
         ));
         let registry = registry(Arc::clone(&launcher), "droits");
         let handle = registry
@@ -745,6 +794,7 @@ mod tests {
             "alice".to_owned(),
             parent("reserve"),
             scope,
+            hub_miryad(),
         ));
         let registry = registry(Arc::clone(&launcher), "reserve");
         let handle = registry
@@ -782,6 +832,7 @@ mod tests {
             "alice".to_owned(),
             parent("annulation"),
             scope,
+            hub_miryad(),
         ));
         let registry = registry(Arc::clone(&launcher), "annulation");
         let handle = registry
@@ -843,6 +894,7 @@ mod tests {
             parent("jeton"),
             // Un clone de la portée : le test et le lanceur partagent la même portée.
             scope.clone(),
+            hub_miryad(),
         ));
         let registry = registry(Arc::clone(&launcher), "jeton");
         // Run 1 : lancé portée posée — il garde sa copie du jeton.
@@ -902,8 +954,13 @@ mod tests {
         let rendu_tour = format!("{:?}", tour.clone());
         let scope = LauncherScope::default();
         scope.set(tour);
-        let lanceur =
-            SessionSubagentLauncher::new(Arc::new(step), "alice".to_owned(), parent("debug"), scope.clone());
+        let lanceur = SessionSubagentLauncher::new(
+            Arc::new(step),
+            "alice".to_owned(),
+            parent("debug"),
+            scope.clone(),
+            hub_miryad(),
+        );
         let rendu = format!("{lanceur:?} {scope:?} {rendu_tour}");
         assert!(
             !rendu.contains("s3cr3t-token"),
@@ -946,6 +1003,7 @@ mod tests {
             "alice".to_owned(),
             parent_id.clone(),
             scope,
+            hub_miryad(),
         ));
         let registre = registry(Arc::clone(&lanceur), "requete-identifiant-x");
         let handle = registre
@@ -995,6 +1053,7 @@ mod tests {
             "alice".to_owned(),
             parent("autorise-sans-portee"),
             LauncherScope::default(),
+            hub_miryad(),
         );
         assert!(
             matches!(
@@ -1023,6 +1082,7 @@ mod tests {
             "alice".to_owned(),
             parent("autorise-portee"),
             scope.clone(),
+            hub_miryad(),
         );
         let mut cibles = BTreeMap::new();
         cibles.insert("dev".to_owned(), contexte_marque("H_b"));
@@ -1065,6 +1125,7 @@ mod tests {
             "alice".to_owned(),
             parent("cible-designee"),
             scope,
+            hub_miryad(),
         ));
         let registre = registry(Arc::clone(&lanceur), "cible-designee");
         // La cible `dev` est autorisée (portée posée) : le run démarre sur le contexte de la cible.
@@ -1123,6 +1184,7 @@ mod tests {
             "alice".to_owned(),
             parent("cible-volatil"),
             scope.clone(),
+            hub_miryad(),
         ));
         let registre = registry(Arc::clone(&lanceur), "cible-volatil");
         let handle = registre
@@ -1142,6 +1204,208 @@ mod tests {
         assert!(
             provider.requests().is_empty(),
             "jamais le contexte de la session : aucune requête au fournisseur"
+        );
+    }
+
+    // Scenario: un lancement publie son démarrage et sa session se relit (0.13.0)
+
+    /// Adaptateur du test (même motif que `RestaurateurDeSession` de
+    /// ./../interactive/assemble.rs) : le `Reporter` de `lymaille` signe chaque événement qu'il
+    /// publie avec son parent de registre — l'identifiant du pilote, pas celui de la session
+    /// cliente. L'adaptateur remet l'identifiant de la session mère sur chaque événement avant
+    /// de le donner au hub miryad : aucun abonné ne voit le parent de registre comme session.
+    struct RelaisVersSessionMere {
+        /// La session cliente — la session à laquelle les abonnés s'attendent.
+        session: SessionId,
+        /// Le hub miryad, `EventSink` réel de la session.
+        hub: Arc<crate::lymaille::interactive::hub::EventHub>,
+    }
+
+    impl EventSink for RelaisVersSessionMere {
+        fn emit(&self, mut event: ::lymaille::Event) {
+            event.session = self.session.clone();
+            self.hub.emit(event);
+        }
+    }
+
+    /// Hub miryad de la session mère, journal compris (la rejeu se prouve sur la base) — horloge
+    /// réelle : la base de test est connectée (même leçon que les tests du hub).
+    fn hub_avec_journal(db: &DatabaseConnection) -> Arc<crate::lymaille::interactive::hub::EventHub> {
+        Arc::new(
+            crate::lymaille::interactive::hub::EventHub::new(None, 256).with_log(
+                crate::lymaille::store::SeaEventLog::new(db.clone()),
+                crate::lymaille::interactive::hub::LogConfig {
+                    flush_interval: Duration::from_millis(10),
+                    ..crate::lymaille::interactive::hub::LogConfig::default()
+                },
+            ),
+        )
+    }
+
+    /// Registre construit sur un parent distinct (`<parent>-x`) : comme en production, les
+    /// événements du registre portent le parent de registre — l'adaptateur `RelaisVersSessionMere`
+    /// remet l'identifiant de la session mère sur chaque événement avant le hub miryad.
+    fn registre_relaye(
+        lanceur: Arc<SessionSubagentLauncher>,
+        hub: &Arc<crate::lymaille::interactive::hub::EventHub>,
+        parent_id: &SessionId,
+    ) -> Arc<RunRegistry<SessionSubagentLauncher>> {
+        let mut declares = BTreeMap::new();
+        declares.insert("G_sub".to_owned(), (verdict_schema(), 0));
+        Arc::new(
+            RunRegistry::new(
+                lanceur,
+                declares,
+                Arc::new(RelaisVersSessionMere {
+                    session: parent_id.clone(),
+                    hub: Arc::clone(hub),
+                }) as Arc<dyn EventSink>,
+                Arc::new(SystemClock::new()),
+                Arc::new(EventHub::new()),
+                SessionId::new(format!("{parent_id}-x")).expect("un texte non vide fait un identifiant"),
+            )
+            .expect("le registre se construit sur un schéma valide"),
+        )
+    }
+
+    /// La relecture rejoue les événements du run dans l'ordre, curseurs compris (la diffusion en
+    /// direct n'a lieu qu'après la persistance — les deux événements ont été reçus en direct,
+    /// donc rejouables).
+    async fn rejeu_session_mere(
+        hub: &Arc<crate::lymaille::interactive::hub::EventHub>,
+        parent_id: &SessionId,
+        session_du_run: &str,
+    ) {
+        let mut reprise = hub
+            .subscribe_from("alice", parent_id, Some(0))
+            .await
+            .expect("la reprise depuis l'origine réussit");
+        for attendu in [
+            SessionEventKind::SubagentStarted {
+                run: "run-1".to_owned(),
+                session: session_du_run.to_owned(),
+                agent: "G_sub".to_owned(),
+            },
+            SessionEventKind::RunEnded {
+                run: "run-1".to_owned(),
+                outcome: SessionOutcome::Valid,
+            },
+        ] {
+            let (curseur, rejoue) = tokio::time::timeout(Duration::from_secs(10), reprise.recv_cursor())
+                .await
+                .expect("la rejeu arrive dans l'échéance")
+                .expect("la reprise reçoit");
+            assert!(curseur.is_some(), "l'événement rejoué porte son curseur");
+            assert_eq!(
+                rejoue.kind, attendu,
+                "la relecture rejoue les événements du run dans l'ordre"
+            );
+        }
+    }
+
+    /// Scenario « un lancement publie son démarrage et sa session se relit » (0.13.0,
+    /// `./launcher.sdd`) : les abonnés de la session mère reçoivent `subagent_started` (run,
+    /// session du run, sous-agent) **avant** `run_ended` du même run, et l'événement est rejoué à
+    /// la relecture de la session mère comme les autres ; la session du run se relit par le
+    /// propriétaire (la tâche est son premier message — historique HTTP) et par personne d'autre
+    /// (le store est indexé par `(subject, session_id)`).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn un_lancement_publie_son_demarrage_et_sa_session_se_relit() {
+        let db = test_db().await;
+        user(&db, "alice", false).await;
+        user(&db, "root", true).await;
+        wire_catalog(&db).await;
+        put_catalog_agent(&db, &sub_agent("G_sub", "tu rends un verdict")).await;
+        let provider = Arc::new(ScriptedProvider::new(vec![Ok(pad_call(SUBMIT_OK))]));
+        let step = build_step(db.clone(), Arc::new(ScriptFactory(Arc::clone(&provider))), None);
+        // Hub miryad de la session mère, journal compris (la rejeu se prouve sur la base).
+        let hub = hub_avec_journal(&db);
+        let scope = LauncherScope::default();
+        scope.set(tour_sans_jeton());
+        let parent_id = parent("lancement-publie");
+        let lanceur = Arc::new(SessionSubagentLauncher::new(
+            Arc::new(step),
+            "alice".to_owned(),
+            parent_id.clone(),
+            scope,
+            Arc::clone(&hub),
+        ));
+        // Registre construit sur un parent distinct (`<parent>-x`) : comme en production, les
+        // événements du registre portent le parent de registre — l'adaptateur remet la session
+        // mère avant le hub miryad.
+        let registre = registre_relaye(Arc::clone(&lanceur), &hub, &parent_id);
+        let mut abonné = hub.subscribe("alice", &parent_id);
+        let handle = registre
+            .start("G_sub", "inspecter la tâche", &CancelHandle::new(), None)
+            .expect("le run démarre");
+        let outcome = registre.wait(handle.run()).await.expect("le run se conclut");
+        assert!(
+            matches!(outcome.status(), SubagentStatus::Valid),
+            "le run se mène à son terme : {outcome:?}"
+        );
+        // Les abonnés de la session mère reçoivent `subagent_started` avant `run_ended` du même
+        // run — le journal les diffuse dans l'ordre de publication (le démarrage est publié avant
+        // que le run ne soit mené, la fin émise à sa conclusion).
+        let session_du_run = format!("{parent_id}-x-run-1");
+        let mut recus = Vec::new();
+        for _ in 0..2 {
+            let event = tokio::time::timeout(Duration::from_secs(10), abonné.recv())
+                .await
+                .expect("les deux événements arrivent dans l'échéance")
+                .expect("l'abonné reçoit");
+            assert_eq!(
+                event.session,
+                parent_id.as_str(),
+                "l'événement porte la session mère, pas le parent de registre"
+            );
+            recus.push(event.kind);
+        }
+        match &recus[0] {
+            SessionEventKind::SubagentStarted { run, session, agent } => {
+                assert_eq!(run, "run-1", "le démarrage porte l'identifiant du run");
+                assert_eq!(
+                    session,
+                    session_du_run.as_str(),
+                    "le démarrage porte la session du run, pas celle de la mère"
+                );
+                assert_eq!(agent, "G_sub", "le démarrage porte le sous-agent lancé");
+            }
+            autre => panic!("`subagent_started` précède `run_ended` du même run, obtenu : {autre:?}"),
+        }
+        match &recus[1] {
+            SessionEventKind::RunEnded { run, .. } => {
+                assert_eq!(run.as_str(), "run-1", "`run_ended` porte le même run");
+            }
+            autre => panic!("le run se termine par `run_ended`, obtenu : {autre:?}"),
+        }
+        // L'événement est rejoué à la relecture de la session mère comme les autres : les deux
+        // événements du run, dans l'ordre, curseurs compris (la diffusion en direct n'a lieu qu'
+        // après la persistance — les deux ont été reçus, donc rejouables).
+        rejeu_session_mere(&hub, &parent_id, &session_du_run).await;
+        // La session du run se relit par le propriétaire : la tâche est son premier message
+        // (historique HTTP), et par personne d'autre — le store est indexé par sujet.
+        let identifiant = SessionId::new(&session_du_run).expect("un texte non vide fait un identifiant");
+        let etat = LymailleStores::new(db.clone(), "alice".to_owned())
+            .sessions()
+            .load(&identifiant)
+            .await
+            .expect("la lecture du store réussit")
+            .expect("la session du run se relit par son propriétaire");
+        match etat.history().messages().first() {
+            Some(Message::User { content, .. }) => assert_eq!(
+                content, "inspecter la tâche",
+                "la tâche est le premier message de la session du run"
+            ),
+            autre => panic!("le premier message de la session du run est la tâche : {autre:?}"),
+        }
+        assert!(
+            LymailleStores::new(db, "bob".to_owned())
+                .sessions()
+                .load(&identifiant)
+                .await
+                .expect("la lecture du store réussit")
+                .is_none(),
+            "la session du run est invisible pour un autre sujet"
         );
     }
 }

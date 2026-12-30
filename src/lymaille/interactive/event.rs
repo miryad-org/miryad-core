@@ -240,6 +240,19 @@ pub enum SessionEventKind {
         /// Identifiant du watcher désarmé par le plafond horaire.
         watcher: String,
     },
+    /// Un sous-agent a été lancé par un tour (tâche 0.13.0, ./../driver/launcher.sdd,
+    /// `Scenario` « un lancement publie son démarrage et sa session se relit ») : **propre à
+    /// miryad**, aucune conversion `From<&Event>` ne la produit, seul le lanceur la publie
+    /// (./hub.sdd, `publish_delegation`). Des identifiants seulement — jamais la tâche confiée ni
+    /// son résultat (`CON-4`).
+    SubagentStarted {
+        /// Identifiant du run lancé.
+        run: String,
+        /// Identifiant de la session du sous-agent (dérivée par le registre).
+        session: String,
+        /// Nom du sous-agent lancé.
+        agent: String,
+    },
     /// Un fragment du texte de raisonnement d'un tour (`EventKind::ReasoningDelta`,
     /// `lymaille` 0.7.3, `agent-sessions/session#FR-21`) : il suit les fragments de texte dans
     /// l'ordre d'émission ; le texte est déjà masqué avant troncature et plafonné par le profil
@@ -1263,6 +1276,66 @@ pub(crate) mod tests {
                     SessionEventKind::AutoTurnStarted { .. } | SessionEventKind::WatcherDisarmed { .. }
                 ),
                 "aucune conversion `From<&Event>` ne produit une variante du gestionnaire : {:?}",
+                converted.kind
+            );
+        }
+    }
+
+    /// Tâche 0.13.0 (`./event.sdd`, Scenario « le démarrage d'un sous-agent est un événement ») :
+    /// `SubagentStarted` se sérialise sous `"type":"subagent_started"` avec les seules clés
+    /// `run`, `session` et `agent` — des identifiants, jamais la tâche ni le résultat (`CON-4`) ;
+    /// l'aller-retour serde est identique, et **aucune conversion `From<&Event>` ne la produit** :
+    /// le lanceur la publie seul (./../driver/launcher.sdd, `publish_delegation`), comme
+    /// `AutoTurnStarted` et `WatcherDisarmed`.
+    #[test]
+    fn le_demarrage_d_un_sous_agent_est_un_evenement() {
+        let started = SessionEvent {
+            session: "s1".to_owned(),
+            at: "2026-12-30T00:00:00.000Z".to_owned(),
+            kind: SessionEventKind::SubagentStarted {
+                run: "run-1".to_owned(),
+                session: "s1-x-run-1".to_owned(),
+                agent: "sub_validation".to_owned(),
+            },
+        };
+        let value = serde_json::to_value(&started).expect("un miroir sérialise");
+        assert_eq!(
+            value["kind"],
+            json!({"type": "subagent_started", "run": "run-1", "session": "s1-x-run-1", "agent": "sub_validation"})
+        );
+        let kind = value["kind"].as_object().expect("kind est un objet");
+        let mut keys: Vec<&str> = kind.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec!["agent", "run", "session", "type"],
+            "seulement les identifiants du run, de sa session et de l'agent : {value}"
+        );
+        for forbidden in ["task", "result"] {
+            assert!(
+                !kind.contains_key(forbidden),
+                "aucune clé `{forbidden}` — ni tâche ni résultat (`CON-4`) : {value}"
+            );
+        }
+        let text = serde_json::to_string(&started).expect("un miroir sérialise");
+        let back: SessionEvent = serde_json::from_str(&text).expect("un miroir sérialisé se désérialise");
+        assert_eq!(back, started, "l'aller-retour serde est identique");
+        let upstream_kinds = vec![
+            EventKind::RunInterrupted {
+                run: RunId::new("run-1").expect("un texte non vide fait un identifiant de run"),
+                session: session("s1-x-run-1"),
+            },
+            EventKind::RunEnded {
+                run: RunId::new("run-1").expect("un texte non vide fait un identifiant de run"),
+                outcome: Outcome::Valid,
+            },
+            EventKind::TurnStarted { turn: TurnId::new(1) },
+        ];
+        for upstream in upstream_kinds {
+            let converted = SessionEvent::from(&event("s1", upstream));
+            assert!(
+                !matches!(converted.kind, SessionEventKind::SubagentStarted { .. }),
+                "aucune conversion `From<&Event>` ne produit `SubagentStarted` : {:?}",
                 converted.kind
             );
         }
@@ -2494,6 +2567,28 @@ pub(crate) mod tests {
         assert!(
             kinds.contains("inspection?: boolean"),
             "la marque d'inspection est typée en booléen optionnel : {kinds}"
+        );
+        std::fs::remove_dir_all(&dir).expect("le répertoire de test se nettoie");
+    }
+
+    /// Tâche 0.13.0 (`./event.sdd`, Scenario « le démarrage d'un sous-agent est un événement ») :
+    /// `SessionEventKind.ts` porte `subagent_started` avec ses trois identifiants ; la liste
+    /// rendue d'`export_typescript` ne compte aucun fichier de plus (`EXPECTED_EXPORTS`
+    /// inchangée : la variante vit dans l'enum déjà exporté).
+    #[test]
+    fn lexport_type_couvre_le_demarrage_d_un_sous_agent() {
+        let dir = scratch_dir("export-subagent-started");
+        let written = export_typescript(&dir).expect("l'export réussit dans un répertoire créé");
+        let expected: Vec<std::path::PathBuf> = EXPECTED_EXPORTS.iter().map(|name| dir.join(name)).collect();
+        assert_eq!(
+            written, expected,
+            "la liste rendue n'a aucun fichier de plus que la liste attendue"
+        );
+        let kinds =
+            std::fs::read_to_string(dir.join("SessionEventKind.ts")).expect("SessionEventKind.ts est écrit");
+        assert!(
+            kinds.contains("\"type\": \"subagent_started\""),
+            "la variante `subagent_started` figure dans l'export : {kinds}"
         );
         std::fs::remove_dir_all(&dir).expect("le répertoire de test se nettoie");
     }
