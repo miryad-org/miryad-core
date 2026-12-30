@@ -91,6 +91,7 @@ use ::lymaille::Toolset;
 use ::lymaille::ToolsetContext;
 use ::lymaille::ToolsetStore as _;
 use ::lymaille::TurnConfig;
+use ::lymaille::TurnImageCollector;
 use ::lymaille::TurnLock;
 use ::lymaille::TurnOutput;
 use ::lymaille::TurnPermit;
@@ -793,6 +794,10 @@ async fn assemble_with(
         &delegation_candidats,
     )
     .await?;
+    // Tâche 0.13.0 (`./assemble.sdd`, images des outils) : un collecteur d'images par session
+    // assemblée — le même est donné à la `TurnConfig` et au `McpEnv` de chaque rôle MCP monté,
+    // pour que les images rendues par un tool atteignent le modèle du tour suivant.
+    let image_collector = Arc::new(TurnImageCollector::new());
     // Étapes 4 bis, 4 ter et 5 (jusqu'au montage des rôles) : droit sur les dépendances, registre
     // brut des capacités, modules MCP — aucune capacité n'est présentée telle quelle, seul
     // `assemble` produit la `Presentation`.
@@ -806,6 +811,7 @@ async fn assemble_with(
         token.as_ref(),
         reserved,
         origin,
+        &image_collector,
         #[cfg(feature = "workflow")]
         delegation_modules,
     )
@@ -886,6 +892,9 @@ async fn assemble_with(
     // **chaque** session assemblée — sans lui, un tour soumis avec une image est refusé avant tout
     // (`StoreUnavailable`). Les octets vivent sur la base de l'hôte (`./images.rs`).
     let turn_config = turn_config.with_image_store(Arc::new(SeaImageStore::new(deps.db.clone())));
+    // Tâche 0.13.0 (`./assemble.sdd`) : le même collecteur que celui des `McpEnv` des rôles montés
+    // — le tour le draine après les résultats d'une itération et range les images par le port.
+    let turn_config = turn_config.with_image_collector(Arc::clone(&image_collector));
     // Bail partagé (`./assemble.sdd`, amendement #81 lot 1) : sous `Some(lost)`, le coureur
     // voit la perte du bail porté par le permis du gestionnaire sans reprendre de verrou ;
     // sous `None`, la porte par défaut de `lymaille` est conservée, rien ne change.
@@ -1388,6 +1397,7 @@ async fn mount_mcp_roles(
     token: Option<&Zeroizing<String>>,
     registry_names: &[&str],
     origin: TurnOrigin,
+    images: &Arc<TurnImageCollector>,
 ) -> Result<
     (
         Vec<(String, rhai::Module)>,
@@ -1417,7 +1427,10 @@ async fn mount_mcp_roles(
             Arc::clone(&deps.clock),
             session.clone(),
             McpRetryPolicy::default(),
-        );
+        )
+        // Tâche 0.13.0 (`./assemble.sdd`) : le collecteur de la session assemblée — les images
+        // rendues par un tool de ce rôle sont déposées ici à chaque appel qui se complète.
+        .with_image_collector(Arc::clone(images));
         match mount_role_watched(
             &mounts,
             caller,
@@ -1481,8 +1494,9 @@ async fn mount_mcp_roles(
 /// Les avis rendus : les noms hors liste de la restriction (`Selection::ignored()`), puis les
 /// rôles optionnels omis.
 // Spec `assemble.sdd` (tâche migration `lymaille` 0.4.0, DEC-32 ; amendement du 2026-12-07 (g)) :
-// les dix paramètres portent la même séparation d'étapes que `mount_mcp_roles` (garde de
-// collision, `taken`) ; l'origine du tour atteint la politique des rôles.
+// les paramètres portent la même séparation d'étapes que `mount_mcp_roles` (garde de
+// collision, `taken`) ; l'origine du tour atteint la politique des rôles ; le collecteur d'images
+// de la session (tâche 0.13.0) atteint le `McpEnv` de chaque rôle monté.
 #[allow(clippy::too_many_arguments)]
 async fn gather_capabilities(
     deps: &AssembleDeps,
@@ -1494,6 +1508,7 @@ async fn gather_capabilities(
     token: Option<&Zeroizing<String>>,
     reserved: &[&str],
     origin: TurnOrigin,
+    images: &Arc<TurnImageCollector>,
     #[cfg(feature = "workflow")] delegation_modules: Vec<(String, rhai::Module)>,
 ) -> Result<(Capabilities, Vec<Arc<dyn NotificationSource>>, Vec<String>), AssembleError> {
     let mut base: Vec<&str> = reserved.to_vec();
@@ -1566,6 +1581,7 @@ async fn gather_capabilities(
         token,
         &registry_names,
         origin,
+        images,
     )
     .await
     .map_err(|error| au_pas(AssembleStep::McpFailed, error))?;

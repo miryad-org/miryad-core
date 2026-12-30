@@ -10436,6 +10436,182 @@ async fn une_session_avec_un_profil_vision_accepte_une_image_valide() {
     );
 }
 
+/// Fabrique MCP des images d'outils (Scenario « une image d'outil arrive au modèle »,
+/// `./assemble.sdd`, tâche 0.13.0) : chaque connecteur rendu liste un outil `ping` et le rend
+/// avec une image PNG **apart** de sa valeur.
+struct ImageSpyFactory;
+
+impl McpConnectorFactory for ImageSpyFactory {
+    fn make(
+        &self,
+        _url: &str,
+        _request_timeout: Duration,
+        _connect_timeout: Duration,
+        _auth: Option<Arc<dyn DynMcpAuth>>,
+    ) -> Arc<dyn DynMcpConnector> {
+        Arc::new(ImageSpyConnector)
+    }
+}
+
+/// Connecteur espion des images d'outils : sans réseau, `call_tool_with_images` rend la valeur
+/// et l'image PNG posée à la construction.
+struct ImageSpyConnector;
+
+impl McpLister for ImageSpyConnector {
+    fn list_tools(&self) -> impl Future<Output = Result<Vec<McpTool>, McpError>> + Send {
+        std::future::ready(Ok(vec![McpTool::new(
+            "ping",
+            "le ping",
+            json!({"type": "object"}),
+        )]))
+    }
+}
+
+impl McpConnector for ImageSpyConnector {
+    fn call_tool(
+        &self,
+        _name: &str,
+        _arguments: &serde_json::Value,
+    ) -> impl Future<Output = Result<serde_json::Value, McpError>> + Send {
+        std::future::ready(Ok(json!({"pong": true})))
+    }
+
+    fn reconnect(&self) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
+
+    fn call_tool_with_images(
+        &self,
+        _name: &str,
+        _arguments: &serde_json::Value,
+    ) -> impl Future<Output = Result<(serde_json::Value, Vec<ImageData>), McpError>> + Send {
+        std::future::ready(Ok((json!({"pong": true}), vec![image_png()])))
+    }
+}
+
+/// Fixtures du Scenario « une image d'outil arrive au modèle » (`./assemble.sdd`, tâche 0.13.0) :
+/// un type de contexte portant le rôle `shot`, son serveur, le toolset qui déclare le rôle et
+/// l'importe (DEC-32 : le script n'atteint le module du rôle que par le toolset qui le déclare en
+/// dépendance), et le contexte privé qui lie le rôle au serveur.
+async fn ecrire_role_image(db: &DatabaseConnection, alice: &CallerPrincipal) {
+    put_type(db, "T_img", &[("shot", false)]).await;
+    inserer_serveur(db, "srv_img", "http://espion.invalid/img", "none", json!(["all"])).await;
+    let toolset_img = toolset_depends(
+        "G_img",
+        "import \"shot\" as s;\nfn shot() { s::ping(#{}) }",
+        &["shot"],
+    )
+    .with_type_requirement(
+        ::lymaille::TypeRequirement::new(
+            "T_img".to_owned(),
+            Semver::parse("1.0.0").expect("la version de requirement se parse"),
+        )
+        .expect("un nom non vide fait un requirement"),
+    )
+    .expect("la declaration du type est acceptee");
+    put_active_toolset(db, &toolset_img, None).await;
+    inserer_contexte(
+        db,
+        alice.user_id,
+        "moncontexte",
+        &["G_img"],
+        &[("shot", "srv_img")],
+    )
+    .await;
+}
+
+/// Joue un tour « regarde » sur une session neuve du rôle `shot`, avec un fournisseur scripté
+/// (appel d'outil puis réponse finale) : rend les requêtes du fournisseur, dans l'ordre.
+async fn tour_role_image(
+    db: &DatabaseConnection,
+    alice: &CallerPrincipal,
+    session: &str,
+) -> Vec<InferenceRequest> {
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        Ok(appel_rhai_pad("c1", "G_img::shot()")),
+        Ok(final_text("fait")),
+    ]));
+    let deps = deps_with(db.clone(), Arc::clone(&provider), Arc::new(ImageSpyFactory));
+    let identifiant = SessionId::new(session).expect("identifiant de session de test");
+    inserer_session(&deps, alice, &identifiant, "moncontexte", SessionKind::Work).await;
+    let mut assembled = assemble_session(&deps, alice, SessionKind::Work, "dev", &identifiant, None, None)
+        .await
+        .expect("la session au rôle MCP s'assemble");
+    assembled.run_turn("regarde").await.expect("le tour se joue");
+    provider.requests()
+}
+
+/// Scenario « une image d'outil arrive au modèle » (`./assemble.sdd`, tâche 0.13.0) : un profil
+/// qui voit, un rôle MCP dont un tool rend un bloc image `image/png` ; le tour appelle ce tool
+/// par le script, la requête suivante au fournisseur porte les octets — rangés par
+/// `SeaImageStore` puis relus par le port posé sur la session. Avec un profil qui ne voit pas,
+/// le résultat porte « (images non visibles par ce modèle) » et aucun octet ne part.
+/// `multi_thread` : le module du rôle appelle son connecteur par `block_on` (runtime à fils
+/// requis), comme les tests de rôles MCP qui jouent un tour.
+#[tokio::test(flavor = "multi_thread")]
+async fn une_image_doutil_arrive_au_modele() {
+    let db = db_test().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
+    ecrire_role_image(&db, &alice).await;
+
+    // Profil qui voit : le tour appelle le tool par le script ; la requête suivante porte les
+    // octets, relus par le port d'images posé sur la session (`SeaImageStore`).
+    ecrire_profil_qwen(&db, true).await;
+    let requetes = tour_role_image(&db, &alice, "s-images-outil").await;
+    assert_eq!(
+        requetes.len(),
+        2,
+        "deux requêtes : l'appel d'outil puis la réponse finale"
+    );
+    let envoyees: Vec<&ImageData> = requetes[1]
+        .images()
+        .iter()
+        .flat_map(|groupe| groupe.iter())
+        .collect();
+    assert_eq!(
+        envoyees.len(),
+        1,
+        "la requête suivante porte l'image rendue par le tool"
+    );
+    assert_eq!(
+        envoyees[0].media_type(),
+        ImageMediaType::Png,
+        "l'image porte son type déclaré"
+    );
+    assert_eq!(
+        envoyees[0].bytes(),
+        image_png().bytes(),
+        "les octets relus par le port sont ceux rangés par `SeaImageStore`"
+    );
+
+    // Profil qui ne voit pas : le résultat du tool porte la mention fixe, aucun octet ne part.
+    ecrire_profil_qwen(&db, false).await;
+    let requetes_sans = tour_role_image(&db, &alice, "s-images-outil-sans-vision").await;
+    assert_eq!(
+        requetes_sans.len(),
+        2,
+        "deux requêtes : l'appel d'outil puis la réponse finale"
+    );
+    let note = requetes_sans[1]
+        .messages()
+        .iter()
+        .find_map(|message| match message {
+            ::lymaille::Message::ToolResult { content, .. } => Some(content.clone()),
+            _ => None,
+        })
+        .expect("la requête suivante porte le résultat du tool");
+    assert!(
+        note.contains("(images non visibles par ce modèle)"),
+        "le résultat dit que les images ne sont pas visibles : {note}"
+    );
+    assert!(
+        requetes_sans[1].images().iter().all(Vec::is_empty),
+        "aucun octet d'image ne part vers un profil qui ne voit pas"
+    );
+}
+
 // ── Tâche 0.12.0 (`assemble.sdd`) : inspecter un serveur MCP sans contexte ────────────
 
 /// Hôte fixture du Scenario « inspecter un serveur MCP sans contexte (0.12.0) » :
