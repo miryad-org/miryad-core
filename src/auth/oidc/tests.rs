@@ -157,6 +157,9 @@ struct ClaimsFixture {
     /// `alg` du JOSE header — `RS256` + JWKS sans clé = variante `NoMatchingKey` amont.
     alg: &'static str,
     kid: Option<String>,
+    /// Claim `sub` — défaut : `"user-1"`. Le `Scenario` « `id_token` d'un autre sujet » du
+    /// rafraîchissement (tâche 0.13.0) en fait diverger un.
+    sub: Option<String>,
 }
 
 impl Default for ClaimsFixture {
@@ -169,6 +172,7 @@ impl Default for ClaimsFixture {
             preferred_username: true,
             alg: "HS256",
             kid: None,
+            sub: None,
         }
     }
 }
@@ -182,6 +186,7 @@ fn build_signed_token(
 ) -> String {
     let iss = fixture.iss.clone().unwrap_or_else(|| issuer.to_string());
     let aud = fixture.aud.clone().unwrap_or_else(|| client_id.to_string());
+    let sub = fixture.sub.clone().unwrap_or_else(|| "user-1".to_string());
     let nonce = fixture
         .nonce
         .clone()
@@ -201,7 +206,7 @@ fn build_signed_token(
         ""
     };
     let payload = format!(
-        r#"{{"iss":"{iss}","aud":["{aud}"],"sub":"user-1","nonce":"{nonce}","iat":{iat},"exp":{exp},"email":"user-1@example.com"{preferred_username},"groups":["admin","editors"]}}"#
+        r#"{{"iss":"{iss}","aud":["{aud}"],"sub":"{sub}","nonce":"{nonce}","iat":{iat},"exp":{exp},"email":"user-1@example.com"{preferred_username},"groups":["admin","editors"]}}"#
     );
     let kid_part = fixture
         .kid
@@ -287,6 +292,9 @@ struct IdPState {
     /// `id_token` servi par `/token` (slot rempli par le test, y compris après
     /// `authorization_url` pour embarquer le nonce réel du couple).
     id_token: Arc<Mutex<String>>,
+    /// `refresh_token` servi par `/token` (tâche 0.13.0) — `None` : le fournisseur n'en rend
+    /// pas ; `Some` : le champ est ajouté au corps de la réponse de jeton.
+    refresh_token: Arc<Mutex<Option<String>>>,
     /// `code_verifier` exigé du fournisseur factice (`None` = n'exige rien).
     expected_code_verifier: Arc<Mutex<Option<String>>>,
     requests: Arc<Mutex<Vec<String>>>,
@@ -380,6 +388,7 @@ impl MockIdP {
             jwks_json: plan.jwks_json,
             token_mode: plan.token_mode,
             id_token: Arc::new(Mutex::new(String::new())),
+            refresh_token: Arc::new(Mutex::new(None)),
             expected_code_verifier: Arc::new(Mutex::new(None)),
             requests: Arc::new(Mutex::new(Vec::new())),
             token_body: Arc::new(Mutex::new(String::new())),
@@ -394,6 +403,16 @@ impl MockIdP {
 
     fn set_id_token(&self, jwt: String) {
         *self.state.id_token.lock().expect("test mutex is not poisoned") = jwt;
+    }
+
+    /// Fixe le `refresh_token` que `/token` rend dans sa réponse (tâche 0.13.0) — `None` :
+    /// le fournisseur n'en rend pas (défaut du slot).
+    fn set_refresh_token(&self, token: Option<String>) {
+        *self
+            .state
+            .refresh_token
+            .lock()
+            .expect("test mutex is not poisoned") = token;
     }
 
     fn expect_code_verifier(&self, verifier: &str) {
@@ -590,9 +609,17 @@ fn build_idp_answer(state: &IdPState, request: &IdPRequest) -> IdPAnswer {
             };
             if verifier_ok {
                 let id_token = state.id_token.lock().expect("test mutex is not poisoned").clone();
+                // Tâche 0.13.0 : le `refresh_token` du slot (s'il existe) est ajouté au corps de
+                // la réponse de jeton, comme le ferait un fournisseur conforme à RFC 6749 §6.
+                let refresh_field = state
+                    .refresh_token
+                    .lock()
+                    .expect("test mutex is not poisoned")
+                    .as_ref()
+                    .map_or(String::new(), |token| format!(r#","refresh_token":"{token}""#));
                 IdPAnswer::Response(http_ok(
                     &format!(
-                        r#"{{"access_token":"access-token","token_type":"Bearer","id_token":"{id_token}"}}"#
+                        r#"{{"access_token":"access-token","token_type":"Bearer","id_token":"{id_token}"{refresh_field}}}"#
                     ),
                     keep_alive,
                 ))
@@ -1184,6 +1211,10 @@ async fn exchange_code_happy_path_returns_preferred_username_claim() {
         "Scenario « Échange de code réussi » (2026-09-27) : claim standard restitué en `Some`"
     );
     assert_eq!(result.groups, vec!["admin".to_string(), "editors".to_string()]);
+    assert_eq!(
+        result.refresh_token, None,
+        "le `IdP` par défaut ne rend pas de jeton de rafraîchissement (tâche 0.13.0)"
+    );
 
     let authorization = idp
         .token_authorization()
@@ -1886,6 +1917,7 @@ async fn mock_configured_mode_returns_the_provided_login_result_verbatim() {
             preferred_username: Some("alice".to_string()),
         },
         groups: vec!["editors".to_string()],
+        refresh_token: None,
     };
     let mock = MockOidcClient::with_login_result(provided);
 
@@ -2165,6 +2197,7 @@ fn debug_of_identity_and_login_result_never_renders_the_jwt() {
     let result = OidcLoginResult {
         identity: identity.clone(),
         groups: vec!["editors".to_string()],
+        refresh_token: Some("jeton-de-rafraichissement-secret".to_string()),
     };
 
     for rendu in [format!("{identity:?}"), format!("{result:?}")] {
@@ -2184,6 +2217,16 @@ fn debug_of_identity_and_login_result_never_renders_the_jwt() {
             );
         }
     }
+    // Tâche 0.13.0 : le jeton de rafraîchissement ne paraît jamais dans le `Debug` non plus.
+    let rendu = format!("{result:?}");
+    assert!(
+        !rendu.contains("jeton-de-rafraichissement-secret"),
+        "le jeton de rafraîchissement fuit dans le `Debug` : {rendu}"
+    );
+    assert!(
+        rendu.contains("<redacted>"),
+        "le jeton de rafraîchissement est masqué comme l'`id_token` : {rendu}"
+    );
 }
 
 // ---- audit-5a (amendement 2026-12-21) : la lecture du corps OIDC est plafonnée à 1 Mio ----
@@ -2455,5 +2498,387 @@ async fn no_idle_connection_is_kept_by_the_http_client() {
     assert_eq!(
         connections, requests,
         "aucune connexion inactive conservée : chaque requête ouvre sa propre connexion TCP"
+    );
+}
+
+// ---- Rafraîchissement (tâche 0.13.0, `oidc.sdd` « rafraîchir une session » / « rafraîchissement refusé ») ----
+
+/// `Scenario` : « rafraîchir une session » — un fournisseur qui rend un `id_token` neuf et un
+/// nouveau jeton de rafraîchissement : `refresh(jeton, sujet attendu)` rend l'identité neuve avec
+/// le nouveau jeton, la requête porte `grant_type=refresh_token` et l'ancien jeton, et le claim
+/// `nonce` divergent n'est pas vérifié (« aucun `nonce` au rafraîchissement »). Succès : aucune
+/// trace.
+#[tokio::test]
+async fn refresh_returns_new_identity_and_new_refresh_token() {
+    let client_id = "test-client";
+    let client_secret = "test-secret";
+    let idp = MockIdP::start(IdPPlan::default());
+    let client = OidcClient::new(&idp.config(client_id, client_secret))
+        .await
+        .expect("mock IdP discovery succeeds");
+
+    // Claim `nonce` sans objet : le rafraîchissement ne vérifie aucun nonce, une valeur
+    // divergente de tout couple doit passer.
+    let fixture = ClaimsFixture {
+        nonce: Some("nonce-sans-objet".to_string()),
+        ..ClaimsFixture::default()
+    };
+    let new_token = build_signed_token(
+        &fixture,
+        &idp.issuer,
+        client_id,
+        "aucun-nonce-attendu",
+        client_secret,
+    );
+    idp.set_id_token(new_token.clone());
+    idp.set_refresh_token(Some("nouveau-jeton".to_string()));
+
+    let (guard, captured) = capture_traces();
+    let result = client
+        .refresh("ancien-jeton", "user-1")
+        .await
+        .expect("le rafraîchissement réussit contre le IdP factice");
+    drop(guard);
+
+    assert!(
+        captured.lines().is_empty(),
+        "un rafraîchissement réussi ne pose aucune trace : {:?}",
+        captured.lines()
+    );
+    assert_eq!(
+        result.identity.id_token, new_token,
+        "le JWT neuf est restitué verbatim"
+    );
+    assert_eq!(result.identity.subject, "user-1");
+    assert_eq!(
+        result.identity.preferred_username.as_deref(),
+        Some("alice"),
+        "les claims du `id_token` neuf sont extraits comme à l'échange"
+    );
+    assert_eq!(result.groups, vec!["admin".to_string(), "editors".to_string()]);
+    assert_eq!(
+        result.refresh_token.as_deref(),
+        Some("nouveau-jeton"),
+        "le nouveau jeton rendu par le fournisseur"
+    );
+
+    let body = idp.token_body();
+    assert!(body.contains("grant_type=refresh_token"), "{body}");
+    assert!(
+        body.contains("refresh_token=ancien-jeton"),
+        "le corps porte l'ancien jeton : {body}"
+    );
+}
+
+/// `Scenario` : « rafraîchir une session » (clause « l'ancien si le fournisseur n'en rend pas »)
+/// — une réponse de jeton sans `refresh_token` : le résultat porte l'ancien jeton, jamais `None`.
+#[tokio::test]
+async fn refresh_without_new_refresh_token_keeps_the_old_one() {
+    let client_id = "test-client";
+    let client_secret = "test-secret";
+    let idp = MockIdP::start(IdPPlan::default());
+    let client = OidcClient::new(&idp.config(client_id, client_secret))
+        .await
+        .expect("mock IdP discovery succeeds");
+    let token = build_signed_token(
+        &ClaimsFixture::default(),
+        &idp.issuer,
+        client_id,
+        "aucun-nonce-attendu",
+        client_secret,
+    );
+    idp.set_id_token(token);
+    // Slot `refresh_token` non rempli : le fournisseur n'en rend pas.
+
+    let result = client
+        .refresh("ancien-jeton", "user-1")
+        .await
+        .expect("le rafraîchissement réussit sans jeton neuf");
+    assert_eq!(
+        result.refresh_token.as_deref(),
+        Some("ancien-jeton"),
+        "l'ancien jeton est rendu, pas écarté — le cookie de rafraîchissement peut être renouvelé"
+    );
+}
+
+/// `Scenario` : « rafraîchissement refusé » (premier motif) — le fournisseur refuse le jeton
+/// (`400` OAuth `invalid_grant`) : erreur à payload `009`, et le jeton ne paraît dans aucun
+/// texte ni aucune trace.
+#[tokio::test]
+async fn refresh_refused_by_provider_fails_without_token_in_text_or_trace() {
+    let idp = MockIdP::start(IdPPlan {
+        token_mode: TokenMode::OAuthError,
+        ..IdPPlan::default()
+    });
+    let client = OidcClient::new(&idp.config("test-client", "test-secret"))
+        .await
+        .expect("mock IdP discovery succeeds");
+
+    let (guard, captured) = capture_traces();
+    let err = client
+        .refresh("jeton-secret-a-ne-pas-fuir", "user-1")
+        .await
+        .contract_err("le fournisseur doit refuser le jeton");
+    drop(guard);
+
+    let payload = oidc_payload(&err);
+    assert!(
+        payload.starts_with("MRD-AUTH-009: OIDC refresh failed: "),
+        "charge utile attendue : {payload}"
+    );
+    assert!(
+        !payload.contains("jeton-secret-a-ne-pas-fuir"),
+        "le jeton ne paraît pas dans la charge utile : {payload}"
+    );
+    assert!(
+        !err.to_string().contains("jeton-secret-a-ne-pas-fuir"),
+        "le jeton ne paraît pas dans le texte rendu : {err}"
+    );
+    for line in captured.lines() {
+        assert!(
+            !line.contains("jeton-secret-a-ne-pas-fuir"),
+            "le jeton ne paraît dans aucune trace : {line}"
+        );
+    }
+}
+
+/// `Scenario` : « rafraîchissement refusé » (deuxième motif) — une réponse réussie sans
+/// `id_token` : payload littéral exact `010`, comme à l'échange.
+#[tokio::test]
+async fn refresh_response_without_id_token_is_exact_010() {
+    let idp = MockIdP::start(IdPPlan {
+        token_mode: TokenMode::NoIdToken,
+        ..IdPPlan::default()
+    });
+    let client = OidcClient::new(&idp.config("test-client", "test-secret"))
+        .await
+        .expect("mock IdP discovery succeeds");
+
+    let err = client
+        .refresh("jeton", "user-1")
+        .await
+        .contract_err("une réponse sans id_token doit être refusée");
+    assert_eq!(
+        oidc_payload(&err),
+        "MRD-AUTH-010: no id_token in response",
+        "payload littéral exact partagé avec l'échange"
+    );
+}
+
+/// `Scenario` : « rafraîchissement refusé » (troisième motif) — un `id_token` d'un autre sujet :
+/// le rafraîchissement ne rend jamais la session d'un autre (`sub` divergent de `sujet attendu`),
+/// payload `011`, et le jeton ne paraît dans aucun texte ni aucune trace.
+#[tokio::test]
+async fn refresh_id_token_of_another_subject_is_rejected() {
+    let client_id = "test-client";
+    let client_secret = "test-secret";
+    let idp = MockIdP::start(IdPPlan::default());
+    let client = OidcClient::new(&idp.config(client_id, client_secret))
+        .await
+        .expect("mock IdP discovery succeeds");
+    let fixture = ClaimsFixture {
+        sub: Some("autre-utilisateur".to_string()),
+        ..ClaimsFixture::default()
+    };
+    let token = build_signed_token(
+        &fixture,
+        &idp.issuer,
+        client_id,
+        "aucun-nonce-attendu",
+        client_secret,
+    );
+    idp.set_id_token(token);
+
+    let (guard, captured) = capture_traces();
+    let err = client
+        .refresh("jeton-secret-a-ne-pas-fuir", "user-1")
+        .await
+        .contract_err("un id_token d'un autre sujet doit être refusé");
+    drop(guard);
+
+    let payload = oidc_payload(&err);
+    assert!(
+        payload.starts_with("MRD-AUTH-011: token verification failed: "),
+        "le rejet de claims tombe sous 011 : {payload}"
+    );
+    assert!(
+        !payload.contains("jeton-secret-a-ne-pas-fuir"),
+        "le jeton ne paraît pas dans la charge utile : {payload}"
+    );
+    for line in captured.lines() {
+        assert!(
+            !line.contains("jeton-secret-a-ne-pas-fuir"),
+            "le jeton ne paraît dans aucune trace : {line}"
+        );
+    }
+}
+
+/// `Scenario` : « rafraîchir une session » (clause « signature, `iss`, `aud` et `exp` sont
+/// vérifiés ») — les quatre motifs de rejet du `id_token` neuf tombent sous `011`, par le même
+/// canal de vérification que l'échange (sans nonce).
+#[tokio::test]
+async fn refresh_rejects_invalid_id_token_claims_with_011() {
+    let client_id = "test-client";
+    let client_secret = "test-secret";
+    let idp = MockIdP::start(IdPPlan::default());
+    let client = OidcClient::new(&idp.config(client_id, client_secret))
+        .await
+        .expect("mock IdP discovery succeeds");
+
+    // (a) `exp` déjà atteinte.
+    let expired = ClaimsFixture {
+        exp_secs_from_now: -3600,
+        ..ClaimsFixture::default()
+    };
+    idp.set_id_token(build_signed_token(
+        &expired,
+        &idp.issuer,
+        client_id,
+        "aucun-nonce-attendu",
+        client_secret,
+    ));
+    let err = client
+        .refresh("jeton", "user-1")
+        .await
+        .contract_err("un id_token expiré doit être refusé");
+    assert!(
+        oidc_payload(&err).starts_with("MRD-AUTH-011: token verification failed: "),
+        "exp échu : {err}"
+    );
+
+    // (b) `iss` divergent.
+    let divergent_iss = ClaimsFixture {
+        iss: Some("https://un-autre-issuer.example.com".to_string()),
+        ..ClaimsFixture::default()
+    };
+    idp.set_id_token(build_signed_token(
+        &divergent_iss,
+        &idp.issuer,
+        client_id,
+        "aucun-nonce-attendu",
+        client_secret,
+    ));
+    let err = client
+        .refresh("jeton", "user-1")
+        .await
+        .contract_err("un issuer divergent doit être refusé");
+    assert!(
+        oidc_payload(&err).starts_with("MRD-AUTH-011: token verification failed: "),
+        "iss divergent : {err}"
+    );
+
+    // (c) `aud` sans le client configuré.
+    let other_aud = ClaimsFixture {
+        aud: Some("un-autre-client".to_string()),
+        ..ClaimsFixture::default()
+    };
+    idp.set_id_token(build_signed_token(
+        &other_aud,
+        &idp.issuer,
+        client_id,
+        "aucun-nonce-attendu",
+        client_secret,
+    ));
+    let err = client
+        .refresh("jeton", "user-1")
+        .await
+        .contract_err("une audience étrangère doit être refusée");
+    assert!(
+        oidc_payload(&err).starts_with("MRD-AUTH-011: token verification failed: "),
+        "aud étrangère : {err}"
+    );
+
+    // (d) Signature invalide — signé avec une autre clé symétrique que le `client_secret`.
+    let forged = build_signed_token(
+        &ClaimsFixture::default(),
+        &idp.issuer,
+        client_id,
+        "aucun-nonce-attendu",
+        "une-autre-cle-de-signature",
+    );
+    idp.set_id_token(forged);
+    let err = client
+        .refresh("jeton", "user-1")
+        .await
+        .contract_err("une signature invalide doit être refusée");
+    assert!(
+        oidc_payload(&err).starts_with("MRD-AUTH-011: token verification failed: "),
+        "signature invalide : {err}"
+    );
+}
+
+/// `Scenario` : « rafraîchir une session » côté `exchange_code` — la moitié `oidc.sdd` du
+/// `Scenario` « callback et logout avec rafraîchissement » de `mod.sdd` : un fournisseur qui
+/// rend un jeton de rafraîchissement, l'échange l'expose sur le résultat (le callback ne pose
+/// `miryad_refresh` que dans ce cas).
+#[tokio::test]
+async fn exchange_code_exposes_the_provider_refresh_token() {
+    let client_id = "test-client";
+    let client_secret = "test-secret";
+    let idp = MockIdP::start(IdPPlan::default());
+    let (client, nonce, verifier) = client_with_pair(&idp, client_id, client_secret).await;
+    let token = build_signed_token(
+        &ClaimsFixture::default(),
+        &idp.issuer,
+        client_id,
+        nonce.secret(),
+        client_secret,
+    );
+    idp.set_id_token(token);
+    idp.set_refresh_token(Some("jeton-fournisseur".to_string()));
+
+    let result = client
+        .exchange_code("the-code", &nonce, &verifier)
+        .await
+        .expect("l'échange réussit");
+    assert_eq!(
+        result.refresh_token.as_deref(),
+        Some("jeton-fournisseur"),
+        "le jeton rendu par le fournisseur est exposé sur le résultat"
+    );
+}
+
+/// Implémenteur existant (tâche 0.13.0) : un implémentant de `OidcClientTrait` qui ne définit
+/// pas `refresh` compile toujours — c'est la preuve de « un implémenteur existant compile ».
+struct LegacyOidcClient;
+
+#[async_trait::async_trait]
+impl OidcClientTrait for LegacyOidcClient {
+    fn authorization_url(&self) -> (openidconnect::url::Url, CsrfToken, Nonce, PkceCodeVerifier) {
+        let url = openidconnect::url::Url::parse("https://issuer.example.com/authorize")
+            .expect("static URL is valid");
+        (
+            url,
+            CsrfToken::new_random(),
+            Nonce::new_random(),
+            PkceCodeVerifier::new("verifier".to_string()),
+        )
+    }
+
+    async fn exchange_code(
+        &self,
+        _code: &str,
+        _expected_nonce: &Nonce,
+        _pkce_verifier: &PkceCodeVerifier,
+    ) -> Result<OidcLoginResult, AuthError> {
+        unimplemented!("LegacyOidcClient n'exerce que le corps par défaut de refresh")
+    }
+
+    fn verify_bearer(&self, _jwt: &str) -> Result<OidcIdentity, AuthError> {
+        unimplemented!("LegacyOidcClient n'exerce que le corps par défaut de refresh")
+    }
+}
+
+/// `Task` 0.13.0 (`oidc.sdd`) : « corps par défaut : refus, un implémenteur existant compile » —
+/// le témoin ci-dessus compile sans définir `refresh`, et le corps par défaut refuse.
+#[tokio::test]
+async fn refresh_default_body_refuses_for_implementers_without_refresh() {
+    let err = LegacyOidcClient
+        .refresh("jeton", "user-1")
+        .await
+        .contract_err("le corps par défaut doit refuser");
+    assert!(
+        matches!(err, AuthError::Oidc(_)),
+        "le refus est une erreur OIDC : {err:?}"
     );
 }
