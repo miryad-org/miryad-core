@@ -786,6 +786,7 @@ mod tests {
                     result: "résultat masqué".to_owned(),
                     truncated: false,
                     error: None,
+                    inspection: false,
                 },
             },
             SessionEvent {

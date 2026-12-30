@@ -38,6 +38,20 @@ pub trait EmbeddingProvider: Send + Sync + 'static {
     /// [`ProviderError::Unavailable`] en cas de panne passagère, [`ProviderError::Rejected`] si
     /// le service refuse ces textes. Une erreur ne porte ni adresse, ni clé, ni texte.
     async fn embed(&self, texts: &[String]) -> Result<Vec<Embedding>, ProviderError>;
+
+    /// Vecteurs des `texts` traités comme **requêtes de recherche** (`./provider.sdd`,
+    /// tâche 0.13.0, Scenario « requête et document ») : même contrat que [`EmbeddingProvider::embed`]
+    /// — un vecteur par texte, dans l'ordre, tous de la dimension annoncée, troncature signalée,
+    /// erreurs sans adresse, ni clé, ni texte, durée bornée par l'implémentation, aucune
+    /// relance automatique. Le corps par défaut délègue à `embed` : un fournisseur qui ne
+    /// distingue pas la requête des documents ne redéfinit rien.
+    ///
+    /// # Errors
+    ///
+    /// Les mêmes erreurs que [`EmbeddingProvider::embed`].
+    async fn embed_query(&self, texts: &[String]) -> Result<Vec<Embedding>, ProviderError> {
+        self.embed(texts).await
+    }
 }
 
 /// Le vecteur rendu pour un texte, avec son signal de troncature (`./provider.sdd`, `Exposes`).
@@ -97,10 +111,38 @@ pub(crate) async fn embed_checked(
         return Ok(Vec::new());
     }
     let embeddings = provider.embed(texts).await?;
-    if embeddings.len() != texts.len() {
+    verifier(embeddings, texts.len(), provider.dimensions())
+}
+
+/// Le même contrôle sur la réponse d'une **requête** (`./provider.sdd`, tâche 0.13.0) : une
+/// liste vide rend une liste vide **sans appeler** le fournisseur ; sinon, `embed_query` du
+/// fournisseur puis exactement les mêmes contrôles que [`embed_checked`] — le nombre, la
+/// dimension, la finitude, l'amplitude, la nullité. Toute erreur du fournisseur traverse
+/// inchangée.
+pub(crate) async fn embed_query_checked(
+    provider: &dyn EmbeddingProvider,
+    texts: &[String],
+) -> Result<Vec<Embedding>, ProviderError> {
+    if texts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let embeddings = provider.embed_query(texts).await?;
+    verifier(embeddings, texts.len(), provider.dimensions())
+}
+
+/// Le contrôle partagé des deux voies (`embed`, `embed_query`) : le nombre de vecteurs, la
+/// dimension annoncée, la finitude, l'amplitude (`f32::MAX`) et la nullité (une composante de
+/// valeur absolue inférieure à `f32::MIN_POSITIVE` comptant comme nulle, un vecteur entièrement
+/// nul étant rejeté). `attendu` est le nombre de textes demandés, `dimensions` celui annoncé par
+/// le fournisseur.
+fn verifier(
+    embeddings: Vec<Embedding>,
+    attendu: usize,
+    dimensions: usize,
+) -> Result<Vec<Embedding>, ProviderError> {
+    if embeddings.len() != attendu {
         return Err(ProviderError::Unavailable);
     }
-    let dimensions = provider.dimensions();
     // Comparaisons en f64 sans conversion `as` entre flottants : `f64::from` est un `From`, exact.
     let f32_max = f64::from(f32::MAX);
     let min_positive = f64::from(f32::MIN_POSITIVE);
@@ -150,6 +192,7 @@ mod tests {
     use super::EmbeddingProvider;
     use super::ProviderError;
     use super::embed_checked;
+    use super::embed_query_checked;
     use super::vector_literal;
     use async_trait::async_trait;
     use std::sync::Arc;
@@ -372,5 +415,192 @@ mod tests {
         );
         assert!(rendu.contains('3'), "la longueur doit paraitre : {rendu}");
         assert!(rendu.contains("true"), "truncated doit paraitre : {rendu}");
+    }
+
+    /// Fournisseur factice qui n'implémente que `embed` et enregistre les lots reçus
+    /// (Scenario « requête et document », tâche 0.13.0, première branche) : le corps par
+    /// défaut d'`embed_query` délègue à `embed`.
+    struct SeulEmbed {
+        appels: std::sync::Mutex<Vec<Vec<String>>>,
+    }
+
+    impl SeulEmbed {
+        fn nouveau() -> Self {
+            Self {
+                appels: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn lots(&self) -> Vec<Vec<String>> {
+            self.appels
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    #[async_trait]
+    impl EmbeddingProvider for SeulEmbed {
+        fn model_id(&self) -> &str {
+            NOM_COMPTEUR
+        }
+
+        fn dimensions(&self) -> usize {
+            DIMENSIONS
+        }
+
+        async fn embed(&self, texts: &[String]) -> Result<Vec<Embedding>, ProviderError> {
+            self.appels
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(texts.to_vec());
+            Ok(texts.iter().map(|_| vecteur(vec![1.0, 2.0])).collect())
+        }
+    }
+
+    /// Fournisseur factice qui distingue `embed_query` de `embed` (Scenario « requête et
+    /// document », tâche 0.13.0, seconde branche) : chaque méthode enregistre son nom et les
+    /// textes reçus, puis rend le rendu fixé à la construction — `documents` pour `embed`,
+    /// `requete` pour `embed_query`.
+    struct Distinct {
+        documents: Result<Vec<Embedding>, ProviderError>,
+        requete: Result<Vec<Embedding>, ProviderError>,
+        appels: std::sync::Mutex<Vec<(String, Vec<String>)>>,
+    }
+
+    impl Distinct {
+        fn nouveau(
+            documents: Result<Vec<Embedding>, ProviderError>,
+            requete: Result<Vec<Embedding>, ProviderError>,
+        ) -> Self {
+            Self {
+                documents,
+                requete,
+                appels: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn appels(&self) -> Vec<(String, Vec<String>)> {
+            self.appels
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    #[async_trait]
+    impl EmbeddingProvider for Distinct {
+        fn model_id(&self) -> &str {
+            NOM_FACTICE
+        }
+
+        fn dimensions(&self) -> usize {
+            DIMENSIONS
+        }
+
+        async fn embed(&self, texts: &[String]) -> Result<Vec<Embedding>, ProviderError> {
+            self.appels
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(("embed".to_owned(), texts.to_vec()));
+            self.documents.clone()
+        }
+
+        async fn embed_query(&self, texts: &[String]) -> Result<Vec<Embedding>, ProviderError> {
+            self.appels
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(("embed_query".to_owned(), texts.to_vec()));
+            self.requete.clone()
+        }
+    }
+
+    /// Scenario « requête et document », première branche : un fournisseur qui n'implémente
+    /// que `embed` reçoit tout par `embed` — le corps par défaut d'`embed_query` (et donc
+    /// d'`embed_query_checked`) délègue à `embed`.
+    #[tokio::test]
+    async fn scenario_requete_et_document_le_corps_par_defaut_passe_par_embed() {
+        let fournisseur = SeulEmbed::nouveau();
+        let rendus = embed_query_checked(&fournisseur, &textes())
+            .await
+            .expect("le fournisseur factice ne rend jamais d'erreur");
+        assert_eq!(rendus.len(), 2, "un vecteur par texte");
+        assert_eq!(
+            fournisseur.lots(),
+            vec![textes()],
+            "le corps par défaut d'embed_query passe par embed"
+        );
+    }
+
+    /// Scenario « requête et document », seconde branche : un fournisseur qui distingue
+    /// `embed_query` reçoit les documents par `embed` et la question par `embed_query`, dans
+    /// l'ordre, avec les vecteurs rendus.
+    #[tokio::test]
+    async fn scenario_requete_et_document_le_fournisseur_distincte() {
+        let question = vec!["une question".to_string()];
+        let fournisseur = Distinct::nouveau(
+            Ok(textes().iter().map(|_| vecteur(vec![1.0, 2.0])).collect()),
+            Ok(vec![vecteur(vec![3.0, 4.0])]),
+        );
+        let documents = embed_checked(&fournisseur, &textes())
+            .await
+            .expect("les documents sont vectorisés");
+        assert_eq!(
+            documents,
+            vec![vecteur(vec![1.0, 2.0]); 2],
+            "les documents rendus"
+        );
+        let requetes = embed_query_checked(&fournisseur, &question)
+            .await
+            .expect("la question est vectorisée");
+        assert_eq!(
+            requetes,
+            vec![vecteur(vec![3.0, 4.0])],
+            "la question rend son vecteur"
+        );
+        assert_eq!(
+            fournisseur.appels(),
+            vec![
+                ("embed".to_owned(), textes()),
+                ("embed_query".to_owned(), question),
+            ],
+            "les documents par embed, la question par embed_query"
+        );
+    }
+
+    /// Scenario « requête et document » — « avec les mêmes contrôles de vecteurs » : par la
+    /// voie de la requête, une liste vide n'appelle personne, une réponse inexploitable vaut
+    /// `Unavailable` et une erreur du fournisseur traverse inchangée.
+    #[tokio::test]
+    async fn scenario_requete_et_document_les_memes_controles() {
+        // Liste vide : aucun appel, aucune erreur.
+        let compteur = Compteur::nouveau();
+        let rendus = embed_query_checked(&compteur, &[])
+            .await
+            .expect("une liste vide rend une liste vide, jamais une erreur");
+        assert!(rendus.is_empty(), "aucun vecteur pour aucun texte");
+        assert_eq!(
+            compteur.appels.load(Ordering::SeqCst),
+            0,
+            "le fournisseur n'est pas appele"
+        );
+
+        // Réponse inexploitable : une composante NaN vaut Unavailable.
+        let invalide = Distinct::nouveau(Ok(Vec::new()), Ok(vec![vecteur(vec![f64::NAN, 2.0])]));
+        let rendu = embed_query_checked(&invalide, &textes()).await;
+        assert_eq!(
+            rendu.map(|_| ()),
+            Err(ProviderError::Unavailable),
+            "une composante NaN par la voie de la requête vaut Unavailable"
+        );
+
+        // Erreur du fournisseur : elle traverse inchangée.
+        let panne = Distinct::nouveau(Ok(Vec::new()), Err(ProviderError::Rejected));
+        let rendu = embed_query_checked(&panne, &textes()).await;
+        assert_eq!(
+            rendu.map(|_| ()),
+            Err(ProviderError::Rejected),
+            "l'erreur du fournisseur traverse inchangee par la voie de la requete"
+        );
     }
 }

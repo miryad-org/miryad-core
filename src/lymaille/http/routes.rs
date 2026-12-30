@@ -863,6 +863,9 @@ fn script_event(
                 .as_ref()
                 .and_then(|outcome| outcome.error())
                 .map(str::to_owned),
+            // La route d'historique reconstruit depuis l'état (outil `rhai_pad`) : jamais une
+            // inspection, la marque de l'amont vaut donc false ici.
+            inspection: record.inspection,
         },
     }
 }
