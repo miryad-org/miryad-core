@@ -81,7 +81,8 @@ where
         Router::new()
             .route("/login", axum::routing::get(handler_login))
             .route("/callback", axum::routing::get(handler_callback))
-            .route("/logout", axum::routing::get(handler_logout)),
+            .route("/logout", axum::routing::get(handler_logout))
+            .route("/refresh", axum::routing::post(handler_refresh)),
     )
 }
 
@@ -181,6 +182,19 @@ async fn handler_callback(
 
     let set_cookie_main =
         crate::auth::cookie::build_set_cookie(&identity, &auth.cookie_key, auth.secure_cookies);
+    // Tâche 0.13.0 (`mod.sdd`, `Scenario` « callback et logout avec rafraîchissement » et « le
+    // rafraîchissement d'un autre ne survit pas à une connexion ») : le cookie `miryad_refresh`
+    // n'est posé que si le fournisseur a rendu un jeton de rafraîchissement dont la valeur
+    // scellée tient dans le plafond de `cookie.sdd` ; sinon le callback le retire (`Max-Age=0`)
+    // — le rafraîchissement d'un autre navigateur ne survit pas à cette connexion.
+    let set_cookie_refresh = login_result.refresh_token.as_deref().and_then(|token| {
+        crate::auth::cookie::build_refresh_cookie(
+            token,
+            &identity.subject,
+            &auth.cookie_key,
+            auth.secure_cookies,
+        )
+    });
     // La purge porte les mêmes attributs que la pose (arbitré 2026-09-29, `mod.sdd` `Must`) :
     // `Secure` inséré après `HttpOnly` selon `MiryadAuthState::secure_cookies`, sinon le
     // navigateur ne la substitue pas à la valeur posée en `Secure`.
@@ -190,20 +204,115 @@ async fn handler_callback(
 
     tracing::info!(subject = %identity.subject, "OIDC authentication successful");
 
-    Response::builder()
+    let mut builder = Response::builder()
         .status(StatusCode::FOUND)
         .header("Location", auth.post_login_redirect.as_str())
-        .header(SET_COOKIE, set_cookie_main)
+        .header(SET_COOKIE, set_cookie_main);
+    // Pose ou retrait : sans jeton (ou valeur trop grosse), `miryad_refresh` est retiré avec
+    // les mêmes attributs que la pose — ordre des en-têtes : session, rafraîchissement, puis
+    // purge du pending en dernier.
+    match set_cookie_refresh {
+        Some(set_cookie_refresh) => builder = builder.header(SET_COOKIE, set_cookie_refresh),
+        None => {
+            builder = builder.header(
+                SET_COOKIE,
+                crate::auth::cookie::clear_refresh_cookie(auth.secure_cookies),
+            );
+        }
+    }
+    builder
         .header(SET_COOKIE, set_cookie_clear_pending)
         .body(axum::body::Body::empty())
         .map_err(|e| AuthError::Oidc(e.to_string()))
 }
 
 async fn handler_logout(State(auth): State<MiryadAuthState>) -> Result<impl IntoResponse, AuthError> {
+    // Tâche 0.13.0 (`mod.sdd`, `Scenario` « callback et logout avec rafraîchissement ») : le
+    // logout retire les deux cookies — session puis rafraîchissement — toujours inconditionnel.
     Response::builder()
         .status(StatusCode::FOUND)
         .header("Location", auth.post_logout_redirect.as_str())
         .header(SET_COOKIE, crate::auth::cookie::clear_cookie(auth.secure_cookies))
+        .header(
+            SET_COOKIE,
+            crate::auth::cookie::clear_refresh_cookie(auth.secure_cookies),
+        )
+        .body(axum::body::Body::empty())
+        .map_err(|e| AuthError::Oidc(e.to_string()))
+}
+
+async fn handler_refresh(
+    State(auth): State<MiryadAuthState>,
+    headers: axum::http::HeaderMap,
+) -> Result<Response, AuthError> {
+    // Tâche 0.13.0 (`mod.sdd`, `Scenario` « POST /auth/refresh ») : le cookie `miryad_refresh`
+    // porte le jeton et le sujet ; le sujet est re-exigé du fournisseur — le rafraîchissement ne
+    // rend jamais la session d'un autre (`oidc.sdd`, `Scenario` « rafraîchir une session »).
+    let cookie_header = headers.get("Cookie").and_then(|value| value.to_str().ok());
+    let Ok((token, subject)) = crate::auth::cookie::extract_refresh(cookie_header, &auth.cookie_key) else {
+        // Cookie absent ou indéchiffrable : rejet de session, `401` + retrait des deux cookies.
+        return refresh_rejected_response(&auth);
+    };
+
+    // Refus contre panne (`mod.sdd`, `Scenario` « fournisseur injoignable au rafraîchissement ») :
+    // un refus (`AuthError::InvalidSession` — fournisseur, jeton altéré, client sans capacité de
+    // rafraîchissement) est un rejet de session : `401` + retrait des deux cookies. Une panne
+    // (`AuthError::Oidc` — fournisseur injoignable, réponse illisible) remonte telle quelle :
+    // `502` rendu par la table d'`IntoResponse` de ./error.rs, aucun `Set-Cookie` — la session
+    // et le cookie de rafraîchissement restent. Le détail de l'erreur (codes `MRD-AUTH-*`
+    // internes) ne sort pas du chemin de rejet — aucun jeton ni message fournisseur dans la
+    // réponse.
+    let login_result = match auth.oidc_client.refresh(&token, &subject).await {
+        Ok(login_result) => login_result,
+        Err(AuthError::InvalidSession) => return refresh_rejected_response(&auth),
+        Err(other) => return Err(other),
+    };
+    let identity = login_result.identity;
+
+    // Groupes resynchronisés comme au callback — n'existe que sous `db` (même clause que le
+    // callback, amendement 2026-10-19). Sans trace additionnelle : le `Must` de `mod.sdd` fixe
+    // les deux traces du fichier.
+    #[cfg(feature = "db")]
+    {
+        let user = crate::users::resolve_user(&auth.db, &identity.subject, identity.email.as_deref()).await?;
+        crate::users::sync_group_memberships(&auth.db, user.id, &login_result.groups).await?;
+    }
+
+    let mut builder = Response::builder().status(StatusCode::NO_CONTENT).header(
+        SET_COOKIE,
+        crate::auth::cookie::build_set_cookie(&identity, &auth.cookie_key, auth.secure_cookies),
+    );
+    // Le cookie de rafraîchissement est renouvelé quand le résultat porte un jeton (le résultat
+    // de `refresh` porte toujours l'ancien si le fournisseur n'en rend pas un) ; une valeur trop
+    // grosse pour un cookie n'est simplement pas posée (`cookie.sdd`, `Scenario`).
+    if let Some(set_cookie_refresh) = login_result.refresh_token.as_deref().and_then(|token| {
+        crate::auth::cookie::build_refresh_cookie(
+            token,
+            &identity.subject,
+            &auth.cookie_key,
+            auth.secure_cookies,
+        )
+    }) {
+        builder = builder.header(SET_COOKIE, set_cookie_refresh);
+    }
+    builder
+        .body(axum::body::Body::empty())
+        .map_err(|e| AuthError::Oidc(e.to_string()))
+}
+
+/// `401` de rejet du rafraîchissement (`mod.sdd`, `Scenario` « POST /auth/refresh ») : retrait
+/// des deux cookies (`miryad_session` puis `miryad_refresh`), `Secure` selon
+/// `MiryadAuthState::secure_cookies`. Corps vide — aucun code `MRD-AUTH-*` n'est émis sur ce
+/// chemin : le `401` est décidé par le `Scenario`, pas par la table d'`IntoResponse` de
+/// ./error.rs (qui ne porterait aucun `Set-Cookie`).
+fn refresh_rejected_response(auth: &MiryadAuthState) -> Result<Response, AuthError> {
+    Response::builder()
+        .status(StatusCode::UNAUTHORIZED)
+        .header(SET_COOKIE, crate::auth::cookie::clear_cookie(auth.secure_cookies))
+        .header(
+            SET_COOKIE,
+            crate::auth::cookie::clear_refresh_cookie(auth.secure_cookies),
+        )
         .body(axum::body::Body::empty())
         .map_err(|e| AuthError::Oidc(e.to_string()))
 }
@@ -702,8 +811,10 @@ mod tests {
         got.assert_no_set_cookie();
     }
 
-    /// `Scenario` : « logout sans session redirige et purge toujours » — attributs complets de la
-    /// ligne de purge, sans `Secure` (`secure_cookies: false`), base non approchée.
+    /// `Scenario` : « logout sans session redirige et purge toujours » — attributs complets des
+    /// deux lignes de purge, sans `Secure` (`secure_cookies: false`), base non approchée.
+    /// Tâche 0.13.0 (`mod.sdd` « callback et logout avec rafraîchissement ») : le logout retire
+    /// désormais les deux cookies, session puis rafraîchissement.
     #[tokio::test]
     async fn logout_clears_cookie_and_redirects() {
         let got = served(Request::builder().uri("/auth/logout"), make_app()).await;
@@ -713,8 +824,12 @@ mod tests {
         assert!(got.body.is_empty(), "corps vide");
         assert_eq!(
             got.set_cookies(),
-            vec!["miryad_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0".to_string()],
-            "purge de la session aux attributs complets, sans `Secure` sous `secure_cookies: false"
+            vec![
+                "miryad_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0".to_string(),
+                "miryad_refresh=; HttpOnly; SameSite=Strict; Path=/auth/refresh; Max-Age=0".to_string(),
+            ],
+            "purge des deux cookies aux attributs complets, sans `Secure` sous \
+             `secure_cookies: false`, session puis rafraîchissement"
         );
     }
 
@@ -770,6 +885,7 @@ mod tests {
                 preferred_username: Some("alice".to_string()),
             },
             groups: vec!["admin".to_string()],
+            refresh_token: None,
         };
         // Quatre lectures, zéro écriture : l'utilisateur existe — lu par `resolve_user`, puis
         // re-lu et verrouillé (`SELECT … FOR UPDATE`, amendement audit 2026-12-18 constat 2,
@@ -848,7 +964,9 @@ mod tests {
 
     /// `Scenario` : « callback de login sans db pose le cookie sans écriture » (2026-10-19) —
     /// `302` vers `post_login_redirect` avec la session posée, les groupes du login ignorés. Aucune
-    /// base n'existe dans ce build : aucune table n'est lue ni écrite.
+    /// base n'existe dans ce build : aucune table n'est lue ni écrite. Et `Scenario` « le
+    /// rafraîchissement d'un autre ne survit pas à une connexion » : sans jeton de
+    /// rafraîchissement, `miryad_refresh` est retiré (`Max-Age=0`) entre la session et la purge.
     #[cfg(not(feature = "db"))]
     #[tokio::test]
     async fn callback_without_db_sets_cookie_only() {
@@ -861,6 +979,7 @@ mod tests {
                 preferred_username: Some("alice".to_string()),
             },
             groups: vec!["admin".to_string()],
+            refresh_token: None,
         };
         let app = app_on(state_on(MockOidcClient::with_login_result(login_result), false));
         let header = pending_header("csrf-ok:nonce-ok:verifier-ok", &::cookie::Key::from(&[0u8; 64]));
@@ -882,13 +1001,24 @@ mod tests {
         assert!(got.body.is_empty(), "corps vide");
 
         let cookies = got.set_cookies();
-        assert_eq!(cookies.len(), 2, "session puis purge du pending : {cookies:?}");
+        assert_eq!(
+            cookies.len(),
+            3,
+            "session, retrait du rafraîchissement, puis purge du pending : {cookies:?}"
+        );
         let session = cookies.first().expect("première ligne : la session");
         assert!(
             cookie_pair(session).starts_with(&format!("{SESSION_COOKIE_NAME}=")),
             "la session `miryad_session` est posée : {session}"
         );
-        let purge = cookies.last().expect("seconde ligne : la purge du pending");
+        let clear_refresh = cookies
+            .get(1)
+            .expect("seconde ligne : le retrait du rafraîchissement");
+        assert_eq!(
+            clear_refresh, "miryad_refresh=; HttpOnly; SameSite=Strict; Path=/auth/refresh; Max-Age=0",
+            "sans jeton, `miryad_refresh` est retiré (`Max-Age=0`) sans `Secure`"
+        );
+        let purge = cookies.last().expect("troisième ligne : la purge du pending");
         assert_eq!(
             purge,
             &format!("{PENDING_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"),
@@ -898,8 +1028,9 @@ mod tests {
 
     /// `Scenario` : « callback succès pose la session puis purge le pending » — variante
     /// `secure_cookies: true` (arbitré 2026-09-29) : la purge du pending porte les mêmes
-    /// attributs que la pose, donc le `; Secure` inséré après `HttpOnly`. Deux `Set-Cookie`
-    /// ordonnés, trace `info` avec `subject`.
+    /// attributs que la pose, donc le `; Secure` inséré après `HttpOnly`. Trois `Set-Cookie`
+    /// ordonnés (session, retrait du rafraîchissement, purge du pending), trace `info` avec
+    /// `subject`.
     #[cfg(feature = "db")]
     #[tokio::test]
     async fn callback_success_sets_session_then_purges_pending() {
@@ -914,9 +1045,16 @@ mod tests {
         assert!(got.body.is_empty(), "corps vide");
 
         let cookies = got.set_cookies();
-        assert_eq!(cookies.len(), 2, "session puis purge du pending : {cookies:?}");
+        assert_eq!(
+            cookies.len(),
+            3,
+            "session, retrait du rafraîchissement, puis purge du pending : {cookies:?}"
+        );
         let session = cookies.first().expect("première ligne : la session");
-        let purge = cookies.last().expect("seconde ligne : la purge du pending");
+        let clear_refresh = cookies
+            .get(1)
+            .expect("seconde ligne : le retrait du rafraîchissement");
+        let purge = cookies.last().expect("troisième ligne : la purge du pending");
 
         let pair = cookie_pair(session);
         assert!(
@@ -941,6 +1079,13 @@ mod tests {
             head,
             format!("{pair}; HttpOnly; Secure; SameSite=Strict; Path=/"),
             "`Secure` posé par `state.secure_cookies: true`, attributs dans l'ordre contractuel"
+        );
+        assert_eq!(
+            clear_refresh,
+            "miryad_refresh=; HttpOnly; Secure; SameSite=Strict; Path=/auth/refresh; Max-Age=0",
+            "`Scenario` « le rafraîchissement d'un autre ne survit pas à une connexion » : sans \
+             jeton, `miryad_refresh` est retiré avec les mêmes attributs que la pose (`Secure` \
+             après `HttpOnly`)"
         );
         assert_eq!(
             purge,
@@ -971,9 +1116,16 @@ mod tests {
         assert!(got.body.is_empty(), "corps vide");
 
         let cookies = got.set_cookies();
-        assert_eq!(cookies.len(), 2, "session puis purge du pending : {cookies:?}");
+        assert_eq!(
+            cookies.len(),
+            3,
+            "session, retrait du rafraîchissement, puis purge du pending : {cookies:?}"
+        );
         let session = cookies.first().expect("première ligne : la session");
-        let purge = cookies.last().expect("seconde ligne : la purge du pending");
+        let clear_refresh = cookies
+            .get(1)
+            .expect("seconde ligne : le retrait du rafraîchissement");
+        let purge = cookies.last().expect("troisième ligne : la purge du pending");
 
         assert!(
             cookie_pair(session).starts_with(&format!("{SESSION_COOKIE_NAME}=")),
@@ -982,6 +1134,11 @@ mod tests {
         assert!(
             !session.contains("; Secure"),
             "`secure_cookies: false` : aucune attribution `Secure` sur la session : {session}"
+        );
+        assert_eq!(
+            clear_refresh, "miryad_refresh=; HttpOnly; SameSite=Strict; Path=/auth/refresh; Max-Age=0",
+            "`Scenario` « le rafraîchissement d'un autre ne survit pas à une connexion » : sans \
+             jeton, `miryad_refresh` est retiré, sans `Secure` sous `secure_cookies: false`"
         );
         assert_eq!(
             purge,
@@ -1232,6 +1389,506 @@ mod tests {
         assert!(
             !purge.contains(SESSION_COOKIE_NAME),
             "aucun cookie de session n'est posé sur le chemin d'échec : {purge}"
+        );
+    }
+
+    // ——— Rafraîchissement (tâche 0.13.0, `mod.sdd` « POST /auth/refresh » / « callback et logout
+    // ——— avec rafraîchissement »)
+
+    /// En-tête `Cookie` portant un `miryad_refresh` scellé sous `key` avec le jeton et le sujet
+    /// donnés — même mécanisme de scellement que la pose du handler (payload `JSON` à deux
+    /// clés, nom comme AAD).
+    fn refresh_header(token: &str, subject: &str, key: &::cookie::Key) -> String {
+        let clear = format!(r#"{{"token":"{token}","subject":"{subject}"}}"#);
+        let mut jar = CookieJar::new();
+        jar.private_mut(key)
+            .add(Cookie::new(crate::auth::cookie::REFRESH_COOKIE_NAME, clear));
+        format!(
+            "{}={}",
+            crate::auth::cookie::REFRESH_COOKIE_NAME,
+            jar.get(crate::auth::cookie::REFRESH_COOKIE_NAME)
+                .expect("refresh scellé présent dans le delta du jar")
+                .value()
+        )
+    }
+
+    /// Les deux lignes de retrait attendues sur un chemin `401` de rafraîchissement
+    /// (`secure_cookies: false`) : session puis rafraîchissement, aux attributs complets.
+    fn refresh_rejected_cookies() -> Vec<String> {
+        vec![
+            "miryad_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0".to_string(),
+            "miryad_refresh=; HttpOnly; SameSite=Strict; Path=/auth/refresh; Max-Age=0".to_string(),
+        ]
+    }
+
+    /// `Scenario` : « POST /auth/refresh » — cookie `miryad_refresh` valide : `204`, cookie de
+    /// session neuf, cookie de rafraîchissement renouvelé (relu à l'identique sous la clé de
+    /// l'état), et groupes resynchronisés comme au callback : le journal du mock porte des
+    /// requêtes sur les tables de comptes et d'appartenances.
+    #[cfg(feature = "db")]
+    #[tokio::test]
+    async fn refresh_success_sets_new_session_and_renews_refresh_cookie() {
+        let login_result = OidcLoginResult {
+            identity: OidcIdentity {
+                id_token: make_jwt(now_secs() + 3600),
+                subject: "user-1".to_string(),
+                email: Some("user-1@example.com".to_string()),
+                preferred_username: Some("alice".to_string()),
+            },
+            groups: vec!["admin".to_string()],
+            refresh_token: Some("jeton-renouvelle".to_string()),
+        };
+        // Même base préparée que le succès du callback : `resolve_user`, relecture et verrou de
+        // la réconciliation, groupe, appartenance.
+        let db = MockDatabase::new(DatabaseBackend::Sqlite)
+            .append_query_results([[user::Model {
+                id: 1,
+                subject: "user-1".to_string(),
+                email: Some("user-1@example.com".to_string()),
+                display_name: None,
+                created_at: chrono::Utc::now(),
+            }]])
+            .append_query_results([[user::Model {
+                id: 1,
+                subject: "user-1".to_string(),
+                email: Some("user-1@example.com".to_string()),
+                display_name: None,
+                created_at: chrono::Utc::now(),
+            }]])
+            .append_query_results([[group::Model {
+                id: 10,
+                name: "admin".to_string(),
+                created_at: chrono::Utc::now(),
+            }]])
+            .append_query_results([[membership::Model {
+                id: 100,
+                user_id: 1,
+                group_id: 10,
+            }]])
+            .into_connection();
+        let probe = db.clone();
+
+        let mut state = state_on(MockOidcClient::with_refresh_result(Ok(login_result)), false);
+        state.db = db;
+        let app = app_on(state);
+        let key = ::cookie::Key::from(&[0u8; 64]);
+        let header = refresh_header("ancien-jeton", "user-1", &key);
+
+        let got = served(
+            Request::builder()
+                .method("POST")
+                .uri("/auth/refresh")
+                .header("Cookie", header),
+            app,
+        )
+        .await;
+
+        assert_eq!(
+            got.status,
+            StatusCode::NO_CONTENT,
+            "204, corps vide : {}",
+            got.body
+        );
+        assert!(got.body.is_empty(), "corps vide");
+
+        let cookies = got.set_cookies();
+        assert_eq!(
+            cookies.len(),
+            2,
+            "session neuve puis rafraîchissement renouvelé : {cookies:?}"
+        );
+        let session = cookies.first().expect("première ligne : la session");
+        let refresh = cookies.get(1).expect("seconde ligne : le rafraîchissement");
+        assert!(
+            cookie_pair(session).starts_with(&format!("{SESSION_COOKIE_NAME}=")),
+            "le cookie de session neuf est posé : {session}"
+        );
+        assert!(
+            refresh.starts_with(&format!("{}=", crate::auth::cookie::REFRESH_COOKIE_NAME)),
+            "le cookie de rafraîchissement renouvelé est posé : {refresh}"
+        );
+        assert!(
+            refresh.ends_with("; HttpOnly; SameSite=Strict; Path=/auth/refresh; Max-Age=604800"),
+            "attributs complets du rafraîchissement renouvelé : {refresh}"
+        );
+
+        // Le cookie renouvelé se relit à l'identique sous la clé de l'état.
+        let (token, subject) = crate::auth::cookie::extract_refresh(Some(&cookie_pair(refresh)), &key)
+            .expect("le cookie posé par le handler se relit");
+        assert_eq!(token, "jeton-renouvelle");
+        assert_eq!(subject, "user-1");
+
+        // Groupes resynchronisés comme au callback : le journal du mock porte les tables.
+        let statements: Vec<String> = probe
+            .into_transaction_log()
+            .iter()
+            .flat_map(|tx| tx.statements().iter().map(|stmt| stmt.sql.clone()))
+            .collect();
+        assert!(
+            statements.iter().any(|sql| sql.contains("miryad_users")),
+            "resolve_user a lu la table des comptes : {statements:?}"
+        );
+        assert!(
+            statements.iter().any(|sql| sql.contains("group")),
+            "sync_group_memberships a lu les groupes : {statements:?}"
+        );
+    }
+
+    /// `Scenario` : « POST /auth/refresh » — sans cookie : `401`, les deux cookies retirés, base
+    /// non approchée (une base non préparée rendrait `500`).
+    #[tokio::test]
+    async fn refresh_without_cookie_is_401_and_clears_both_cookies() {
+        let got = served(Request::builder().method("POST").uri("/auth/refresh"), make_app()).await;
+
+        assert_eq!(got.status, StatusCode::UNAUTHORIZED, "401 sans cookie");
+        assert_eq!(
+            got.set_cookies(),
+            refresh_rejected_cookies(),
+            "les deux cookies sont retirés, session puis rafraîchissement"
+        );
+    }
+
+    /// `Scenario` : « POST /auth/refresh » — cookie altéré (scellé sous une autre clé, indéchiffrable) :
+    /// `401`, les deux cookies retirés.
+    #[tokio::test]
+    async fn refresh_with_tampered_cookie_is_401_and_clears_both_cookies() {
+        let foreign = refresh_header("ancien-jeton", "user-1", &::cookie::Key::from(&[7u8; 64]));
+        let got = served(
+            Request::builder()
+                .method("POST")
+                .uri("/auth/refresh")
+                .header("Cookie", foreign),
+            make_app(),
+        )
+        .await;
+
+        assert_eq!(
+            got.status,
+            StatusCode::UNAUTHORIZED,
+            "401 sur cookie altéré — la cause n'est pas distinguable par le client"
+        );
+        assert_eq!(
+            got.set_cookies(),
+            refresh_rejected_cookies(),
+            "les deux cookies sont retirés"
+        );
+    }
+
+    /// `Scenario` : « POST /auth/refresh » — refusé par le fournisseur (`refresh` rend
+    /// `AuthError::InvalidSession`, `oidc.sdd` `Scenario` « rafraîchissement refusé ») : `401`
+    /// (jamais le `502` d'`AuthError::Oidc`), les deux cookies retirés, base non approchée.
+    #[tokio::test]
+    async fn refresh_refused_by_provider_is_401_and_clears_both_cookies() {
+        let state = state_on(
+            MockOidcClient::with_refresh_result(Err(AuthError::InvalidSession)),
+            false,
+        );
+        let app = app_on(state);
+        let key = ::cookie::Key::from(&[0u8; 64]);
+        let header = refresh_header("ancien-jeton", "user-1", &key);
+
+        let got = served(
+            Request::builder()
+                .method("POST")
+                .uri("/auth/refresh")
+                .header("Cookie", header),
+            app,
+        )
+        .await;
+
+        assert_eq!(
+            got.status,
+            StatusCode::UNAUTHORIZED,
+            "un refus de rafraîchissement est un rejet de session, pas une panne fournisseur"
+        );
+        assert_eq!(
+            got.set_cookies(),
+            refresh_rejected_cookies(),
+            "les deux cookies sont retirés"
+        );
+    }
+
+    /// `Scenario` : « fournisseur injoignable au rafraîchissement » — `refresh` rend
+    /// `AuthError::Oidc` (panne, pas un refus) : `502`, aucun `Set-Cookie` — la session et le
+    /// cookie de rafraîchissement restent. Base non approchée (le chemin d'erreur rend avant).
+    #[tokio::test]
+    async fn refresh_provider_outage_is_502_without_set_cookie() {
+        let state = state_on(
+            MockOidcClient::with_refresh_result(Err(AuthError::Oidc(
+                "MRD-AUTH-009: OIDC refresh failed: connection closed".to_string(),
+            ))),
+            false,
+        );
+        let app = app_on(state);
+        let key = ::cookie::Key::from(&[0u8; 64]);
+        let header = refresh_header("ancien-jeton", "user-1", &key);
+
+        let got = served(
+            Request::builder()
+                .method("POST")
+                .uri("/auth/refresh")
+                .header("Cookie", header),
+            app,
+        )
+        .await;
+
+        assert_eq!(
+            got.status,
+            StatusCode::BAD_GATEWAY,
+            "une panne fournisseur est un 502, pas un 401"
+        );
+        assert!(
+            got.body
+                .starts_with("MRD-AUTH-003: OIDC error: MRD-AUTH-009: OIDC refresh failed: "),
+            "le 502 porte la table d'`IntoResponse` de ./error.rs : {}",
+            got.body
+        );
+        got.assert_no_set_cookie();
+    }
+
+    /// `Task` 0.13.0 (`oidc.sdd`) : « un implémenteur existant compile » — `FailingOidcClient`
+    /// ne définit pas `refresh` (corps par défaut du trait) : le routeur répond `401` + retrait
+    /// des deux cookies, sans jamais paniquer.
+    #[tokio::test]
+    async fn refresh_with_client_without_refresh_implementation_is_401() {
+        let state = MiryadAuthState {
+            oidc_client: Arc::new(FailingOidcClient),
+            cookie_key: ::cookie::Key::from(&[0u8; 64]),
+            post_login_redirect: "/login-done".to_string(),
+            post_logout_redirect: "/".to_string(),
+            #[cfg(feature = "db")]
+            db: unprepared_db(),
+            secure_cookies: false,
+            #[cfg(feature = "db")]
+            token_pepper: String::new(),
+        };
+        let app = app_on(state);
+        let key = ::cookie::Key::from(&[0u8; 64]);
+        let header = refresh_header("ancien-jeton", "user-1", &key);
+
+        let got = served(
+            Request::builder()
+                .method("POST")
+                .uri("/auth/refresh")
+                .header("Cookie", header),
+            app,
+        )
+        .await;
+
+        assert_eq!(
+            got.status,
+            StatusCode::UNAUTHORIZED,
+            "le corps par défaut refuse, la route rend 401"
+        );
+        assert_eq!(
+            got.set_cookies(),
+            refresh_rejected_cookies(),
+            "les deux cookies sont retirés"
+        );
+    }
+
+    /// `Scenario` : « callback et logout avec rafraîchissement » — un fournisseur qui rend un
+    /// jeton de rafraîchissement : le callback pose `miryad_refresh` entre la session et la
+    /// purge du pending, et le cookie se relit à l'identique sous la clé de l'état. Le cas
+    /// « fournisseur qui n'en rend pas » (cookie non posé) est verrouillé par les tests de
+    /// succès callback existants, construits sans jeton de rafraîchissement.
+    #[cfg(feature = "db")]
+    #[tokio::test]
+    async fn callback_with_refresh_token_sets_refresh_cookie() {
+        let exp = now_secs() + 3600;
+        let login_result = OidcLoginResult {
+            identity: OidcIdentity {
+                id_token: make_jwt(exp),
+                subject: "user-1".to_string(),
+                email: Some("user-1@example.com".to_string()),
+                preferred_username: Some("alice".to_string()),
+            },
+            groups: vec!["admin".to_string()],
+            refresh_token: Some("jeton-fournisseur".to_string()),
+        };
+        let db = MockDatabase::new(DatabaseBackend::Sqlite)
+            .append_query_results([[user::Model {
+                id: 1,
+                subject: "user-1".to_string(),
+                email: Some("user-1@example.com".to_string()),
+                display_name: None,
+                created_at: chrono::Utc::now(),
+            }]])
+            .append_query_results([[user::Model {
+                id: 1,
+                subject: "user-1".to_string(),
+                email: Some("user-1@example.com".to_string()),
+                display_name: None,
+                created_at: chrono::Utc::now(),
+            }]])
+            .append_query_results([[group::Model {
+                id: 10,
+                name: "admin".to_string(),
+                created_at: chrono::Utc::now(),
+            }]])
+            .append_query_results([[membership::Model {
+                id: 100,
+                user_id: 1,
+                group_id: 10,
+            }]])
+            .into_connection();
+
+        let mut state = state_on(MockOidcClient::with_login_result(login_result), false);
+        state.db = db;
+        let app = app_on(state);
+        let key = ::cookie::Key::from(&[0u8; 64]);
+        let header = pending_header("csrf-ok:nonce-ok:verifier-ok", &key);
+
+        let got = served(
+            Request::builder()
+                .uri("/auth/callback?code=valide&state=csrf-ok")
+                .header("Cookie", header),
+            app,
+        )
+        .await;
+
+        assert_eq!(got.status, StatusCode::FOUND);
+        let cookies = got.set_cookies();
+        assert_eq!(
+            cookies.len(),
+            3,
+            "session, rafraîchissement, puis purge du pending : {cookies:?}"
+        );
+        assert!(
+            cookie_pair(&cookies[0]).starts_with(&format!("{SESSION_COOKIE_NAME}=")),
+            "la session est posée en premier : {}",
+            cookies[0]
+        );
+        let refresh = &cookies[1];
+        assert!(
+            refresh.starts_with(&format!("{}=", crate::auth::cookie::REFRESH_COOKIE_NAME)),
+            "le jeton du fournisseur pose `miryad_refresh` : {refresh}"
+        );
+        assert!(
+            refresh.ends_with("; HttpOnly; SameSite=Strict; Path=/auth/refresh; Max-Age=604800"),
+            "attributs complets du rafraîchissement posé : {refresh}"
+        );
+        assert_eq!(
+            cookies[2],
+            format!("{PENDING_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"),
+            "la purge du pending reste en dernier"
+        );
+
+        let (token, subject) = crate::auth::cookie::extract_refresh(Some(&cookie_pair(refresh)), &key)
+            .expect("le cookie posé par le callback se relit");
+        assert_eq!(token, "jeton-fournisseur");
+        assert_eq!(subject, "user-1");
+    }
+
+    /// `Scenario` : « le rafraîchissement d'un autre ne survit pas à une connexion » (seconde
+    /// branche) — un jeton trop gros pour un cookie : la valeur scellée dépasse le plafond de
+    /// `cookie.sdd` (4000 octets), `build_refresh_cookie` ne rend donc rien, et le callback
+    /// retire `miryad_refresh` (`Max-Age=0`) au lieu de le poser — le rafraîchissement d'un
+    /// autre navigateur ne survit pas à cette connexion.
+    #[cfg(feature = "db")]
+    #[tokio::test]
+    async fn callback_with_oversized_refresh_token_clears_refresh_cookie() {
+        let exp = now_secs() + 3600;
+        // 3100 caractères : la valeur scellée (base64 du chiffré AES-256-GCM) dépasse les
+        // 4000 octets de `REFRESH_MAX_VALUE_BYTES` — seuil réel ≈ 2950 caractères de jeton.
+        let login_result = OidcLoginResult {
+            identity: OidcIdentity {
+                id_token: make_jwt(exp),
+                subject: "user-1".to_string(),
+                email: Some("user-1@example.com".to_string()),
+                preferred_username: Some("alice".to_string()),
+            },
+            groups: vec!["admin".to_string()],
+            refresh_token: Some("x".repeat(3100)),
+        };
+        // Même base préparée que le succès du callback : `resolve_user`, relecture et verrou de
+        // la réconciliation, groupe, appartenance.
+        let db = MockDatabase::new(DatabaseBackend::Sqlite)
+            .append_query_results([[user::Model {
+                id: 1,
+                subject: "user-1".to_string(),
+                email: Some("user-1@example.com".to_string()),
+                display_name: None,
+                created_at: chrono::Utc::now(),
+            }]])
+            .append_query_results([[user::Model {
+                id: 1,
+                subject: "user-1".to_string(),
+                email: Some("user-1@example.com".to_string()),
+                display_name: None,
+                created_at: chrono::Utc::now(),
+            }]])
+            .append_query_results([[group::Model {
+                id: 10,
+                name: "admin".to_string(),
+                created_at: chrono::Utc::now(),
+            }]])
+            .append_query_results([[membership::Model {
+                id: 100,
+                user_id: 1,
+                group_id: 10,
+            }]])
+            .into_connection();
+
+        let mut state = state_on(MockOidcClient::with_login_result(login_result), false);
+        state.db = db;
+        let app = app_on(state);
+        let key = ::cookie::Key::from(&[0u8; 64]);
+        let header = pending_header("csrf-ok:nonce-ok:verifier-ok", &key);
+
+        let got = served(
+            Request::builder()
+                .uri("/auth/callback?code=valide&state=csrf-ok")
+                .header("Cookie", header),
+            app,
+        )
+        .await;
+
+        assert_eq!(got.status, StatusCode::FOUND);
+        let cookies = got.set_cookies();
+        assert_eq!(
+            cookies.len(),
+            3,
+            "session, retrait du rafraîchissement, puis purge du pending : {cookies:?}"
+        );
+        assert!(
+            cookie_pair(&cookies[0]).starts_with(&format!("{SESSION_COOKIE_NAME}=")),
+            "la session est posée en premier : {}",
+            cookies[0]
+        );
+        assert_eq!(
+            cookies[1], "miryad_refresh=; HttpOnly; SameSite=Strict; Path=/auth/refresh; Max-Age=0",
+            "un jeton trop gros pour un cookie retire `miryad_refresh` au lieu de le poser"
+        );
+        assert!(
+            !got.set_cookies()
+                .iter()
+                .any(|line| line.contains("Max-Age=604800")),
+            "aucune pose de rafraîchissement : {cookies:?}"
+        );
+        assert_eq!(
+            cookies[2],
+            format!("{PENDING_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"),
+            "la purge du pending reste en dernier"
+        );
+    }
+
+    /// `Task` 0.13.0 (`mod.sdd`) : la route de rafraîchissement est `POST` — `GET` rend `405`
+    /// avec `Allow` = `POST` (à la différence de `get()`, `post()` d'axum 0.8.9 n'ajoute pas
+    /// `HEAD` à l'`Allow` — même convention que la découverte OIDC, vérifiée au source amont).
+    #[tokio::test]
+    async fn refresh_is_post_only() {
+        let got = served(Request::builder().uri("/auth/refresh"), make_app()).await;
+
+        assert_eq!(got.status, StatusCode::METHOD_NOT_ALLOWED, "GET /auth/refresh");
+        assert_eq!(
+            got.headers
+                .get("Allow")
+                .unwrap_or_else(|| panic!("`Allow` posé par le `MethodRouter` sur GET /auth/refresh"))
+                .to_str()
+                .expect("ascii dans `Allow`"),
+            "POST",
+            "`post()` seul monté : axum n'ajoute pas `HEAD` à l'`Allow` d'un `post()`"
         );
     }
 }

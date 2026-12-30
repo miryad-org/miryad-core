@@ -387,6 +387,7 @@ Handles:
     `MRD-AUTH-009: ...` (échange) après au plus la durée configurée, jamais une attente indéfinie
 
 Tasks:
+  [x] 0.13.0 `OidcClientTrait::refresh` (corps par défaut : refus, un implémenteur existant compile) et `OidcLoginResult` porte le jeton de rafraîchissement éventuel (jamais tracé ni affiché par `Debug`) ; tests d'abord.
   [x] #153 : tests des trois Scenario du transport d'abord, puis le code (`send_http_request`, `build_http_client`, trace d'échange).
   [x] AJOUT REQUIS (Sébastien, 2026-09-27) : exposer le claim standard `preferred_username`
     sur @OidcIdentity (@Option<@String>, même patron que @email —
@@ -746,3 +747,21 @@ Scenario: réponse reçue jamais retentée
   Given un point de jeton qui répond `400` ou ferme la connexion après avoir lu la requête
   When @exchange_code
   Then exactement une requête
+
+Scenario: rafraîchir une session
+  Given un fournisseur qui rend un `id_token` neuf et un nouveau jeton de rafraîchissement
+  When `refresh(jeton, sujet attendu)` est appelé
+  Then l'identité neuve est rendue avec le nouveau jeton (l'ancien si le fournisseur n'en rend pas) ; signature, `iss`, `aud`
+    et `exp` sont vérifiés (aucun `nonce` au rafraîchissement)
+
+Scenario: rafraîchissement refusé
+  Given un fournisseur qui refuse le jeton, puis une réponse sans `id_token`, puis un `id_token` d'un autre sujet
+  When `refresh` est appelé
+  Then `AuthError::InvalidSession` à chaque fois, sans jeton dans aucun texte ni trace ; un client sans capacité de
+    rafraîchissement (corps par défaut du trait) rend la même erreur
+
+Scenario: panne au rafraîchissement
+  Given un point de jeton qui ferme la connexion, ou répond `500` avec un corps qui n'est pas une erreur OAuth, puis un
+    `id_token` signé d'une clé inconnue (`kid` absent du JWKS)
+  When `refresh` est appelé
+  Then `AuthError::Oidc` (panne, pas un refus) ; la clé inconnue arme le signal de rotation JWKS

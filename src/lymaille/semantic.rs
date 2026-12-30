@@ -30,8 +30,11 @@ use tokio::time::timeout;
 use vynil_core::rt::block_on;
 
 use crate::embedding::config::EmbeddingService;
+use crate::embedding::provider::Embedding;
 use crate::embedding::provider::EmbeddingProvider;
+use crate::embedding::provider::ProviderError;
 use crate::embedding::provider::embed_checked;
+use crate::embedding::provider::embed_query_checked;
 use crate::embedding::reconcile::reconcile_scope;
 use crate::embedding::search::MAX_SEARCH_LIMIT;
 use crate::embedding::search::SearchParams;
@@ -437,7 +440,9 @@ async fn classer(
 ) -> Result<Vec<(f64, String)>, &'static str> {
     let modele = fournisseur.model_id().to_owned();
     let dimensions = i32::try_from(fournisseur.dimensions()).map_err(|_| "dimensions")?;
-    let requete = vectoriser(fournisseur, delai, &[query.to_owned()])
+    // La question est une requête (`./semantic.sdd`, tâche 0.13.0) : voie `embed_query` ; les
+    // textes des skills restent la voie document `embed`.
+    let requete = vectoriser_requete(fournisseur, delai, &[query.to_owned()])
         .await?
         .pop()
         .ok_or("vecteur_invalide")?;
@@ -486,14 +491,34 @@ async fn classer(
     Ok(classes)
 }
 
-/// Vectorise `textes` sous l'échéance `delai`, par `embed_checked` ; catégorie fixe en cas
-/// d'échec, de délai ou de vecteur refusé.
+/// Vectorise `textes` sous l'échéance `delai`, par `embed_checked` (voie **document**) ;
+/// catégorie fixe en cas d'échec, de délai ou de vecteur refusé.
 async fn vectoriser(
     fournisseur: &dyn EmbeddingProvider,
     delai: Duration,
     textes: &[String],
 ) -> Result<Vec<Vec<f64>>, &'static str> {
-    match timeout(delai, embed_checked(fournisseur, textes)).await {
+    sous_echeance(delai, embed_checked(fournisseur, textes)).await
+}
+
+/// Vectorise `textes` comme **requête** sous l'échéance `delai`, par
+/// `embed_query_checked` (tâche 0.13.0, `./semantic.sdd`) ; même catégorie fixe en cas
+/// d'échec, de délai ou de vecteur refusé.
+async fn vectoriser_requete(
+    fournisseur: &dyn EmbeddingProvider,
+    delai: Duration,
+    textes: &[String],
+) -> Result<Vec<Vec<f64>>, &'static str> {
+    sous_echeance(delai, embed_query_checked(fournisseur, textes)).await
+}
+
+/// L'échéance partagée des deux voies : délai dépassé, panne du fournisseur et vecteur
+/// refusé donnent la même catégorie fixe, jamais la requête ni les textes.
+async fn sous_echeance(
+    delai: Duration,
+    rendu: impl std::future::Future<Output = Result<Vec<Embedding>, ProviderError>>,
+) -> Result<Vec<Vec<f64>>, &'static str> {
+    match timeout(delai, rendu).await {
         Err(_elapsed) => Err("delai_depasse"),
         Ok(Err(_)) => Err("fournisseur_defaillant"),
         Ok(Ok(rendus)) => Ok(rendus.into_iter().map(|rendu| rendu.vector).collect()),
@@ -515,6 +540,84 @@ fn score(requete: &[f64], vecteur: &[f64]) -> Result<f64, &'static str> {
 
 #[cfg(test)]
 mod tests {
+    use crate::embedding::provider::Embedding;
+    use crate::embedding::provider::EmbeddingProvider;
+    use crate::embedding::provider::ProviderError;
+    use async_trait::async_trait;
+    use std::sync::Arc;
+    use std::sync::Mutex;
+
+    /// Journal partagé du fournisseur factice [`Distingue`] : nom de la méthode appelée et
+    /// textes reçus.
+    type Journal = Arc<Mutex<Vec<(String, Vec<String>)>>>;
+
+    /// Fournisseur factice local qui distingue `embed_query` de `embed` (tâche 0.13.0,
+    /// `./semantic.sdd`, Scenario « la recherche de mémoire distingue la question ») : chaque
+    /// méthode enregistre son nom et les textes reçus sur un journal partagé, puis rend un
+    /// vecteur valide de [`DISTINCT_DIMENSIONS`] composantes — `vec![1.0, 0.0, 0.0]` par
+    /// `embed`, `vec![0.0, 1.0, 0.0]` par `embed_query`. Le nom de modèle est fixé à la
+    /// construction : la clé du cache global des skills `(sha256, modèle, dimension)` doit
+    /// rester propre aux tests qui l'empilent.
+    struct Distingue {
+        modele: String,
+        journal: Journal,
+    }
+
+    /// Dimension des vecteurs du fournisseur factice [`Distingue`].
+    const DISTINCT_DIMENSIONS: usize = 3;
+
+    impl Distingue {
+        fn nouveau(modele: &str) -> (Self, Journal) {
+            let journal = Arc::new(Mutex::new(Vec::new()));
+            (
+                Self {
+                    modele: modele.to_owned(),
+                    journal: Arc::clone(&journal),
+                },
+                journal,
+            )
+        }
+    }
+
+    #[async_trait]
+    impl EmbeddingProvider for Distingue {
+        fn model_id(&self) -> &str {
+            &self.modele
+        }
+
+        fn dimensions(&self) -> usize {
+            DISTINCT_DIMENSIONS
+        }
+
+        async fn embed(&self, texts: &[String]) -> Result<Vec<Embedding>, ProviderError> {
+            self.journal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(("embed".to_owned(), texts.to_vec()));
+            Ok(texts
+                .iter()
+                .map(|_| Embedding {
+                    vector: vec![1.0, 0.0, 0.0],
+                    truncated: false,
+                })
+                .collect())
+        }
+
+        async fn embed_query(&self, texts: &[String]) -> Result<Vec<Embedding>, ProviderError> {
+            self.journal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(("embed_query".to_owned(), texts.to_vec()));
+            Ok(texts
+                .iter()
+                .map(|_| Embedding {
+                    vector: vec![0.0, 1.0, 0.0],
+                    truncated: false,
+                })
+                .collect())
+        }
+    }
+
     /// `Must` étape 6 : hors du résultat vectoriel, les Memory au mot sortent par `memory_id`
     /// croissant, quel que soit l'ordre rendu par la base.
     #[test]
@@ -531,7 +634,9 @@ mod tests {
         use super::super::SEARCH_UNAVAILABLE;
         use super::super::SKILL_CACHE_MAX;
         use super::super::SkillIndex;
+        use super::Distingue;
         use crate::embedding::config::EmbeddingService;
+        use crate::embedding::provider::EmbeddingProvider;
         use crate::embedding::provider::ProviderError;
         use crate::embedding::test_support::ScriptedProvider;
         use ::lymaille::SemanticSearch as _;
@@ -545,7 +650,7 @@ mod tests {
         const REQUETE: &str = "requête de tri";
 
         /// Service sans base (aucune requête) avec le fournisseur `fournisseur`.
-        fn service(fournisseur: Arc<ScriptedProvider>) -> EmbeddingService {
+        fn service<E: EmbeddingProvider>(fournisseur: Arc<E>) -> EmbeddingService {
             EmbeddingService::new(MockDatabase::new(DbBackend::Postgres).into_connection())
                 .expect("le service d'embedding se monte")
                 .with_provider(fournisseur)
@@ -623,6 +728,49 @@ mod tests {
                 appels[avant..].to_vec(),
                 vec![vec![REQUETE.to_string()]],
                 "la seconde recherche n'envoie que la requête"
+            );
+        }
+
+        /// Tâche 0.13.0 (`./semantic.sdd`) : dans `SkillIndex`, la question est une requête —
+        /// elle passe par `embed_query`, les textes des skills par `embed`. Première recherche :
+        /// la question puis les textes absents du cache ; seconde recherche : la question seule,
+        /// toujours par `embed_query` (le cache évite de revectoriser les documents, Scenario
+        /// « le cache évite de revectoriser »). Modèle propre au test : la clé du cache global
+        /// `(sha256, modèle, dimension)` ne croise aucun autre test.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn la_question_des_skills_est_une_requete() {
+            let skills = trois_skills();
+            let textes: Vec<String> = skills.iter().map(|(_, texte)| texte.clone()).collect();
+            let (fournisseur, journal) = Distingue::nouveau("skills-distinct-013");
+            let fournisseur = Arc::new(fournisseur);
+            let index = SkillIndex::new(service(Arc::clone(&fournisseur)), skills);
+            let limite = limite(2);
+            index
+                .search(REQUETE, limite)
+                .expect("la première recherche réussit");
+            let premier: Vec<(String, Vec<String>)> = journal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            assert_eq!(
+                premier,
+                vec![
+                    ("embed_query".to_owned(), vec![REQUETE.to_string()]),
+                    ("embed".to_owned(), textes),
+                ],
+                "la question par embed_query, les textes des skills par embed"
+            );
+            index
+                .search(REQUETE, limite)
+                .expect("la seconde recherche réussit");
+            let total: Vec<(String, Vec<String>)> = journal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            assert_eq!(
+                &total[premier.len()..],
+                &[("embed_query".to_owned(), vec![REQUETE.to_string()])],
+                "la seconde recherche n'envoie que la requête, par embed_query"
             );
         }
 
@@ -866,6 +1014,7 @@ mod tests {
     mod banc_pg {
         use super::super::MemoryIndex;
         use super::super::SEARCH_UNAVAILABLE;
+        use super::Distingue;
         use crate::embedding::config::EmbeddingService;
         use crate::embedding::provider::ProviderError;
         use crate::embedding::reconcile::reconcile;
@@ -1018,6 +1167,90 @@ mod tests {
                 identifiants,
                 vec!["neuve"],
                 "la Memory écrite à l'instant est trouvée"
+            );
+        }
+
+        /// Scenario « la recherche de mémoire distingue la question » (tâche 0.13.0) : un
+        /// fournisseur qui distingue `embed_query` et des Memory dont les vecteurs manquent ;
+        /// la recherche de l'index passe la question par `embed_query` (voie `vector_ids`,
+        /// `./search.sdd`) et les Memory à vectoriser par `embed` (réconciliation de la portée,
+        /// `./reconcile.sdd`).
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[ignore = "exige PostgreSQL (MIRYAD_TEST_PG_URL)"]
+        async fn la_recherche_de_memoire_distingue_la_question() {
+            let db = base().await;
+            let alice = SeaMemoryStore::new(db.clone(), "alice".to_string());
+            let une = Memory::new("une", "titre une", "corps une").expect("une Memory valide");
+            let deux = Memory::new("deux", "titre deux", "corps deux").expect("une Memory valide");
+            alice
+                .put(&MemoryScope::user("alpha"), &une)
+                .await
+                .expect("la Memory d'alice s'écrit");
+            alice
+                .put(&MemoryScope::user("alpha"), &deux)
+                .await
+                .expect("la Memory d'alice s'écrit");
+
+            let (fournisseur, journal) = Distingue::nouveau("memoire-distinct-013");
+            let fournisseur = Arc::new(fournisseur);
+            let service = register_lymaille_memories(
+                EmbeddingService::new(db.clone())
+                    .expect("le service d'embedding se monte")
+                    .with_provider(fournisseur)
+                    .expect("le fournisseur se monte"),
+            )
+            .expect("les Memory s'inscrivent");
+            let index = MemoryIndex::new(
+                service,
+                "alice".to_string(),
+                MemoryLevel::User,
+                "alpha".to_string(),
+            );
+            let rendu = index
+                .search(REQUETE, NonZeroUsize::new(10).expect("une limite non nulle"))
+                .expect("la recherche réussit");
+            let mut identifiants: Vec<&str> = rendu.iter().map(|(_, id)| id.as_str()).collect();
+            identifiants.sort_unstable();
+            assert_eq!(identifiants, vec!["deux", "une"], "les deux Memory reviennent");
+
+            let appels: Vec<(String, Vec<String>)> = journal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let questions: Vec<&Vec<String>> = appels
+                .iter()
+                .filter(|(methode, _)| methode == "embed_query")
+                .map(|(_, textes)| textes)
+                .collect();
+            assert_eq!(
+                questions,
+                vec![&vec![REQUETE.to_string()]],
+                "la question est vectorisée une seule fois, par embed_query : {appels:?}"
+            );
+            let texte_un = memory_embedding_text(&une);
+            let texte_deux = memory_embedding_text(&deux);
+            let documents: Vec<&Vec<String>> = appels
+                .iter()
+                .filter(|(methode, _)| methode == "embed")
+                .map(|(_, textes)| textes)
+                .collect();
+            assert!(
+                !documents.is_empty(),
+                "les Memory manquantes sont vectorisées par embed : {appels:?}"
+            );
+            let vus: std::collections::HashSet<&str> = documents
+                .iter()
+                .flat_map(|lot| lot.iter())
+                .map(String::as_str)
+                .collect();
+            assert_eq!(
+                vus.len(),
+                2,
+                "les deux Memory sont vectorisées, jamais un autre texte : {appels:?}"
+            );
+            assert!(
+                vus.contains(texte_un.as_str()) && vus.contains(texte_deux.as_str()),
+                "les textes vectorisés sont ceux des Memory : {appels:?}"
             );
         }
 

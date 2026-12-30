@@ -461,8 +461,9 @@ fn scripts_flag(query: &HistoryQuery) -> Result<bool, RestError> {
 
 /// `GET /conversations/{id}/history` : l'état persisté rendu sous les types du flux SSE
 /// (`DEC-30`). Session inconnue ou d'un autre : le même `404` que partout. L'option
-/// `?scripts=true` (issue #144) ajoute, après le résumé de chaque appel `rhai_pad`, l'événement
-/// `Script` relu de l'état ; sans elle, le rendu est strictement celui d'avant l'amendement.
+/// `?scripts=true` (issue #144) ajoute, après le résumé de chaque appel `rhai_pad` ou
+/// `rhai_prod_inspect` (celui-ci marqué `inspection`, tâche 0.13.0), l'événement `Script` relu
+/// de l'état ; sans elle, le rendu est strictement celui d'avant l'amendement.
 pub(super) async fn history(
     State(auth): State<MiryadAuthState>,
     principal: AuthPrincipal,
@@ -570,7 +571,11 @@ async fn load_state(
 /// son message. Les teneurs (`text`, `response`) passent par le `Redactor` du chemin d'affichage ;
 /// ni arguments d'outil ni contenu de `ToolResult` ne sortent. `System` (prompt), `Boundary` et
 /// `Discarded` (réponse écartée, conservée pour audit seulement — son raisonnement compris) ne
-/// sont jamais rendus et ne comptent pas comme tour. Chaque événement porte l'instant de son
+/// sont jamais rendus et ne comptent pas comme tour. Les messages que `lymaille` ajoute pour
+/// porter les images rendues par les appels d'outils d'un tour (texte fixe
+/// `[images rendues par les outils]`, éventuellement suivi d'une note, **et** images portées)
+/// sont muets : ils n'ouvrent pas de tour et ne coupent pas la recherche du dernier texte du
+/// tour (tâche 0.13.0). Chaque événement porte l'instant de son
 /// message (`Message::at()`) ; un message sans instant (état antérieur au format 1.2) garde
 /// l'instant de création de la session.
 fn history_events(state: &SessionState) -> Vec<SessionEvent> {
@@ -602,6 +607,13 @@ fn render_history(state: &SessionState, redactor: &Redactor, plafond: Option<u64
     let mut fin: Option<SessionEvent> = None;
     for (index, message) in messages.iter().enumerate() {
         let at = message.at().map_or_else(|| created.clone(), timestamp_rfc3339);
+        // Tâche 0.13.0 (`Scenario` « le message d'images des outils n'ouvre pas de tour »,
+        // `./routes.sdd`) : le message que `lymaille` ajoute pour porter les images rendues par
+        // les appels d'outils du tour est **muet** — il n'ouvre pas de tour (ni `user_message`,
+        // ni incrément de tour, ni fermeture du tour en cours) et ne rend aucun événement.
+        if message_images_outils(message) {
+            continue;
+        }
         match message {
             Message::User { content, .. } => {
                 if let Some(fin) = fin.take() {
@@ -746,15 +758,31 @@ fn reasoning_event(
     })
 }
 
+/// Le message est-il celui que `lymaille` ajoute pour porter les images rendues par les appels
+/// d'outils d'un tour (tâche 0.13.0, `./routes.sdd`, `Scenario` « le message d'images des outils
+/// n'ouvre pas de tour ») ? Le texte fixe `[images rendues par les outils]`, éventuellement suivi
+/// d'une note d'images ignorées, **et** des références d'images portées. Un message
+/// d'utilisateur qui commence par ce texte sans porter d'image n'est pas celui de l'amont : il
+/// reste un message utilisateur ordinaire.
+fn message_images_outils(message: &Message) -> bool {
+    matches!(
+        message,
+        Message::User {
+            content, images, ..
+        } if content.starts_with(TOOL_IMAGES_MESSAGE) && !images.is_empty()
+    )
+}
+
 /// Le message d'assistant à l'indice `index` porte-t-il le **dernier** texte non vide de son
 /// tour ? La recherche s'arrête au prochain `Message::User` (ouverture du tour suivant) ;
 /// `Discarded`/`System`/`ToolResult`/`Boundary` sont sautés (issue #122, amendement du
-/// 2026-12-13).
+/// 2026-12-13). Le message d'images des outils ne coupe pas la recherche (tâche 0.13.0) : il
+/// n'ouvre pas de tour, il est invisible à la logique de tour.
 fn dernier_texte_du_tour(messages: &[Message], index: usize) -> bool {
     !messages
         .iter()
         .skip(index.saturating_add(1))
-        .take_while(|later| !matches!(later, Message::User { .. }))
+        .take_while(|later| !matches!(later, Message::User { .. }) || message_images_outils(later))
         .any(|later| matches!(later, Message::Assistant { content, .. } if !content.is_empty()))
 }
 
@@ -777,11 +805,11 @@ fn fin_de_tour_event(session: &str, at: &str, turn: u64, response: String) -> Se
 }
 
 /// Rendu de l'état persisté avec l'option `scripts=true` (issue #144, amendement de
-/// `./routes.sdd`, tâches #151/#152) : le rendu standard — `render_history`, **inchangé** pour
-/// le cas sans option — complété d'un événement de détail **après** le `ToolCallSummary` de
-/// chaque appel `rhai_pad` (le `Script` relu) et de chaque appel `skill` (l'événement `Skill`
-/// reconstruit). Les arguments des autres outils et le contenu de leurs `ToolResult` ne sortent
-/// jamais.
+/// `./routes.sdd`, tâches #151/#152 et 0.13.0) : le rendu standard — `render_history`,
+/// **inchangé** pour le cas sans option — complété d'un événement de détail **après** le
+/// `ToolCallSummary` de chaque appel `rhai_pad` ou `rhai_prod_inspect` (le `Script` relu, ce
+/// dernier marqué `inspection`) et de chaque appel `skill` (l'événement `Skill` reconstruit).
+/// Les arguments des autres outils et le contenu de leurs `ToolResult` ne sortent jamais.
 fn render_history_scripts(
     state: &SessionState,
     redactor: &Redactor,
@@ -802,16 +830,28 @@ fn render_history_scripts(
 /// privée, le nom est recopié ici comme `RHAI_PAD_TOOL` l'est pour le pad.
 const SKILL_TOOL: &str = "skill";
 
+/// Nom de l'outil d'inspection `rhai_prod_inspect` de `lymaille` (tâche 0.13.0) : la constante
+/// amont est privée, le nom est recopié ici comme `RHAI_PAD_TOOL` et `SKILL_TOOL` le sont.
+const INSPECT_TOOL: &str = "rhai_prod_inspect";
+
+/// Texte fixe du message utilisateur que `lymaille` ajoute pour porter les images rendues par
+/// les appels d'outils d'un tour (tâche 0.13.0, `./routes.sdd`) : la constante amont est
+/// privée, le texte est recopié ici. Il peut être suivi d'une note d'images ignorées.
+const TOOL_IMAGES_MESSAGE: &str = "[images rendues par les outils]";
+
 /// L'événement de détail relu de l'état persisté pour un `ToolCallSummary` (issue #144,
-/// amendement de `./routes.sdd`, tâches #151/#152) : le `Script` relu d'un appel `rhai_pad`,
-/// l'événement `Skill` reconstruit d'un appel `skill` — `None` pour tout autre outil : l'option
-/// ne livre que ces deux outils (`Must` de `./routes.sdd`).
+/// amendement de `./routes.sdd`, tâches #151/#152 et 0.13.0) : le `Script` relu d'un appel
+/// `rhai_pad` ou d'un appel `rhai_prod_inspect` (marqué `inspection`), l'événement `Skill`
+/// reconstruit d'un appel `skill` — `None` pour tout autre outil : l'option ne livre que ces
+/// trois outils (`Must` de `./routes.sdd`).
 fn detail_event(state: &SessionState, summary: &SessionEvent, redactor: &Redactor) -> Option<SessionEvent> {
     let SessionEventKind::ToolCallSummary { tool, call_id, .. } = &summary.kind else {
         return None;
     };
     if tool == RHAI_PAD_TOOL {
-        Some(script_event(state, summary, call_id, redactor))
+        Some(script_event(state, summary, call_id, redactor, false))
+    } else if tool == INSPECT_TOOL {
+        Some(script_event(state, summary, call_id, redactor, true))
     } else if tool == SKILL_TOOL {
         Some(skill_event(state, summary, call_id, redactor))
     } else {
@@ -819,23 +859,27 @@ fn detail_event(state: &SessionState, summary: &SessionEvent, redactor: &Redacto
     }
 }
 
-/// L'événement `Script` relu de l'état persisté pour un appel `rhai_pad` (issue #144,
-/// amendement de `./routes.sdd`, tâches #151/#152) : `script` = l'argument `script` du
-/// `ToolCall` (chaîne ; absent ou non chaîne → `""`), `result` = le `content` du
-/// `Message::ToolResult` de même `call_id` (`""` s'il n'existe pas encore), l'un et l'autre
-/// passés au `Redactor` du chemin d'affichage via `ScriptRecord::new` (plafond de rendu
-/// `DEFAULT_RENDER_CAP_CHARS`) puis le source borné à 16 384 caractères comme le direct
-/// (`borne_script`) ; `truncated` et `script_truncated` en découlent. `agent` est le nom de
-/// l'agent de la session. `duration_ms` et `error` viennent de l'`outcome` du `ToolResult`
-/// (tâches #151/#152) : la durée de l'appel et son texte d'échec **déjà masqué et borné par
-/// l'amont**, recopié tel quel ; absent (états antérieurs au format qui porte l'`outcome`),
-/// `0` et `None`, comme avant. L'événement porte l'instant et la session du résumé qui le
-/// précède (la variante `Script` ne porte pas de rang de tour).
+/// L'événement `Script` relu de l'état persisté pour un appel `rhai_pad` ou
+/// `rhai_prod_inspect` (issue #144, amendement de `./routes.sdd`, tâches #151/#152 et 0.13.0) :
+/// `script` = l'argument `script` du `ToolCall` (chaîne ; absent ou non chaîne → `""`),
+/// `result` = le `content` du `Message::ToolResult` de même `call_id` (`""` s'il n'existe pas
+/// encore), l'un et l'autre passés au `Redactor` du chemin d'affichage via `ScriptRecord::new`
+/// (plafond de rendu `DEFAULT_RENDER_CAP_CHARS`) puis le source borné à 16 384 caractères comme
+/// le direct (`borne_script`) ; `truncated` et `script_truncated` en découlent. `agent` est le
+/// nom de l'agent de la session. `duration_ms` et `error` viennent de l'`outcome` du
+/// `ToolResult` (tâches #151/#152) : la durée de l'appel et son texte d'échec **déjà masqué et
+/// borné par l'amont**, recopié tel quel ; absent (états antérieurs au format qui porte
+/// l'`outcome`), `0` et `None`, comme avant. `inspection` marque un script qui a tourné dans
+/// une inspection (tâche 0.13.0, `Scenario` « un appel d'inspection se relit marqué ») : vrai
+/// pour `rhai_prod_inspect` seulement, la marque portant sur le même `ScriptInput` que le
+/// direct amont. L'événement porte l'instant et la session du résumé qui le précède (la
+/// variante `Script` ne porte pas de rang de tour).
 fn script_event(
     state: &SessionState,
     summary: &SessionEvent,
     call_id: &str,
     redactor: &Redactor,
+    inspection: bool,
 ) -> SessionEvent {
     let script = tool_call_script(state, call_id);
     let result = tool_result_content(state, call_id);
@@ -843,11 +887,15 @@ fn script_event(
     // 8 000 tient dans un `usize` sur toute plateforme supportée ; le repli est défensif,
     // jamais atteint (aucun `unwrap` en production).
     let render_cap = usize::try_from(DEFAULT_RENDER_CAP_CHARS).unwrap_or(usize::MAX);
-    let record = ScriptRecord::new(
-        redactor,
-        render_cap,
-        ScriptInput::new(state.agent().name(), &script, &result, Duration::ZERO),
-    );
+    let input = ScriptInput::new(state.agent().name(), &script, &result, Duration::ZERO);
+    // Tâche 0.13.0 : un appel `rhai_prod_inspect` se relit marqué `inspection: true`, comme
+    // l'amont marque son propre `ScriptInput` ; un `rhai_pad` ordinaire reste sans marque.
+    let input = if inspection {
+        input.with_inspection()
+    } else {
+        input
+    };
+    let record = ScriptRecord::new(redactor, render_cap, input);
     let (script, script_truncated) = borne_script(&record.script);
     SessionEvent {
         session: summary.session.clone(),
@@ -863,6 +911,9 @@ fn script_event(
                 .as_ref()
                 .and_then(|outcome| outcome.error())
                 .map(str::to_owned),
+            // La route d'historique reconstruit depuis l'état : la marque vient de l'outil
+            // (`rhai_prod_inspect` seulement), pas de l'état persisté.
+            inspection: record.inspection,
         },
     }
 }

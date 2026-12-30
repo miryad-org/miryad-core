@@ -3,6 +3,31 @@
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/). L'API reste
 instable avant `1.0` : un changement de version mineure peut être cassant.
 
+## [0.13.0] — 2026-12-30
+
+Session renouvelée sans rechargement, sous-agents visibles, images des outils, préfixes d'embedding.
+
+### Ruptures
+
+- **`SessionEventKind`** gagne la variante `SubagentStarted`, et `Script` le champ `inspection` (un `match` exhaustif ou une construction littérale sont à compléter).
+- **`OidcLoginResult`** gagne `refresh_token` (structure littérale à compléter).
+- **Serveurs MCP** : ajouter à `allowed_groups` un groupe inexistant est refusé à l'écriture. Une ligne qui en porte déjà un se relit et se met à jour.
+- **`lymaille`** 0.10.0.
+
+### Ajouts
+
+- **Renouvellement de session** : `POST /auth/refresh` rend un cookie de session neuf à partir du cookie chiffré `miryad_refresh`, posé au callback. Il faut que le fournisseur rende un jeton de rafraîchissement : ajouter `offline_access` aux scopes demandés et au provider OIDC.
+- **Sous-agents** : le démarrage d'un run est publié (`subagent_started`), et sa session se relit par son propriétaire.
+- **Images des outils** : une image rendue par un outil MCP atteint un modèle qui voit ; sinon le résultat le dit. Les sous-agents délégués et les pas d'agent de workflow ne les voient pas. Une réponse MCP peut désormais peser 6 Mio (1 Mio auparavant).
+- **Embeddings** : `EmbeddingProvider::embed_query` vectorise une question autrement qu'un document (corps par défaut : `embed`).
+- **Inspection** : ses scripts sont marqués (`inspection: true`) en direct, et relus ainsi par `history?scripts=true`.
+
+### Corrections
+
+- **Sous-agent non délégable** : il n'est plus annoncé au modèle, et l'avis le nomme avec sa raison.
+- **Renouvellement de session** : se connecter retire le cookie de rafraîchissement d'un précédent utilisateur quand le fournisseur n'en rend pas ; un fournisseur injoignable rend `502` sans déconnecter.
+- **Inspection d'un serveur refusé** : le message nomme le serveur demandé et dit de le signaler au lieu de réessayer.
+
 ## [0.12.0] — 2026-12-29
 
 ### Ruptures

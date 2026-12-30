@@ -91,6 +91,7 @@ use ::lymaille::Toolset;
 use ::lymaille::ToolsetContext;
 use ::lymaille::ToolsetStore as _;
 use ::lymaille::TurnConfig;
+use ::lymaille::TurnImageCollector;
 use ::lymaille::TurnLock;
 use ::lymaille::TurnOutput;
 use ::lymaille::TurnPermit;
@@ -793,6 +794,10 @@ async fn assemble_with(
         &delegation_candidats,
     )
     .await?;
+    // Tâche 0.13.0 (`./assemble.sdd`, images des outils) : un collecteur d'images par session
+    // assemblée — le même est donné à la `TurnConfig` et au `McpEnv` de chaque rôle MCP monté,
+    // pour que les images rendues par un tool atteignent le modèle du tour suivant.
+    let image_collector = Arc::new(TurnImageCollector::new());
     // Étapes 4 bis, 4 ter et 5 (jusqu'au montage des rôles) : droit sur les dépendances, registre
     // brut des capacités, modules MCP — aucune capacité n'est présentée telle quelle, seul
     // `assemble` produit la `Presentation`.
@@ -806,6 +811,7 @@ async fn assemble_with(
         token.as_ref(),
         reserved,
         origin,
+        &image_collector,
         #[cfg(feature = "workflow")]
         delegation_modules,
     )
@@ -886,6 +892,9 @@ async fn assemble_with(
     // **chaque** session assemblée — sans lui, un tour soumis avec une image est refusé avant tout
     // (`StoreUnavailable`). Les octets vivent sur la base de l'hôte (`./images.rs`).
     let turn_config = turn_config.with_image_store(Arc::new(SeaImageStore::new(deps.db.clone())));
+    // Tâche 0.13.0 (`./assemble.sdd`) : le même collecteur que celui des `McpEnv` des rôles montés
+    // — le tour le draine après les résultats d'une itération et range les images par le port.
+    let turn_config = turn_config.with_image_collector(Arc::clone(&image_collector));
     // Bail partagé (`./assemble.sdd`, amendement #81 lot 1) : sous `Some(lost)`, le coureur
     // voit la perte du bail porté par le permis du gestionnaire sans reprendre de verrou ;
     // sous `None`, la porte par défaut de `lymaille` est conservée, rien ne change.
@@ -1335,6 +1344,11 @@ async fn resolve_scope(
 /// rôle au lieu d'échouer (`Must` (g)).
 const FORWARD_NEEDS_SESSION: &str = "forward auth needs an interactive session";
 
+/// Constante appariée à `../mcp_access.rs` (privée là-bas) : le texte fixe du refus d'usage d'un
+/// serveur MCP (`SERVER_UNAVAILABLE`) — serveur absent et serveur non autorisé le portent tous
+/// deux, pas d'oracle d'existence.
+const SERVER_UNAVAILABLE: &str = "mcp server unavailable";
+
 /// Avis fixe d'un rôle `forward` retiré en tour automatique (`./assemble.sdd`, `Must` (g)) :
 /// jamais le rôle, le serveur, le sujet ni la tâche.
 const ROLE_FORWARD_OMIS: &str = "mcp role omitted: forward auth has no token";
@@ -1383,6 +1397,7 @@ async fn mount_mcp_roles(
     token: Option<&Zeroizing<String>>,
     registry_names: &[&str],
     origin: TurnOrigin,
+    images: &Arc<TurnImageCollector>,
 ) -> Result<
     (
         Vec<(String, rhai::Module)>,
@@ -1412,7 +1427,10 @@ async fn mount_mcp_roles(
             Arc::clone(&deps.clock),
             session.clone(),
             McpRetryPolicy::default(),
-        );
+        )
+        // Tâche 0.13.0 (`./assemble.sdd`) : le collecteur de la session assemblée — les images
+        // rendues par un tool de ce rôle sont déposées ici à chaque appel qui se complète.
+        .with_image_collector(Arc::clone(images));
         match mount_role_watched(
             &mounts,
             caller,
@@ -1476,8 +1494,9 @@ async fn mount_mcp_roles(
 /// Les avis rendus : les noms hors liste de la restriction (`Selection::ignored()`), puis les
 /// rôles optionnels omis.
 // Spec `assemble.sdd` (tâche migration `lymaille` 0.4.0, DEC-32 ; amendement du 2026-12-07 (g)) :
-// les dix paramètres portent la même séparation d'étapes que `mount_mcp_roles` (garde de
-// collision, `taken`) ; l'origine du tour atteint la politique des rôles.
+// les paramètres portent la même séparation d'étapes que `mount_mcp_roles` (garde de
+// collision, `taken`) ; l'origine du tour atteint la politique des rôles ; le collecteur d'images
+// de la session (tâche 0.13.0) atteint le `McpEnv` de chaque rôle monté.
 #[allow(clippy::too_many_arguments)]
 async fn gather_capabilities(
     deps: &AssembleDeps,
@@ -1489,6 +1508,7 @@ async fn gather_capabilities(
     token: Option<&Zeroizing<String>>,
     reserved: &[&str],
     origin: TurnOrigin,
+    images: &Arc<TurnImageCollector>,
     #[cfg(feature = "workflow")] delegation_modules: Vec<(String, rhai::Module)>,
 ) -> Result<(Capabilities, Vec<Arc<dyn NotificationSource>>, Vec<String>), AssembleError> {
     let mut base: Vec<&str> = reserved.to_vec();
@@ -1561,6 +1581,7 @@ async fn gather_capabilities(
         token,
         &registry_names,
         origin,
+        images,
     )
     .await
     .map_err(|error| au_pas(AssembleStep::McpFailed, error))?;
@@ -1954,9 +1975,10 @@ impl InspectionHost for InspectionHostSession {
         match self.descripteur_de_serveur(server).await {
             Ok(descriptor) => Ok(descriptor),
             Err(erreur) => {
-                // Refus d'usage : le texte fixe de `../mcp_access.sdd` (`mcp server unavailable`,
-                // `forward auth needs an interactive session` — jamais un secret) ; toute autre
-                // erreur ferme sur la phrase fixe qui nomme le serveur, jamais la source.
+                // Refus d'usage : le texte étendu de `texte_refus_usage` (tâche 0.13.0 — il
+                // commence par le texte fixe de `../mcp_access.sdd`, nomme le serveur, jamais un
+                // secret) ; un autre `Forbidden` garde son texte fixe ; toute autre erreur ferme
+                // sur la phrase fixe qui nomme le serveur, jamais la source.
                 tracing::warn!("mcp server inspection failed");
                 Err(texte_refus_serveur(erreur, server))
             }
@@ -1982,18 +2004,31 @@ fn server_indescriptible(server: &str) -> String {
     format!("mcp server cannot be described: {server}")
 }
 
-/// Texte d'un refus d'inspection de serveur MCP (tâche 0.12.0, `assemble.sdd`) : un refus
-/// d'usage porte le texte fixe de `../mcp_access.rs` (`mcp server unavailable` pour un serveur
-/// absent ou non autorisé — pas d'oracle d'existence ; `forward auth needs an interactive
-/// session` pour un `forward` sans jeton — aucun des deux ne porte de secret) ; toute autre
-/// erreur (panne de base, listage en échec) ferme sur la phrase fixe qui nomme le serveur,
-/// jamais la source.
+/// Texte d'un refus d'inspection de serveur MCP (tâches 0.12.0 et 0.13.0, `assemble.sdd`) : un
+/// refus d'usage (`SERVER_UNAVAILABLE` de `../mcp_access.rs`, serveur absent ou non autorisé)
+/// porte le texte étendu [`texte_refus_usage`] — il commence par le texte fixe, nomme le serveur
+/// demandé et dit que la cible reste dessus ; un autre `Forbidden` (`forward auth needs an
+/// interactive session`) garde son texte fixe ; toute autre erreur (panne de base, listage en
+/// échec) ferme sur la phrase fixe qui nomme le serveur, jamais la source.
 #[must_use]
 fn texte_refus_serveur(erreur: LymailleError, server: &str) -> String {
     match erreur {
+        LymailleError::Forbidden(message) if message == SERVER_UNAVAILABLE => texte_refus_usage(server),
         LymailleError::Forbidden(message) => message,
         _ => server_indescriptible(server),
     }
+}
+
+/// Texte fixe d'un refus d'usage à l'inspection d'un serveur MCP (tâche 0.13.0, `assemble.sdd`,
+/// Scenario « un serveur refusé à l'inspection le dit ») : il commence par le texte fixe de
+/// `../mcp_access.rs`, nomme le serveur demandé et dit à la cible de rester dessus — en ouvrir
+/// une autre, ne pas réessayer, le signaler à l'utilisateur. Même texte pour un serveur absent :
+/// le nom est celui que l'appelant a demandé, rien d'autre ne fuit (pas d'oracle d'existence).
+#[must_use]
+fn texte_refus_usage(server: &str) -> String {
+    format!(
+        "mcp server unavailable: {server} - stay on this target: do not open another server, do not retry, report it to the user"
+    )
 }
 
 /// L'outil d'inspection `rhai_prod_inspect` d'une session `Config` (tâche du 2026-12-24,
@@ -2380,6 +2415,7 @@ async fn session_delegation(
         caller.subject.clone(),
         session.clone(),
         scope_pilote.clone(),
+        Arc::clone(&deps.hub),
     ));
     // Un concentrateur `lymaille` neuf pour la session — ce n'est pas le hub miryad : l'`EventSink`
     // du registre est l'adaptateur restaurateur de session ci-dessous, les événements de run du
@@ -2627,6 +2663,28 @@ impl EventSink for WorkspaceSink {
     }
 }
 
+/// Les noms réellement déclarés au registre d'un pilote : les clés de la map sérialisée dans son
+/// empreinte ([`empreinte_delegation`], `DEC-8` (c)) — `lymaille` 0.10.0 n'expose pas les déclarés
+/// d'un `RunRegistry` (`declared` reste privé). L'empreinte est la sérialisation canonique d'une
+/// `BTreeMap<String, …>` produite par [`empreinte_delegation`] : un échec de lecture est une
+/// erreur de stockage à message fixe, jamais un panic.
+///
+/// # Errors
+///
+/// [`LymailleError::Store`] à message fixe si l'empreinte n'est pas lue comme un objet JSON —
+/// impossible par construction, le chemin existe pour ne jamais paniquer.
+#[cfg(feature = "workflow")]
+fn declares_registre(entry: &SessionDelegation) -> Result<BTreeSet<String>, LymailleError> {
+    let value = serde_json::from_str::<serde_json::Value>(&entry.fingerprint)
+        .map_err(|_error| LymailleError::Store("delegation driver: fingerprint read failed".to_owned()))?;
+    let Some(object) = value.as_object() else {
+        return Err(LymailleError::Store(
+            "delegation driver: fingerprint read failed".to_owned(),
+        ));
+    };
+    Ok(object.keys().cloned().collect())
+}
+
 /// Les modules `delegate`, `todo` et `watch` de la session (lot 9, run G-b case G3 et run W case
 /// W2, `Must` (c) et (c2)) : sous pilote, `delegate` (le principal, le registre et le limiteur du
 /// pilote, l'annulation racine du tour, le redactor de session), `todo` (la liste relue de l'état
@@ -2645,8 +2703,8 @@ impl EventSink for WorkspaceSink {
 ///
 /// # Errors
 ///
-/// [`LymailleError::Store`] sur panne du store de session (la relecture de la liste), à message
-/// fixe.
+/// [`LymailleError::Store`] sur panne du store de session (la relecture de la liste) ou sur une
+/// empreinte de pilote illisible ([`declares_registre`]), à message fixe.
 #[cfg(feature = "workflow")]
 async fn modules_delegation(
     deps: &AssembleDeps,
@@ -2663,15 +2721,22 @@ async fn modules_delegation(
     // La preuve du principal est celle que `session_delegation` a contrôlée ; une définition
     // devenue incompatible entre-temps ne monte aucun module (défense, pas un chemin de session).
     // Amendement 0.11.0 (`Scenario` « la liste de l'hôte remplace celle de la définition »,
-    // ligne And) : le module `delegate` porte la liste **effective** de ce tour — `candidats`,
-    // la liste de l'hôte quand elle est rendue, sinon `delegable()` de la définition — et non la
-    // liste brute de la définition : `agents()` et `start()` suivent la liste déclarée au registre.
-    let definition_tour = resolved.definition.clone().with_delegable(candidats.to_vec());
+    // ligne And) puis 0.13.0 (`Scenario` « un sous-agent sans schéma de sortie n'est pas annoncé ») :
+    // le module `delegate` porte la liste **effective** de ce tour — les candidats réellement
+    // déclarés au registre du pilote (les clés de la map sérialisée dans l'empreinte), pas la
+    // liste brute des candidats : `agents()` et `start()` suivent la liste déclarée au registre.
+    let declares = declares_registre(entry)?;
+    let monte: Vec<String> = candidats
+        .iter()
+        .filter(|nom| declares.contains(*nom))
+        .cloned()
+        .collect();
+    let definition_tour = resolved.definition.clone().with_delegable(monte.clone());
     let Some(main) = ::lymaille::MainAgent::from_definition(&definition_tour) else {
         return Ok((Vec::new(), None, false, Vec::new()));
     };
     let mut modules = Vec::new();
-    if !candidats.is_empty() {
+    if !monte.is_empty() {
         let delegate = ::lymaille::delegate_module(
             main,
             entry.driver.registry(),
@@ -2746,6 +2811,63 @@ fn delegation_du_tour(
     TurnScope::new(scope.stored.clone(), token.cloned(), cibles)
 }
 
+/// Le contexte complet du contrôle de compatibilité de la délégation (issue #116, DSD `DEC-36`) :
+/// le contexte **stocké** de la session, complété par les noms ajoutés par l'hôte et réellement
+/// trouvés (leur toolset est monté). Un nom ajouté introuvable n'y est jamais ajouté : il ferait
+/// échouer `delegable_subagents` ; il est déjà un avis porté par la portée de la session. Chaque
+/// nom a déjà été accepté par `with_toolset` dans `complete_context_toolsets` ; un refus ici
+/// (impossible par construction) écarte le nom — le sous-agent restreint à ce toolset n'est alors
+/// pas déclaré (avis fixe). Sans contexte lié, le contexte de secours [`empty_context`].
+#[cfg(feature = "workflow")]
+fn contexte_delegation(scope: &Scope) -> Result<ToolsetContext, LymailleError> {
+    let empty = empty_context()?;
+    let mut context = match scope.stored.clone() {
+        Some(stored) => stored,
+        None => empty,
+    };
+    for name in &scope.host_added {
+        if let Ok(completed) = context.clone().with_toolset(name.clone()) {
+            context = completed;
+        }
+    }
+    Ok(context)
+}
+
+/// Les types de contexte exigés par les toolsets actifs de la session et par ceux des cibles de
+/// délégation, lus une fois auprès du store des types de contexte : `delegable_subagents` prend
+/// une lookup synchrone — même motif que `role_requirements`.
+///
+/// # Errors
+///
+/// [`LymailleError::Store`] / [`LymailleError::InvalidDefinition`] sur une panne du store des
+/// types de contexte ([`from_toolsets`]).
+#[cfg(feature = "workflow")]
+async fn types_exiges(
+    resolved: &Resolved,
+    scope: &Scope,
+    cibles_toolsets: &[(ToolsetContext, Vec<Toolset>)],
+) -> Result<BTreeMap<String, ContextType>, LymailleError> {
+    let type_names: BTreeSet<String> = scope
+        .toolsets
+        .iter()
+        .chain(cibles_toolsets.iter().flat_map(|(_, toolsets)| toolsets))
+        .flat_map(|toolset| toolset.type_requirements().keys().cloned())
+        .collect();
+    let mut types: BTreeMap<String, ContextType> = BTreeMap::new();
+    for name in type_names {
+        if let Some(context_type) = resolved
+            .stores
+            .context_types()
+            .get_type(&name)
+            .await
+            .map_err(from_toolsets)?
+        {
+            let _ = types.insert(name, context_type);
+        }
+    }
+    Ok(types)
+}
+
 /// Les sous-agents déclarés (`Must` (b), lot 9 ; amendement 0.11.0) : ceux que
 /// `delegable_subagents` de `lymaille` garde pour la définition principale **de ce tour** — la
 /// liste de l'hôte quand elle est rendue (`hote_liste`, `Some` remplace `delegable()` de la
@@ -2754,7 +2876,9 @@ fn delegation_du_tour(
 /// et le nombre de corrections par défaut (`DEFAULT_CORRECTIONS` — aucun accesseur de définition ne
 /// le surcharge en `lymaille` 0.6.0). Les définitions des sous-agents se lisent par l'`AgentStore`
 /// du principal, comme le reste de l'assemblage. Un sous-agent introuvable, sans schéma de sortie
-/// ou retiré par `delegable_subagents` n'est pas déclaré et donne UN avis fixe, sans nom.
+/// ou retiré par `delegable_subagents` n'est pas déclaré et donne UN avis **nommé** par écarté — le
+/// sous-agent et sa raison (tâche 0.13.0, `Scenario` « un sous-agent sans schéma de sortie n'est
+/// pas annoncé »), jamais la tâche ni le schéma.
 ///
 /// # Errors
 ///
@@ -2769,25 +2893,12 @@ async fn declare_subagents(
     hote_liste: Option<&[String]>,
     cibles: &BTreeMap<String, ToolsetContext>,
 ) -> Result<(BTreeMap<String, (serde_json::Value, u32)>, Vec<String>), LymailleError> {
-    let empty = empty_context()?;
     // Issue #116 (DSD `DEC-36`) : le contrôle de compatibilité de la délégation porte sur la
     // liste **complète** — le contexte stocké, complété par les noms ajoutés par l'hôte et
-    // réellement trouvés (leur toolset est monté). Un nom ajouté introuvable n'y est jamais
-    // ajouté : il ferait échouer `delegable_subagents` ; il est déjà un avis porté par la
-    // portée de la session. La portée de tour du pilote, elle, ne porte que le contexte stocké —
-    // un run délégué le complète lui-même pour son sujet (`delegation_du_tour`).
-    let mut context = match scope.stored.clone() {
-        Some(stored) => stored,
-        None => empty,
-    };
-    for name in &scope.host_added {
-        // Chaque nom a déjà été accepté par `with_toolset` dans `complete_context_toolsets` ; un
-        // refus ici (impossible par construction) écarte le nom — le sous-agent restreint à ce
-        // toolset n'est alors pas déclaré (avis fixe).
-        if let Ok(completed) = context.clone().with_toolset(name.clone()) {
-            context = completed;
-        }
-    }
+    // réellement trouvés (`contexte_delegation`). La portée de tour du pilote, elle, ne porte que
+    // le contexte stocké — un run délégué le complète lui-même pour son sujet
+    // (`delegation_du_tour`).
+    let context = contexte_delegation(scope)?;
     // Amendement 0.11.0 : les candidats sont la liste de l'hôte quand elle est rendue (`Some`,
     // même vide), sinon `delegable()` de la définition. `delegable_subagents` itère la liste de
     // candidats de sa définition principale : la définition porte donc celle de ce tour — le
@@ -2818,26 +2929,9 @@ async fn declare_subagents(
         cibles_toolsets.push((contexte.clone(), toolsets));
     }
     // Les types de contexte exigés par les toolsets actifs de la session et par ceux des cibles,
-    // lus une fois : `delegable_subagents` prend une lookup synchrone — même motif que
-    // `role_requirements`.
-    let type_names: BTreeSet<String> = scope
-        .toolsets
-        .iter()
-        .chain(cibles_toolsets.iter().flat_map(|(_, toolsets)| toolsets))
-        .flat_map(|toolset| toolset.type_requirements().keys().cloned())
-        .collect();
-    let mut types: BTreeMap<String, ContextType> = BTreeMap::new();
-    for name in type_names {
-        if let Some(context_type) = resolved
-            .stores
-            .context_types()
-            .get_type(&name)
-            .await
-            .map_err(from_toolsets)?
-        {
-            let _ = types.insert(name, context_type);
-        }
-    }
+    // lus une fois (`types_exiges`) : `delegable_subagents` prend une lookup synchrone — même
+    // motif que `role_requirements`.
+    let types = types_exiges(resolved, scope, &cibles_toolsets).await?;
     let lookup = |name: &str| types.get(name).cloned();
     let mut subagents: Vec<AgentDefinition> = Vec::new();
     for id in &candidats {
@@ -2854,14 +2948,26 @@ async fn declare_subagents(
     // Amendement 0.11.0 : un sous-agent est déclaré s'il est compatible avec le contexte de la
     // session OU avec au moins un contexte de cible — l'union des `kept` de chaque contrôle. Le
     // contrôle du contexte de session échoue fermé comme avant ; une cible incompatible n'ajoute
-    // rien.
-    let mut kept: BTreeSet<String> =
+    // rien. Tâche 0.13.0 : le contrôle de session est conservé **entier** — ses `removed` portent
+    // la raison de chaque écart, relue pour l'avis nommé ci-dessous (les cibles n'ajoutent que des
+    // `kept`, jamais de raison).
+    let session_control =
         ::lymaille::delegable_subagents(&main, &subagents, &scope.toolsets, &context, &lookup)
-            .map_err(from_toolsets)?
-            .kept()
-            .iter()
-            .cloned()
-            .collect();
+            .map_err(from_toolsets)?;
+    let mut kept: BTreeSet<String> = session_control.kept().iter().cloned().collect();
+    // Raison de l'écart de chaque candidat retiré par le contrôle de session — la source des avis
+    // nommés (tâche 0.13.0). `RemovalReason` est `#[non_exhaustive]` : la branche de garde couvre
+    // `Incompatible` et toute variante future avec le texte le plus proche (hors Scenario 0.13.0,
+    // écart remonté au rapport).
+    let mut ecart: BTreeMap<String, &'static str> = BTreeMap::new();
+    for retire in session_control.removed() {
+        let raison = match retire.reason() {
+            ::lymaille::RemovalReason::DefinitionMissing => "definition missing",
+            ::lymaille::RemovalReason::ToolsetMissing => "toolsets not available here",
+            _ => "toolsets not compatible here",
+        };
+        let _ = ecart.insert(retire.id().to_owned(), raison);
+    }
     for (contexte, toolsets) in &cibles_toolsets {
         if let Ok(delegation) =
             ::lymaille::delegable_subagents(&main, &subagents, toolsets, contexte, &lookup)
@@ -2880,11 +2986,21 @@ async fn declare_subagents(
         } else {
             None
         };
-        match schema {
-            Some(schema) => {
-                let _ = declares.insert(id.clone(), (schema.clone(), ::lymaille::DEFAULT_CORRECTIONS));
-            }
-            None => notices.push(SOUS_AGENT_NON_DELEGABLE.to_owned()),
+        // Tâche 0.13.0 (Scenario « un sous-agent sans schéma de sortie n'est pas annoncé ») :
+        // un avis **nommé** par écarté — le sous-agent et sa raison, jamais la tâche ni le
+        // schéma. Candidate retenue sans schéma de sortie (`no output schema`) ; sinon la
+        // raison du contrôle de session (`definition missing`, `toolsets not available here`,
+        // …). Tout candidat hors `kept` est dans `ecart` (le contrôle de session itère tous les
+        // candidats) — le garde n'est qu'une défense.
+        if let Some(schema) = schema {
+            let _ = declares.insert(id.clone(), (schema.clone(), ::lymaille::DEFAULT_CORRECTIONS));
+        } else {
+            let raison = if kept.contains(id) {
+                "no output schema"
+            } else {
+                ecart.get(id.as_str()).copied().unwrap_or("definition missing")
+            };
+            notices.push(format!("{SOUS_AGENT_NON_DELEGABLE}: {id} ({raison})"));
         }
     }
     Ok((declares, notices))

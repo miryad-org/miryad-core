@@ -35,7 +35,7 @@ use crate::embedding::config::EmbeddingService;
 use crate::embedding::error::EmbeddingError;
 use crate::embedding::error::EmbeddingFailure;
 use crate::embedding::migration::colonnes_crate_posees;
-use crate::embedding::provider::embed_checked;
+use crate::embedding::provider::embed_query_checked;
 use crate::embedding::provider::vector_literal;
 use crate::embedding::source::EmbeddableResource;
 use crate::embedding::source::declaration;
@@ -471,7 +471,7 @@ where
     // qu'une erreur : trois catégories fixes, jamais la requête ni le vecteur.
     let vecteur: Result<Vec<f64>, &'static str> = match tokio::time::timeout(
         Duration::from_secs(service.limits().query_timeout_secs),
-        embed_checked(&*fournisseur, std::slice::from_ref(&params.query)),
+        embed_query_checked(&*fournisseur, std::slice::from_ref(&params.query)),
     )
     .await
     {
@@ -674,9 +674,12 @@ mod tests {
     use crate::embedding::config::EmbeddingService;
     use crate::embedding::error::EmbeddingError;
     use crate::embedding::error::EmbeddingFailure;
+    use crate::embedding::provider::Embedding;
+    use crate::embedding::provider::EmbeddingProvider;
     use crate::embedding::provider::ProviderError;
     use crate::embedding::target::ResourceTarget;
     use crate::embedding::test_support::ScriptedProvider;
+    use async_trait::async_trait;
     use sea_orm::Condition;
     use sea_orm::DbBackend;
     use sea_orm::MockDatabase;
@@ -1111,6 +1114,115 @@ mod tests {
         assert!(
             temoin.into_transaction_log().is_empty(),
             "fournisseur en panne, aucune requête de repli"
+        );
+    }
+
+    /// Journal partagé du fournisseur factice [`Distingue`] : nom de la méthode appelée et
+    /// textes reçus.
+    type Journal = Arc<std::sync::Mutex<Vec<(String, Vec<String>)>>>;
+
+    /// Fournisseur factice local qui distingue `embed_query` de `embed` (Scenario « la question
+    /// est une requête », tâche 0.13.0) : chaque méthode enregistre son nom et les textes reçus
+    /// sur un journal partagé, puis rend un vecteur valide de [`DISTINCT_DIMENSIONS`] composantes
+    /// — `vec![0.25; …]` par `embed`, `vec![0.5; …]` par `embed_query`.
+    struct Distingue {
+        journal: Journal,
+    }
+
+    /// Nom du modèle et dimension du fournisseur factice [`Distingue`].
+    const NOM_DISTINGUE: &str = "distingue";
+    const DISTINCT_DIMENSIONS: usize = 4;
+
+    impl Distingue {
+        fn nouveau() -> (Self, Journal) {
+            let journal = Arc::new(std::sync::Mutex::new(Vec::new()));
+            (
+                Self {
+                    journal: Arc::clone(&journal),
+                },
+                journal,
+            )
+        }
+    }
+
+    #[async_trait]
+    impl EmbeddingProvider for Distingue {
+        fn model_id(&self) -> &str {
+            NOM_DISTINGUE
+        }
+
+        fn dimensions(&self) -> usize {
+            DISTINCT_DIMENSIONS
+        }
+
+        async fn embed(&self, texts: &[String]) -> Result<Vec<Embedding>, ProviderError> {
+            self.journal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(("embed".to_owned(), texts.to_vec()));
+            Ok(texts
+                .iter()
+                .map(|_| Embedding {
+                    vector: vec![0.25; DISTINCT_DIMENSIONS],
+                    truncated: false,
+                })
+                .collect())
+        }
+
+        async fn embed_query(&self, texts: &[String]) -> Result<Vec<Embedding>, ProviderError> {
+            self.journal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(("embed_query".to_owned(), texts.to_vec()));
+            Ok(texts
+                .iter()
+                .map(|_| Embedding {
+                    vector: vec![0.5; DISTINCT_DIMENSIONS],
+                    truncated: false,
+                })
+                .collect())
+        }
+    }
+
+    /// Scenario « la question est une requête » (tâche 0.13.0) : sur un fournisseur qui distingue
+    /// `embed_query` de `embed`, une recherche lancée via `search_ids` vectorise la question par
+    /// `embed_query` — jamais par `embed`. Sur `MockDatabase` : la voie vectorielle rend zéro
+    /// ligne (requête sans résultat), puis le compte.
+    #[tokio::test]
+    async fn scenario_la_question_est_une_requete() {
+        let cible = ResourceTarget::<notes::Entity>::new().expect("la cible de la ressource se construit");
+        let valide = validate(SearchParams {
+            query: "canard".to_string(),
+            limit: None,
+            max_distance: None,
+        })
+        .expect("des parametres valides");
+
+        let db = MockDatabase::new(DbBackend::Postgres)
+            .append_query_results([vec![], vec![ligne_compte(0)]])
+            .into_connection();
+        let (fournisseur, journal) = Distingue::nouveau();
+        let fournisseur = Arc::new(fournisseur);
+        let service = EmbeddingService::new(db)
+            .expect("la base PostgreSQL fictive se monte")
+            .with_provider(fournisseur.clone())
+            .expect("le fournisseur se monte");
+        let rendu = search_ids::<notes::Entity, i32>(&service, &cible, Condition::all(), &valide)
+            .await
+            .expect("la voie vectorielle reussit, jamais une erreur");
+        assert!(!rendu.degraded, "la voie vectorielle reussit, pas de repli");
+        assert!(rendu.items.is_empty(), "la voie vectorielle ne rend aucune ligne");
+        assert_eq!(
+            rendu.not_up_to_date, 0,
+            "le compte des lignes non a jour est rendu"
+        );
+        assert_eq!(
+            journal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+            vec![("embed_query".to_owned(), vec!["canard".to_string()])],
+            "la question est vectorisee par embed_query, jamais par embed"
         );
     }
 

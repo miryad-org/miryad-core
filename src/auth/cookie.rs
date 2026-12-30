@@ -10,6 +10,65 @@ use crate::auth::oidc::OidcIdentity;
 /// autre cookie, hors du périmètre de ce fichier.
 pub const SESSION_COOKIE_NAME: &str = "miryad_session";
 
+/// Nom contractuel du cookie de rafraîchissement (tâche 0.13.0) : littéral `miryad_refresh`.
+pub const REFRESH_COOKIE_NAME: &str = "miryad_refresh";
+
+/// Pose le cookie de rafraîchissement : scelle le payload `JSON` à deux clés (`token`, `subject`)
+/// `AES-256-GCM` par `PrivateJar` (nom du cookie comme donnée associée, même mécanisme que la
+/// session) puis rend l'en-tête `Set-Cookie` littéral : `miryad_refresh=<valeur scellée>;
+/// HttpOnly`, puis `; Secure` si et seulement si `secure`, puis `; SameSite=Strict;
+/// Path=/auth/refresh; Max-Age=604800` (sept jours fixes, non dérivés d'une expiration).
+///
+/// Retourne `None` — cookie non posé — lorsque la valeur scellée dépasse 4000 octets
+/// (`cookie.sdd`, `Scenario` « cookie de rafraîchissement ») : une valeur trop grosse pour un
+/// cookie n'est jamais émise.
+#[must_use]
+pub fn build_refresh_cookie(token: &str, subject: &str, key: &Key, secure: bool) -> Option<String> {
+    let payload = RefreshPayloadRef { token, subject };
+    let value = serde_json::to_string(&payload).unwrap_or_default();
+
+    let mut jar = cookie::CookieJar::new();
+    let mut private_jar = jar.private_mut(key);
+    private_jar.add(cookie::Cookie::new(REFRESH_COOKIE_NAME, value));
+
+    let encrypted_value = jar.get(REFRESH_COOKIE_NAME).map_or("", cookie::Cookie::value);
+    if encrypted_value.len() > REFRESH_MAX_VALUE_BYTES {
+        return None;
+    }
+
+    let secure_attr = if secure { "; Secure" } else { "" };
+    Some(format!(
+        "{REFRESH_COOKIE_NAME}={encrypted_value}; HttpOnly{secure_attr}; SameSite=Strict; Path=/auth/refresh; Max-Age=604800"
+    ))
+}
+
+/// Lit le cookie de rafraîchissement `miryad_refresh` : première occurrence du nom exact dans
+/// l'en-tête `Cookie` brut (découpe figée partagée avec [`extract_session`] via
+/// [`find_sealed_cookie`]), déchiffrement sous `key`, désérialisation du payload, restitution du
+/// couple `(jeton, sujet)`. Le sujet est re-exigé du fournisseur au rafraîchissement
+/// (`oidc.sdd`, `Scenario` « rafraîchir une session »).
+///
+/// # Errors
+///
+/// `AuthError::NotAuthenticated` (`MRD-AUTH-001`) — en-tête absent ou nom introuvable ;
+/// `AuthError::InvalidSession` (`MRD-AUTH-002`) — déchiffrement en échec (base64 invalide, tag
+/// GCM mauvais : clé différente, valeur altérée, nom transplanté) ou payload non désérialisable.
+pub fn extract_refresh(cookie_header: Option<&str>, key: &Key) -> Result<(String, String), AuthError> {
+    let clear = find_sealed_cookie(cookie_header, REFRESH_COOKIE_NAME, key)?;
+    let payload: RefreshPayload = serde_json::from_str(&clear).map_err(|_| AuthError::InvalidSession)?;
+    Ok((payload.token, payload.subject))
+}
+
+/// Chaîne littérale de retrait du cookie de rafraîchissement : valeur vide, `Max-Age=0`, mêmes
+/// attributs que la pose correspondante (nom, `Path=/auth/refresh`, `Secure` conditionnel via
+/// `secure`) pour que le client retire bien le cookie posé. `secure` doit valoir la même valeur
+/// qu'à la pose. Aucune erreur possible.
+#[must_use]
+pub fn clear_refresh_cookie(secure: bool) -> String {
+    let secure_attr = if secure { "; Secure" } else { "" };
+    format!("{REFRESH_COOKIE_NAME}=; HttpOnly{secure_attr}; SameSite=Strict; Path=/auth/refresh; Max-Age=0")
+}
+
 #[derive(Serialize)]
 struct SessionPayloadRef<'a> {
     id_token: &'a str,
@@ -25,6 +84,26 @@ struct SessionPayload {
     email: Option<String>,
     preferred_username: Option<String>,
 }
+
+/// Payload du cookie de rafraîchissement (tâche 0.13.0) : le jeton et le sujet — ce dernier est
+/// re-exigé du fournisseur au rafraîchissement (`oidc.sdd`, `Scenario` « rafraîchir une
+/// session »), le cookie le porte donc jusqu'au handler. Écriture seule, champs empruntés —
+/// même patron que [`SessionPayloadRef`].
+#[derive(Serialize)]
+struct RefreshPayloadRef<'a> {
+    token: &'a str,
+    subject: &'a str,
+}
+
+#[derive(Deserialize)]
+struct RefreshPayload {
+    token: String,
+    subject: String,
+}
+
+/// Plafond de la valeur scellée du cookie de rafraîchissement (`cookie.sdd`, `Scenario` «
+/// cookie de rafraîchissement ») : au-delà, la pose est refusée (`None`), aucune ligne émise.
+const REFRESH_MAX_VALUE_BYTES: usize = 4000;
 
 /// Pose le cookie de session : scelle le payload `JSON` à quatre clés de l'`OidcIdentity`
 /// (`AES-256-GCM` par `PrivateJar`, nom du cookie comme données associées) puis rend l'unique
@@ -881,6 +960,216 @@ mod tests {
             matches!(result, Err(AuthError::InvalidSession)),
             "dupliquer le cookie de session ne force aucun rattrapage : {:?}",
             result.err()
+        );
+    }
+
+    // ---- Cookie de rafraîchissement (tâche 0.13.0, `cookie.sdd` « cookie de rafraîchissement ») ----
+
+    /// Déchiffre la valeur scellée d'une ligne `nom=valeur` sous la clé et le nom donnés (le nom
+    /// est l'AAD du GCM), et rend le clair — variante de [`unseal_payload`] paramétrée par le nom
+    /// pour les cookies autres que `miryad_session`.
+    fn unseal_payload_under(name: &str, pair: &str, key: &Key) -> String {
+        let value = pair.split_once('=').expect("sealed line has a value").1;
+        let jar = cookie::CookieJar::new();
+        let raw = cookie::Cookie::new(name.to_string(), value.to_string());
+        jar.private(key)
+            .decrypt(raw)
+            .expect("sealed value decrypts under the same key and name")
+            .value()
+            .to_string()
+    }
+
+    /// `Scenario` : « cookie de rafraîchissement » — le nom contractuel est le littéral
+    /// `miryad_refresh`.
+    #[test]
+    fn refresh_cookie_name_est_le_litteral_contractuel() {
+        assert_eq!(REFRESH_COOKIE_NAME, "miryad_refresh");
+    }
+
+    /// `Scenario` : « cookie de rafraîchissement » — posé puis relu : `miryad_refresh` est
+    /// chiffré comme la session (payload `JSON` à deux clés `token`/`subject`), relu à
+    /// l'identique, sélectionné parmi d'autres cookies de l'en-tête.
+    #[test]
+    fn refresh_cookie_pose_et_lecture_a_l_identique() {
+        let key = test_key();
+        for secure in [true, false] {
+            let set_cookie = build_refresh_cookie("jeton-de-rafraichissement", "user-123", &key, secure)
+                .expect("une valeur raisonnable est posée");
+            let pair = cookie_pair(&set_cookie);
+            assert!(
+                pair.starts_with(&format!("{REFRESH_COOKIE_NAME}=")),
+                "le nom posé est `miryad_refresh` : {pair}"
+            );
+
+            let clear = unseal_payload_under(REFRESH_COOKIE_NAME, &pair, &key);
+            let payload: serde_json::Value = serde_json::from_str(&clear).expect("payload is JSON");
+            let mut keys: Vec<&str> = payload
+                .as_object()
+                .expect("payload is an object")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            keys.sort_unstable();
+            assert_eq!(
+                keys,
+                vec!["subject", "token"],
+                "payload scellé à exactement deux clés : {clear}"
+            );
+            assert_eq!(payload["token"], "jeton-de-rafraichissement");
+            assert_eq!(payload["subject"], "user-123");
+
+            let header = format!("x=1; {pair}; autre=valeur");
+            let (token, subject) =
+                extract_refresh(Some(&header), &key).expect("relu à l'identique parmi les cookies étrangers");
+            assert_eq!(token, "jeton-de-rafraichissement");
+            assert_eq!(subject, "user-123");
+        }
+    }
+
+    /// `Scenario` : « cookie de rafraîchissement » — attributs littéraux :
+    /// `HttpOnly; SameSite=Strict; Path=/auth/refresh; Max-Age=604800`, `Secure` inséré après
+    /// `HttpOnly` si et seulement si `secure` ; `Max-Age` est la durée fixe de sept jours, pas
+    /// dérivée d'une expiration.
+    #[test]
+    fn refresh_cookie_attributs_litteraux() {
+        let key = test_key();
+
+        let set_true = build_refresh_cookie("tok", "user-123", &key, true).expect("posée");
+        assert_eq!(
+            attributes_without_max_age(&set_true),
+            vec!["HttpOnly", "Secure", "SameSite=Strict", "Path=/auth/refresh"],
+            "attributs `secure: true`, `Secure` après `HttpOnly`"
+        );
+        let (_, max_age_raw) = set_true
+            .rsplit_once("; Max-Age=")
+            .expect("`Max-Age` terminal séparé par `; `");
+        assert_eq!(
+            max_age_raw, "604800",
+            "Max-Age littéral de sept jours, non dérivé d'une expiration"
+        );
+        assert!(!set_true.contains("Domain") && !set_true.contains("Expires"));
+
+        let set_false = build_refresh_cookie("tok", "user-123", &key, false).expect("posée");
+        assert_eq!(
+            attributes_without_max_age(&set_false),
+            vec!["HttpOnly", "SameSite=Strict", "Path=/auth/refresh"],
+            "attributs `secure: false`, sans `Secure`"
+        );
+    }
+
+    /// `Scenario` : « cookie de rafraîchissement » — altéré, il est refusé : un seul caractère de
+    /// la zone chiffrée casse le tag GCM, `MRD-AUTH-002`.
+    #[test]
+    fn refresh_cookie_altere_est_refuse() {
+        let key = test_key();
+        let pair = cookie_pair(&build_refresh_cookie("tok", "user-123", &key, false).expect("posée"));
+        let value = pair.split_once('=').expect("pair has a value").1;
+
+        let mut chars: Vec<char> = value.chars().collect();
+        let middle = chars.len() / 2;
+        chars[middle] = if chars[middle] == 'Q' { 'R' } else { 'Q' };
+        let altered: String = chars.into_iter().collect();
+        assert_ne!(altered, value, "un caractère de la zone chiffrée a été remplacé");
+
+        let result = extract_refresh(Some(&format!("{REFRESH_COOKIE_NAME}={altered}")), &key);
+        assert!(
+            matches!(result, Err(AuthError::InvalidSession)),
+            "la retouche, d'un seul caractère soit-elle, casse le tag GCM : {:?}",
+            result.err()
+        );
+    }
+
+    /// `Scenario` : « cookie de rafraîchissement » — scellé sous une autre clé, il est refusé
+    /// (tag GCM non vérifié).
+    #[test]
+    fn refresh_cookie_sous_cle_differente_est_refuse() {
+        let pair = cookie_pair(
+            &build_refresh_cookie("tok", "user-123", &test_key(), false).expect("posée sous la clé A"),
+        );
+        let result = extract_refresh(Some(&pair), &other_key());
+        assert!(
+            matches!(result, Err(AuthError::InvalidSession)),
+            "le tag `AES-256-GCM` ne se vérifie pas sous une autre clé : {:?}",
+            result.err()
+        );
+    }
+
+    /// `Scenario` : « cookie de rafraîchissement » — renommé, il est refusé : une valeur scellée
+    /// sous `miryad_session` présentée comme `miryad_refresh` échoue sur le nom comme donnée
+    /// associée (`MRD-AUTH-002`) ; un nom absent de l'en-tête ou un en-tête absent restent
+    /// `MRD-AUTH-001`.
+    #[test]
+    fn refresh_cookie_renomme_ou_absent_est_refuse() {
+        let key = test_key();
+
+        // Renommé : scellé sous le nom de session, présenté sous le nom de rafraîchissement.
+        let session_pair = seal_raw(
+            SESSION_COOKIE_NAME,
+            r#"{"token":"tok","subject":"user-123"}"#,
+            &key,
+        );
+        let session_value = session_pair.split_once('=').expect("session pair has a value").1;
+        let result = extract_refresh(Some(&format!("{REFRESH_COOKIE_NAME}={session_value}")), &key);
+        assert!(
+            matches!(result, Err(AuthError::InvalidSession)),
+            "le nom est l'AAD GCM : la transplantation entre les deux cookies échoue : {:?}",
+            result.err()
+        );
+
+        // Renommé dans l'autre sens : une valeur scellée sous `miryad_refresh` lue comme session
+        // échoue de même (couverture symétrique du même AAD).
+        let refresh_pair = seal_raw(REFRESH_COOKIE_NAME, r#"{"token":"tok","subject":"u"}"#, &key);
+        let refresh_value = refresh_pair.split_once('=').expect("refresh pair has a value").1;
+        let result = extract_session(Some(&format!("{SESSION_COOKIE_NAME}={refresh_value}")), &key);
+        assert!(
+            matches!(result, Err(AuthError::InvalidSession)),
+            "symétriquement, rien ne traverse du rafraîchissement vers la session : {:?}",
+            result.err()
+        );
+
+        // Absent : nom introuvable dans l'en-tête, puis en-tête absent — `MRD-AUTH-001`.
+        let result = extract_refresh(Some("autre=1; miryad_session=v"), &key);
+        assert!(
+            matches!(result, Err(AuthError::NotAuthenticated)),
+            "un nom absent n'est pas un cookie invalide : {:?}",
+            result.err()
+        );
+        assert!(matches!(
+            extract_refresh(None, &key),
+            Err(AuthError::NotAuthenticated)
+        ));
+    }
+
+    /// `Scenario` : « cookie de rafraîchissement » — le retrait pose `Max-Age=0` sur le même
+    /// chemin, avec le même `Secure` que la pose.
+    #[test]
+    fn refresh_cookie_retrait_meme_chemin_max_age_nul() {
+        assert_eq!(
+            clear_refresh_cookie(true),
+            "miryad_refresh=; HttpOnly; Secure; SameSite=Strict; Path=/auth/refresh; Max-Age=0",
+            "retrait `secure: true`, chaîne exacte"
+        );
+        assert_eq!(
+            clear_refresh_cookie(false),
+            "miryad_refresh=; HttpOnly; SameSite=Strict; Path=/auth/refresh; Max-Age=0",
+            "retrait `secure: false`, chaîne exacte — même chemin que la pose"
+        );
+    }
+
+    /// `Scenario` : « cookie de rafraîchissement » — une valeur trop grosse pour un cookie
+    /// (plus de 4000 octets) n'est pas posée : `None`, aucune ligne émise ; une valeur
+    /// raisonnable reste posée (la garde n'avale pas le cas ordinaire).
+    #[test]
+    fn refresh_cookie_trop_grosse_non_posee() {
+        let key = test_key();
+        let huge = "x".repeat(5000);
+        assert!(
+            build_refresh_cookie(&huge, "user-123", &key, false).is_none(),
+            "plus de 4000 octets : la pose est refusée, aucun cookie n'est émis"
+        );
+        assert!(
+            build_refresh_cookie("tok", "user-123", &key, false).is_some(),
+            "une valeur raisonnable est posée"
         );
     }
 }

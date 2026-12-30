@@ -65,8 +65,22 @@ Scenario: échec, durée et skills à la relecture
   When `GET …/history?scripts=true`
   Then le `Script` porte sa durée et son erreur, un `Skill` porte la requête et le résultat, l'ancien appel rend `0` et `None`
 
+Scenario: le message d'images des outils n'ouvre pas de tour
+  Given une session persistée : message d'utilisateur, appel d'outil, résultat, message `user` ajouté par `lymaille`
+    (contenu commençant par `[images rendues par les outils]`, avec des images), texte de l'assistant
+  When `GET /conversations/{id}/history`
+  Then un seul `user_message`, un seul tour numéroté `1`, un seul `turn_ended` en dernier
+  And un message d'utilisateur qui commence par ce texte sans porter d'image reste un `user_message`
+
+Scenario: un appel d'inspection se relit marqué
+  Given un message d'assistant portant un `ToolCall` `rhai_prod_inspect` (argument `script`) et son résultat
+  When `GET …/history?scripts=true`
+  Then le `tool_call_summary` est suivi d'un `script` comme pour `rhai_pad` (mêmes masquage et bornes), avec
+    `inspection: true` ; sans l'option, aucun `script`
+
 Tasks:
   [ ] 0.11.0 images : après manager.sdd ; tests d'abord.
+  [x] 0.13.0 message d'images des outils muet et sans tour ; inspection relue en `script` marqué ; tests d'abord.
   [x] #151/#152 (2026-12-24, `lymaille` 0.7.5) : avec `?scripts=true`, le `Script` relu porte `duration_ms` et `error` tirés de `outcome` (absent : `0` et `None`, comme avant) ; un appel `skill` persisté est suivi d'un événement `Skill` reconstruit des arguments de l'appel et de son résultat (`result` pour une liste ou une recherche, rien pour un chargement), masqué et borné comme un script. Sans l'option, rendu inchangé. Tests d'abord.
   [x] Littéraux `AssembleDeps` (L1, modules amont, 2026-12-06, voir la tâche « Modules amont » de ../interactive/assemble.sdd) : dans les tests de ./routes.rs, chaque littéral `AssembleDeps { … }` gagne `upstream: Arc::default()` — mécanique, aucun comportement ne change ; après ../interactive/assemble.sdd (champ ajouté), même lot, branche `feat/upstream`.
     Validé 2026-12-06 (synthèse validator PASS, aucun écart bloquant : fmt ; tests `lymaille::` sur `complet` (624 passés) et `vanyline` (607) ; clippy `--all-targets -D warnings` rc 0 sur `complet`, `vanyline`, `defaut`, `socle`, `lymaille` seule et chaque sous-feature seule ; `cargo doc` sans erreur dans les fichiers touchés ; `specdd lint` 0 erreur ; aucun `dead_code`). Un littéral par `upstream: Arc::default()`, aucun autre changement ; `grep -rn 'AssembleDeps {' src tests` ne laisse aucun littéral sans le champ.

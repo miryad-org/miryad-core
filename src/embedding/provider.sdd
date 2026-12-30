@@ -39,6 +39,7 @@ Tasks:
     [?] Signature de @model_id rendant `&str` : @Exposes la fige et l'amont @lymaille::@Embedder @0.4.0 la porte ; le pedantic se satisfait côté factices (littéraux en `const`). Choix provisoire : `&str`, pas de `&'static str`.
   [x] Purge `#[non_exhaustive]` (amendement 2026-12-05, DSD `miryad-core` `DEC-5`, case P de /miryad-core.sdd) : retirer l'attribut de `ProviderError` dans ./provider.rs ; retirer, dans la crate et dans `tests/`, les bras `_` que ce retrait rend inutiles (`unreachable_patterns`) ; aucun `Scenario` neuf, aucun code `MRD-*` neuf, comportement inchangé. Rupture listée au CHANGELOG 0.5.0.
     Validé 2026-12-05 (validator PASS : attribut retiré des dix-huit enums, grep ne rend que `MatrixMessage`/`HostCall`, trois bras `other @ …::Invalid(_)` et deux `_` de `tests/` retirés à comportement constant ; batterie complet/defaut/vanyline + clippy par feature verts, specdd lint 0/0).
+  [x] 0.13.0 `EmbeddingProvider::embed_query` (corps par défaut `embed`) et `embed_query_checked` ; tests d'abord.
 
 Done when:
   Les `Scenario` sont verts sur `embedding` et `--all-features`.
@@ -72,3 +73,9 @@ Scenario: un Debug ne montre pas le vecteur
   Given un `Embedding` de composantes `0.123456`
   When il est formaté par `Debug`
   Then la longueur et `truncated`, jamais `0.123456`
+
+Scenario: requête et document
+  Given un fournisseur qui n'implémente que `embed`, puis un fournisseur qui distingue `embed_query`
+  When les textes d'indexation puis une question de recherche sont vectorisés
+  Then le premier reçoit tout par `embed` (corps par défaut d'`embed_query`) ; le second reçoit les documents par `embed` et la
+    question par `embed_query`, avec les mêmes contrôles de vecteurs

@@ -75,6 +75,7 @@ Tasks:
     Validé le 2026-12-03 (validator, Claude Sonnet) : search_ids identique à HEAD branche par branche (fournisseur absent, dimension, délai, défaillance, vecteur refusé, voie réussie : résultats, degraded, not_up_to_date, ordre) ; vector_ids rend None sans repli ; mutation « vector_ids replie » rouge (2 tests) ; banc embedding:: 78/78, feeds:: 112/112 ; batterie de case verte (fmt, complet, defaut, vanyline, embedding seul). Libellé de l'amendement corrigé le 2026-12-04 (voie privée partagée), approuvé par le développeur principal.
   [x] Amendement 2026-12-26 (validation 0.10.0, B1) : test d'abord (`Scenario` « sans colonnes vectorielles la recherche replie »), sur la base sans extension, puis la correction.
       Validé 2026-12-27 : validator Sonnet (deux passes, dernier écart `refresh` corrigé), CI et E2E réel verts sur feat/0.10.0.
+  [x] 0.13.0 la question passe par `embed_query_checked` ; tests d'abord.
 
 Done when:
   Les `Scenario` sont verts sur `embedding` et `--all-features`, banc joué.
@@ -128,3 +129,8 @@ Scenario: sans colonnes vectorielles la recherche replie
   Given la base sans extension `vector`, une table dont le rattrapage a rendu `false`, deux lignes dont une contient le mot
   When la recherche a lieu sans fournisseur, puis avec un fournisseur
   Then à chaque fois `degraded` vrai, la ligne qui contient le mot, `not_up_to_date` = 2, aucune erreur
+
+Scenario: la question est une requête
+  Given un fournisseur qui distingue `embed_query`
+  When une recherche est lancée
+  Then la question est vectorisée par `embed_query`

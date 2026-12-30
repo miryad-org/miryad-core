@@ -1421,6 +1421,317 @@ fn sans_l_option_aucun_skill_n_est_rendu() {
     );
 }
 
+/// Fixture de la session du `Scenario` « le message d'images des outils n'ouvre pas de tour »
+/// (tâche 0.13.0) : message d'utilisateur, appel d'outil, résultat, message `user` ajouté par
+/// `lymaille` (texte fixe `[images rendues par les outils]`, avec des images), texte de
+/// l'assistant.
+fn session_images_outils() -> ::lymaille::SessionState {
+    state_history_fixture(
+        "s-images",
+        json!([
+            { "role": "user", "content": "bonjour" },
+            {
+                "role": "assistant",
+                "content": "",
+                "reasoning": null,
+                "tool_calls": [
+                    { "id": "call-1", "name": "lookup", "arguments": { "cle": "x" } }
+                ]
+            },
+            {
+                "role": "tool_result",
+                "call_id": "call-1",
+                "tool": "lookup",
+                "content": "res",
+                "original_chars": null
+            },
+            {
+                "role": "user",
+                "content": "[images rendues par les outils]",
+                "images": [
+                    { "id": "img-1", "media_type": "image/png", "bytes": 4096 }
+                ]
+            },
+            { "role": "assistant", "content": "reponse", "reasoning": null, "tool_calls": [] }
+        ]),
+    )
+}
+
+/// Scenario « le message d'images des outils n'ouvre pas de tour » (tâche 0.13.0) : le message
+/// que `lymaille` ajoute pour porter les images rendues par les appels d'outils du tour est
+/// **muet** — il n'ouvre pas de tour : un seul `user_message`, un seul tour numéroté `1`, un
+/// seul `turn_ended` en dernier. Un message d'utilisateur qui commence par ce texte **sans**
+/// porter d'image n'est pas celui de l'amont : il reste un `user_message`. Au niveau HTTP, la
+/// même session persistée sert le même rendu via `GET …/history`.
+#[tokio::test(flavor = "multi_thread")]
+async fn le_message_d_images_des_outils_n_ouvre_pas_un_tour() {
+    let state = session_images_outils();
+    let json = serde_json::to_value(render_history(
+        &state,
+        &::lymaille::Redactor::new(),
+        effective_default(),
+    ))
+    .expect("le rendu sérialise");
+    assert_eq!(
+        json,
+        json!([
+            {
+                "session": "s-images",
+                "at": state_at_rfc3339(),
+                "kind": { "type": "user_message", "turn": 1, "text": "bonjour" }
+            },
+            {
+                "session": "s-images",
+                "at": state_at_rfc3339(),
+                "kind": {
+                    "type": "tool_call_summary",
+                    "turn": 1,
+                    "tool": "lookup",
+                    "call_id": "call-1",
+                    "has_result": true
+                }
+            },
+            {
+                "session": "s-images",
+                "at": state_at_rfc3339(),
+                "kind": {
+                    "type": "turn_ended",
+                    "turn": 1,
+                    "outcome": "valid",
+                    "response": "reponse"
+                }
+            }
+        ]),
+        "le message d'images des outils est muet : un seul user_message, un tour numéroté 1, \
+         un seul turn_ended en dernier : {json}"
+    );
+
+    // Le même texte sans image portée n'est pas le message de l'amont : il reste un
+    // `user_message` (et ouvre un tour).
+    let sans_image = state_history_fixture(
+        "s-images-sans",
+        json!([
+            {
+                "role": "user",
+                "content": "[images rendues par les outils] mais sans image portee"
+            }
+        ]),
+    );
+    let json = serde_json::to_value(render_history(
+        &sans_image,
+        &::lymaille::Redactor::new(),
+        effective_default(),
+    ))
+    .expect("le rendu sérialise");
+    assert_eq!(
+        json,
+        json!([
+            {
+                "session": "s-images-sans",
+                "at": state_at_rfc3339(),
+                "kind": {
+                    "type": "user_message",
+                    "turn": 1,
+                    "text": "[images rendues par les outils] mais sans image portee"
+                }
+            }
+        ]),
+        "un message qui commence par le texte sans porter d'image reste un user_message"
+    );
+
+    let (db, _hub, manager) = setup().await;
+    persister_chez_alice(&db, &state).await;
+    let alice = token_for(&db, "alice").await;
+    let (status, body) = serve_json(
+        app(manager, db),
+        get_json("/api/v1/lymaille/conversations/s-images/history", &alice),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "l'historique se relit : {body}");
+    let evenements = body["events"].as_array().expect("evenements en tableau");
+    let types: Vec<&str> = evenements
+        .iter()
+        .map(|event| event["kind"]["type"].as_str().expect("kind.type present"))
+        .collect();
+    assert_eq!(
+        types,
+        vec!["user_message", "tool_call_summary", "turn_ended"],
+        "au niveau HTTP, le message d'images des outils est muet : {evenements:?}"
+    );
+    assert_eq!(
+        evenements[0]["kind"]["turn"],
+        json!(1),
+        "le tour porte le numéro 1 : {evenements:?}"
+    );
+}
+
+/// Fixture de la session du `Scenario` « un appel d'inspection se relit marqué » (tâche
+/// 0.13.0) : message d'assistant portant un `ToolCall` `rhai_prod_inspect` (argument `script`)
+/// et son résultat.
+fn session_inspection() -> ::lymaille::SessionState {
+    state_history_fixture(
+        "s-inspection",
+        json!([
+            { "role": "user", "content": "inspecte" },
+            {
+                "role": "assistant",
+                "content": "",
+                "reasoning": null,
+                "tool_calls": [
+                    {
+                        "id": "call-insp",
+                        "name": "rhai_prod_inspect",
+                        "arguments": { "script": "let cle = \"SECRET-CONNU-DU-REDACTEUR\";" }
+                    }
+                ]
+            },
+            {
+                "role": "tool_result",
+                "call_id": "call-insp",
+                "tool": "rhai_prod_inspect",
+                "content": "valeur SECRET-CONNU-DU-REDACTEUR terminee",
+                "original_chars": null
+            },
+            { "role": "assistant", "content": "reponse", "reasoning": null, "tool_calls": [] }
+        ]),
+    )
+}
+
+/// Scenario « un appel d'inspection se relit marqué » (tâche 0.13.0) : avec `?scripts=true`,
+/// le `tool_call_summary` d'un appel `rhai_prod_inspect` est suivi d'un `script` comme pour
+/// `rhai_pad` — mêmes masquage et bornes — avec `inspection: true` ; sans l'option, aucun
+/// `script`. Au niveau HTTP, la même session persistée sert le même événement via
+/// `GET …/history?scripts=true`.
+#[tokio::test(flavor = "multi_thread")]
+async fn un_appel_d_inspection_se_relit_marque() {
+    let state = session_inspection();
+    let mut redactor = ::lymaille::Redactor::new();
+    redactor
+        .add_secret("SECRET-CONNU-DU-REDACTEUR")
+        .expect("le secret de fixture est assez long");
+    let rendu = super::render_history_scripts(&state, &redactor, effective_default());
+    let json = serde_json::to_value(rendu).expect("le rendu sérialise");
+    assert_eq!(
+        json,
+        json!([
+            {
+                "session": "s-inspection",
+                "at": state_at_rfc3339(),
+                "kind": { "type": "user_message", "turn": 1, "text": "inspecte" }
+            },
+            {
+                "session": "s-inspection",
+                "at": state_at_rfc3339(),
+                "kind": {
+                    "type": "tool_call_summary",
+                    "turn": 1,
+                    "tool": "rhai_prod_inspect",
+                    "call_id": "call-insp",
+                    "has_result": true
+                }
+            },
+            {
+                "session": "s-inspection",
+                "at": state_at_rfc3339(),
+                "kind": {
+                    "type": "script",
+                    "agent": "dev",
+                    "script": "let cle = \"*redacted secret*\";",
+                    "script_truncated": false,
+                    "duration_ms": 0,
+                    "result": "valeur *redacted secret* terminee",
+                    "truncated": false,
+                    "error": null,
+                    "inspection": true
+                }
+            },
+            {
+                "session": "s-inspection",
+                "at": state_at_rfc3339(),
+                "kind": {
+                    "type": "turn_ended",
+                    "turn": 1,
+                    "outcome": "valid",
+                    "response": "reponse"
+                }
+            }
+        ]),
+        "l'appel d'inspection se relit en script marqué, masqué comme un rhai_pad : {json}"
+    );
+
+    // Un appel `rhai_pad` ordinaire ne porte pas la marque : `inspection` vaut false et
+    // disparaît du JSON (`skip_serializing_if`).
+    let pad = session_rhai_pad();
+    let rendu = super::render_history_scripts(&pad, &redactor, effective_default());
+    let json = serde_json::to_value(rendu).expect("le rendu sérialise");
+    let script = json
+        .as_array()
+        .expect("un tableau d'événements")
+        .iter()
+        .find(|event| event["kind"]["type"] == json!("script"))
+        .expect("le rhai_pad rend un script");
+    assert!(
+        script["kind"].get("inspection").is_none(),
+        "un rhai_pad ordinaire n'est pas une inspection : {}",
+        script["kind"]
+    );
+
+    // Sans l'option, aucun `script` n'apparaît pour l'appel d'inspection.
+    let rendu = render_history(&state, &::lymaille::Redactor::new(), effective_default());
+    let json = serde_json::to_value(rendu).expect("le rendu sérialise");
+    let types: Vec<&str> = json
+        .as_array()
+        .expect("un tableau d'événements")
+        .iter()
+        .map(|event| event["kind"]["type"].as_str().expect("kind.type present"))
+        .collect();
+    assert_eq!(
+        types,
+        vec!["user_message", "tool_call_summary", "turn_ended"],
+        "sans l'option, aucun script n'est rendu : {types:?}"
+    );
+}
+
+/// Le même `Scenario` « un appel d'inspection se relit marqué » au niveau HTTP : la session
+/// persistée de l'appelante sert, via `GET …/history?scripts=true`, le `tool_call_summary`
+/// suivi d'un `script` marqué `inspection: true`.
+#[tokio::test(flavor = "multi_thread")]
+async fn un_appel_d_inspection_se_relit_marque_au_niveau_http() {
+    let state = session_inspection();
+    let (db, _hub, manager) = setup().await;
+    persister_chez_alice(&db, &state).await;
+    let alice = token_for(&db, "alice").await;
+    let (status, body) = serve_json(
+        app(manager, db),
+        get_json(
+            "/api/v1/lymaille/conversations/s-inspection/history?scripts=true",
+            &alice,
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "l'historique avec l'option se relit : {body}"
+    );
+    let evenements = body["events"].as_array().expect("evenements en tableau");
+    let types: Vec<&str> = evenements
+        .iter()
+        .map(|event| event["kind"]["type"].as_str().expect("kind.type present"))
+        .collect();
+    assert_eq!(
+        types,
+        vec!["user_message", "tool_call_summary", "script", "turn_ended"],
+        "au niveau HTTP, l'appel d'inspection se relit marqué : {evenements:?}"
+    );
+    assert_eq!(
+        evenements[2]["kind"]["inspection"],
+        json!(true),
+        "le script relu porte la marque d'inspection : {}",
+        evenements[2]
+    );
+}
+
 /// Scenario « l'historique rend le raisonnement avant la réponse » (tâche « Raisonnement
 /// dans l'historique », 2026-12-23) : un message d'assistant persisté portant un raisonnement
 /// et un texte rend, au niveau du mapping, un `reasoning_delta` du même tour **avant** le

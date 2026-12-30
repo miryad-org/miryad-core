@@ -93,6 +93,7 @@ use ::lymaille::Toolset;
 use ::lymaille::ToolsetContext;
 use ::lymaille::ToolsetStore as _;
 use ::lymaille::TurnConfig;
+use ::lymaille::TurnImageCollector;
 use ::lymaille::TurnRunner;
 use ::lymaille::assemble;
 use ::lymaille::native_modules;
@@ -671,6 +672,11 @@ impl SubagentStep {
             .ok_or_else(|| permanent("sub-agent has no output schema"))?;
         let clock: Arc<dyn ::lymaille::Clock> = Arc::new(SystemClock::new());
         let sink: Arc<dyn EventSink> = Arc::new(NullSink::new());
+        // Tâche 0.13.0 (`./subagent_step.sdd`, images des outils) : un collecteur d'images par
+        // run — le même est donné au `McpEnv` de chaque rôle MCP monté et à la `TurnConfig` du
+        // pas. Le pas n'a **pas** de port d'images : le tour draine le collecteur et le résultat
+        // dit alors que les images ne sont pas visibles.
+        let images = Arc::new(TurnImageCollector::new());
 
         // ── 7. contexte (lié ou donné), toolsets sélectionnés, capacités et rôles MCP → moteur ──
         // Le scope d'idempotence du run : les clés fournies par l'appelant (amendement lot 2,
@@ -683,6 +689,7 @@ impl SubagentStep {
             scope: &scope,
             sink: &sink,
             clock: &clock,
+            images: &images,
         };
         let request = RunRequest {
             context_source: &context_source,
@@ -724,6 +731,7 @@ impl SubagentStep {
             pad,
             sink: &sink,
             clock: &clock,
+            images: &images,
             render_cap_chars: parts.render_cap_chars,
             skill,
             prompt,
@@ -818,6 +826,10 @@ struct ModuleHost<'a> {
     scope: &'a WriteScope,
     sink: &'a Arc<dyn EventSink>,
     clock: &'a Arc<dyn ::lymaille::Clock>,
+    /// Collecteur d'images du run (tâche 0.13.0, `./subagent_step.sdd`) : le `McpEnv` de chaque
+    /// rôle monté le reçoit, et la `TurnConfig` du pas le draine — sans port d'images, le
+    /// résultat dit que les images ne sont pas visibles.
+    images: &'a Arc<TurnImageCollector>,
 }
 
 /// Début de l'étape 7 (amendement DEC-32) : le registre des capacités brutes du run — un
@@ -1003,7 +1015,10 @@ async fn mount_context_roles(
             Arc::clone(host.clock),
             host.session_id.clone(),
             McpRetryPolicy::default(),
-        );
+        )
+        // Tâche 0.13.0 (`./subagent_step.sdd`) : le collecteur du run — les images rendues par
+        // un tool de ce rôle sont déposées ici à chaque appel qui se complète.
+        .with_image_collector(Arc::clone(host.images));
         let module = match mount_role(
             &deps,
             &resolved.caller,
@@ -1265,6 +1280,9 @@ struct RunnerParts<'a> {
     pad: Scratchpad,
     sink: &'a Arc<dyn EventSink>,
     clock: &'a Arc<dyn ::lymaille::Clock>,
+    /// Collecteur d'images du run (tâche 0.13.0, `./subagent_step.sdd`) : la `TurnConfig` le
+    /// reçoit ; sans port d'images dans le pas, le tour dit que les images ne sont pas visibles.
+    images: &'a Arc<TurnImageCollector>,
     render_cap_chars: usize,
     /// Outil `skill` du run, enregistré après `rhai_pad` (amendement du 2026-12-01, (c)).
     skill: Arc<::lymaille::SkillTool>,
@@ -1302,7 +1320,11 @@ fn build_runner(
         budget,
     )
     .with_max_steps(MAX_INFERENCES_PER_TURN)
-    .with_agent(parts.resolved.definition.id());
+    .with_agent(parts.resolved.definition.id())
+    // Tâche 0.13.0 (`./subagent_step.sdd`) : le même collecteur que celui des `McpEnv` des rôles
+    // montés — le tour le draine après les résultats d'une itération. Le pas n'a pas de port
+    // d'images : le résultat dit alors que les images ne sont pas visibles.
+    .with_image_collector(Arc::clone(parts.images));
     let segment = SegmentContext::new(
         parts.prompt,
         vec![rhai_pad_definition(), skill_definition()],

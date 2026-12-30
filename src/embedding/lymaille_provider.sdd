@@ -31,6 +31,7 @@ Tasks:
   [x] Lot 3, case E3 : tests d'abord (un par `Scenario`, avec `lymaille::TestEmbedder` et un embedder factice local), puis ./lymaille_provider.rs ; déclarer sous `#[cfg(feature = "lymaille")]` dans ./mod.rs. Si l'API amont ne permet pas un `Must`, STOP et question.
     Validé 2026-11-29 (synthèse validator PASS : @API amont vérifiée au @source @lymaille @0.4.0 — @Embedder @RPITIT, @EmbedderErrorKind @non_exhaustive cinq classes, message garanti sans adresse/clé/texte ; @match @Rejected / _ couvre les classes futures ; @truncated lu avant @into_vector, ordre champ par champ, compteur prouvant l'appel unique ; aucun type @lymaille hors de @new ; @Scenario 1 comparé à un appel amont direct sur un second @TestEmbedder — lecture renforcée lue légitime par le @validator ; @gating prouvé dans les deux sens par clippy @embedding seul et @embedding,lymaille @-D @warnings rc @0 ; vanyline @2028/@0 et @all-features @2078/@0, @fmt, @specdd @lint rc @0).
     [?] @tracing::debug! avec le message amont seul : fidèle à la lettre du @Must (ligne 19, sûreté garantie par le contrat amont) ; le @validator note que ajouter la @kind (entiers seuls, sans fuite) distinguerait @UnexpectedDimension d'une panne réseau — ce serait un amendement d'une ligne du @Must, pas un écart. Choix provisoire : message seul.
+  [x] 0.13.0 `embed_query` délègue à `lymaille` 0.10 ; tests d'abord.
 
 Done when:
   Les `Scenario` sont verts sur le profil `vanyline` et `--all-features` ; `--features embedding` seule compile sans `lymaille`.
@@ -44,3 +45,8 @@ Scenario: seule la classe rejetée est un rejet
   Given un embedder factice rendant tour à tour chaque classe d'erreur
   When `embed` est appelée
   Then `Rejected` pour la classe `Rejected`, `Unavailable` pour les autres
+
+Scenario: la requête suit l'amont
+  Given un `lymaille::Embedder` qui distingue `embed_query`
+  When `embed_query` du port est appelé
+  Then l'amont reçoit `embed_query`

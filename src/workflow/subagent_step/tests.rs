@@ -4698,3 +4698,131 @@ async fn le_secret_du_provider_passe_le_sujet_du_declencheur() {
         "le sujet du déclencheur atteint le résolveur du secret du provider"
     );
 }
+
+// ── Tâche 0.13.0 : images des outils dans un pas d'agent ────────────────────────────────
+
+/// Fabrique MCP des images d'outils du pas d'agent (Scenario « les images d'un outil sont dites
+/// non visibles dans un pas », `./subagent_step.sdd`, tâche 0.13.0) : chaque connecteur rendu
+/// liste un outil `ping` et le rend avec une image PNG **apart** de sa valeur.
+#[derive(Default)]
+struct ImageSpyMcp;
+
+impl McpConnectorFactory for ImageSpyMcp {
+    fn make(
+        &self,
+        _url: &str,
+        _request_timeout: Duration,
+        _connect_timeout: Duration,
+        _auth: Option<Arc<dyn DynMcpAuth>>,
+    ) -> Arc<dyn DynMcpConnector> {
+        Arc::new(ImageSpyConnector)
+    }
+}
+
+/// Connecteur espion des images d'outils du pas d'agent : sans réseau,
+/// `call_tool_with_images` rend la valeur et une image PNG.
+struct ImageSpyConnector;
+
+impl McpLister for ImageSpyConnector {
+    fn list_tools(&self) -> impl Future<Output = Result<Vec<McpTool>, McpError>> + Send {
+        std::future::ready(Ok(vec![McpTool::new(
+            "ping",
+            "le ping",
+            json!({"type": "object"}),
+        )]))
+    }
+}
+
+impl McpConnector for ImageSpyConnector {
+    fn call_tool(
+        &self,
+        _name: &str,
+        _arguments: &serde_json::Value,
+    ) -> impl Future<Output = Result<serde_json::Value, McpError>> + Send {
+        std::future::ready(Ok(json!({"pong": true})))
+    }
+
+    fn reconnect(&self) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
+
+    fn call_tool_with_images(
+        &self,
+        _name: &str,
+        _arguments: &serde_json::Value,
+    ) -> impl Future<Output = Result<(serde_json::Value, Vec<::lymaille::ImageData>), McpError>> + Send {
+        let octets: Vec<u8> = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
+            .iter()
+            .copied()
+            .chain(b"une capture".iter().copied())
+            .collect();
+        std::future::ready(Ok((
+            json!({"pong": true}),
+            vec![::lymaille::ImageData::new(
+                ::lymaille::ImageMediaType::Png,
+                octets,
+            )],
+        )))
+    }
+}
+
+/// Scenario « les images d'un outil sont dites non visibles dans un pas »
+/// (`./subagent_step.sdd`, tâche 0.13.0) : le pas d'agent donne un `TurnImageCollector` au
+/// `McpEnv` de chaque rôle monté et à sa `TurnConfig`, **sans port d'images** — le tour appelle
+/// l'outil du rôle par le script, l'image est déposée puis drainée, et le résultat porte la mention
+/// fixe « (images non visibles par ce modèle) » ; aucun octet ne part vers le fournisseur.
+#[tokio::test(flavor = "multi_thread")]
+async fn les_images_dun_outil_sont_dites_non_visibles_dans_un_pas() {
+    let db = test_db().await;
+    user(&db, "alice", false).await;
+    user(&db, "root", true).await;
+    wire_catalog(&db).await;
+    put_catalog_agent(&db, &sub_agent("G_sub", "tu rends un verdict")).await;
+    inserer_serveur_statique(&db, "srv_stat").await;
+    put_active_toolset(&db, &toolset_outil()).await;
+    lier_contexte_avec_toolsets(&db, "alice", &["G_outil_outils"], &[("outil", "srv_stat")]).await;
+    // Premier tour : le script appelle l'outil du rôle **sans** soumettre — le pas fait donc une
+    // seconde requête, qui porte le résultat du tool (et la mention des images non visibles).
+    // Second tour : la soumission conclut le run.
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        Ok(pad_call("G_outil_outils::ping()")),
+        Ok(pad_call_id("c2", SUBMIT_OK)),
+    ]));
+    let mcp: Arc<dyn McpConnectorFactory> = Arc::new(ImageSpyMcp);
+    let step = step_with_seams(
+        db.clone(),
+        Arc::new(ScriptFactory(Arc::clone(&provider))),
+        None,
+        mcp,
+    );
+    let run = run_info("t-images-pas", "s1", Some("alice"));
+
+    let output = step
+        .run(&run, config("G_sub", "inspecter"), HashMap::new())
+        .await
+        .expect("le pas d'agent aboutit avec l'outil du rôle");
+
+    assert_eq!(output, json!({ "verdict": "ok" }));
+    let requetes = provider.requests();
+    assert_eq!(
+        requetes.len(),
+        2,
+        "deux requêtes : l'appel d'outil puis la soumission"
+    );
+    let note = requetes[1]
+        .messages()
+        .iter()
+        .find_map(|message| match message {
+            Message::ToolResult { content, .. } => Some(content.clone()),
+            _ => None,
+        })
+        .expect("la seconde requête porte le résultat du tool");
+    assert!(
+        note.contains("(images non visibles par ce modèle)"),
+        "le résultat dit que les images ne sont pas visibles (pas de port d'images dans le pas) : {note}"
+    );
+    assert!(
+        requetes[1].images().iter().all(Vec::is_empty),
+        "aucun octet d'image ne part vers le fournisseur dans un pas"
+    );
+}

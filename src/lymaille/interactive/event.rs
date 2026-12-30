@@ -107,7 +107,9 @@ pub enum SessionEventKind {
     /// `ScriptRecord::result` ; le `script` est le source exécuté, **déjà masqué** par
     /// `lymaille`, borné à 16 384 caractères à une frontière de caractère (amendement du
     /// 2026-12-13, issue #125) ; `script_truncated` dit s'il a été coupé. Un événement
-    /// journalisé avant ces champs se relit avec `""` et `false`.
+    /// journalisé avant ces champs se relit avec `""` et `false`. `inspection` dit si le
+    /// script a tourné dans une inspection (tâche 0.13.0) : omis du JSON quand faux, relu
+    /// `false` pour un événement journalisé avant cet amendement.
     Script {
         /// Agent qui a exécuté le script.
         agent: String,
@@ -126,6 +128,10 @@ pub enum SessionEventKind {
         truncated: bool,
         /// Erreur levée par le script, masquée par l'amont, le cas échéant.
         error: Option<String>,
+        /// Le script a tourné dans une inspection (`./event.sdd`, tâche 0.13.0) : omis du
+        /// JSON quand faux.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        inspection: bool,
     },
     /// Un appel MCP a été fait — résumé uniquement : les arguments ne sont jamais portés ici.
     McpCall {
@@ -233,6 +239,19 @@ pub enum SessionEventKind {
     WatcherDisarmed {
         /// Identifiant du watcher désarmé par le plafond horaire.
         watcher: String,
+    },
+    /// Un sous-agent a été lancé par un tour (tâche 0.13.0, ./../driver/launcher.sdd,
+    /// `Scenario` « un lancement publie son démarrage et sa session se relit ») : **propre à
+    /// miryad**, aucune conversion `From<&Event>` ne la produit, seul le lanceur la publie
+    /// (./hub.sdd, `publish_delegation`). Des identifiants seulement — jamais la tâche confiée ni
+    /// son résultat (`CON-4`).
+    SubagentStarted {
+        /// Identifiant du run lancé.
+        run: String,
+        /// Identifiant de la session du sous-agent (dérivée par le registre).
+        session: String,
+        /// Nom du sous-agent lancé.
+        agent: String,
     },
     /// Un fragment du texte de raisonnement d'un tour (`EventKind::ReasoningDelta`,
     /// `lymaille` 0.7.3, `agent-sessions/session#FR-21`) : il suit les fragments de texte dans
@@ -616,6 +635,7 @@ fn kind_of_suite(kind: &EventKind) -> SessionEventKind {
                 result: record.result.clone(),
                 truncated: record.truncated,
                 error: record.error.clone(),
+                inspection: record.inspection,
             }
         }
         // Résumé de l'appel MCP : rôle, fonction, statut, durée — jamais les arguments.
@@ -835,6 +855,7 @@ pub(crate) mod tests {
             result,
             truncated,
             error,
+            inspection,
         } = &mirrored.kind
         else {
             panic!("un Script se miroite en Script : {:?}", mirrored.kind)
@@ -843,6 +864,7 @@ pub(crate) mod tests {
         assert_eq!(*duration_ms, 4);
         assert_eq!(result, "42");
         assert!(!truncated);
+        assert!(!inspection, "un script ordinaire n'est pas une inspection");
         assert_eq!(error.as_deref(), Some("runtime error: boom"));
         assert!(!script_truncated, "un source court n'est pas tronqué : {script}");
         assert!(
@@ -926,6 +948,88 @@ pub(crate) mod tests {
         assert!(!script_truncated, "la troncature absente se relit fausse");
         assert_eq!(agent, "agent-a");
         assert_eq!(result, "42");
+    }
+
+    /// Scenario « un script d'inspection est marqué » (tâche 0.13.0) : un événement `Script`
+    /// amont marqué par `ScriptInput::with_inspection` se projette avec `inspection: true`, le
+    /// JSON le porte ; un ordinaire (sans marque) n'a pas la clé.
+    #[test]
+    fn un_script_d_inspection_est_marque() {
+        let redactor = Redactor::new();
+        let inspecte = ScriptRecord::new(
+            &redactor,
+            2000,
+            ScriptInput::new("agent-a", "let x = 1;", "42", Duration::from_millis(4)).with_inspection(),
+        );
+        let ordinaire = ScriptRecord::new(
+            &redactor,
+            2000,
+            ScriptInput::new("agent-a", "let x = 1;", "42", Duration::from_millis(4)),
+        );
+        assert!(inspecte.inspection, "la marque traverse le record amont");
+        assert!(!ordinaire.inspection, "sans marque, l'amont est ordinaire");
+
+        let miroir = SessionEvent::from(&event("s1", EventKind::Script(inspecte)));
+        let SessionEventKind::Script { inspection, .. } = &miroir.kind else {
+            panic!("un Script se miroite en Script : {:?}", miroir.kind)
+        };
+        assert!(*inspection, "la marque est reprise de l'amont");
+        let value = serde_json::to_value(&miroir).expect("un miroir sérialise");
+        assert_eq!(
+            value["kind"]["inspection"],
+            json!(true),
+            "le JSON porte la marque : {value}"
+        );
+
+        let miroir = SessionEvent::from(&event("s1", EventKind::Script(ordinaire)));
+        let value = serde_json::to_value(&miroir).expect("un miroir sérialise");
+        assert!(
+            value["kind"].get("inspection").is_none(),
+            "un script ordinaire n'a pas la clé : {value}"
+        );
+    }
+
+    /// Scenario « un script d'inspection est marqué » — « journalisé puis relu » : l'aller-retour
+    /// serde d'un `Script` marqué conserve la marque ; un JSON journalisé avant l'amendement
+    /// (sans la clé) se relit avec `inspection` faux.
+    #[test]
+    fn la_marque_d_inspection_survit_au_journal() {
+        let inspecte = SessionEvent {
+            session: "s1".to_owned(),
+            at: "2026-12-01T00:00:00.000Z".to_owned(),
+            kind: SessionEventKind::Script {
+                agent: "agent-a".to_owned(),
+                script: "let x = 1;".to_owned(),
+                script_truncated: false,
+                duration_ms: 4,
+                result: "42".to_owned(),
+                truncated: false,
+                error: None,
+                inspection: true,
+            },
+        };
+        let text = serde_json::to_string(&inspecte).expect("un miroir sérialise");
+        let back: SessionEvent = serde_json::from_str(&text).expect("un miroir journalisé se relit");
+        assert_eq!(back, inspecte, "l'aller-retour serde conserve la marque");
+
+        let brut = json!({
+            "session": "s1",
+            "at": "2026-12-01T00:00:00.000Z",
+            "kind": {
+                "type": "script",
+                "agent": "agent-a",
+                "duration_ms": 4,
+                "result": "42",
+                "truncated": false,
+                "error": null
+            }
+        });
+        let event: SessionEvent =
+            serde_json::from_value(brut).expect("un script journalisé sans la marque se relit");
+        let SessionEventKind::Script { inspection, .. } = event.kind else {
+            panic!("un script se relit en Script : {:?}", event.kind)
+        };
+        assert!(!inspection, "sans la clé, la marque se relit fausse");
     }
 
     /// Scenario « un événement journalisé avant ces champs se relit » (issue #124) : le JSON
@@ -1172,6 +1276,66 @@ pub(crate) mod tests {
                     SessionEventKind::AutoTurnStarted { .. } | SessionEventKind::WatcherDisarmed { .. }
                 ),
                 "aucune conversion `From<&Event>` ne produit une variante du gestionnaire : {:?}",
+                converted.kind
+            );
+        }
+    }
+
+    /// Tâche 0.13.0 (`./event.sdd`, Scenario « le démarrage d'un sous-agent est un événement ») :
+    /// `SubagentStarted` se sérialise sous `"type":"subagent_started"` avec les seules clés
+    /// `run`, `session` et `agent` — des identifiants, jamais la tâche ni le résultat (`CON-4`) ;
+    /// l'aller-retour serde est identique, et **aucune conversion `From<&Event>` ne la produit** :
+    /// le lanceur la publie seul (./../driver/launcher.sdd, `publish_delegation`), comme
+    /// `AutoTurnStarted` et `WatcherDisarmed`.
+    #[test]
+    fn le_demarrage_d_un_sous_agent_est_un_evenement() {
+        let started = SessionEvent {
+            session: "s1".to_owned(),
+            at: "2026-12-30T00:00:00.000Z".to_owned(),
+            kind: SessionEventKind::SubagentStarted {
+                run: "run-1".to_owned(),
+                session: "s1-x-run-1".to_owned(),
+                agent: "sub_validation".to_owned(),
+            },
+        };
+        let value = serde_json::to_value(&started).expect("un miroir sérialise");
+        assert_eq!(
+            value["kind"],
+            json!({"type": "subagent_started", "run": "run-1", "session": "s1-x-run-1", "agent": "sub_validation"})
+        );
+        let kind = value["kind"].as_object().expect("kind est un objet");
+        let mut keys: Vec<&str> = kind.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec!["agent", "run", "session", "type"],
+            "seulement les identifiants du run, de sa session et de l'agent : {value}"
+        );
+        for forbidden in ["task", "result"] {
+            assert!(
+                !kind.contains_key(forbidden),
+                "aucune clé `{forbidden}` — ni tâche ni résultat (`CON-4`) : {value}"
+            );
+        }
+        let text = serde_json::to_string(&started).expect("un miroir sérialise");
+        let back: SessionEvent = serde_json::from_str(&text).expect("un miroir sérialisé se désérialise");
+        assert_eq!(back, started, "l'aller-retour serde est identique");
+        let upstream_kinds = vec![
+            EventKind::RunInterrupted {
+                run: RunId::new("run-1").expect("un texte non vide fait un identifiant de run"),
+                session: session("s1-x-run-1"),
+            },
+            EventKind::RunEnded {
+                run: RunId::new("run-1").expect("un texte non vide fait un identifiant de run"),
+                outcome: Outcome::Valid,
+            },
+            EventKind::TurnStarted { turn: TurnId::new(1) },
+        ];
+        for upstream in upstream_kinds {
+            let converted = SessionEvent::from(&event("s1", upstream));
+            assert!(
+                !matches!(converted.kind, SessionEventKind::SubagentStarted { .. }),
+                "aucune conversion `From<&Event>` ne produit `SubagentStarted` : {:?}",
                 converted.kind
             );
         }
@@ -2382,6 +2546,50 @@ pub(crate) mod tests {
                 "le champ `{champ}` de la variante `skill` est typé dans l'export : {kinds}"
             );
         }
+        std::fs::remove_dir_all(&dir).expect("le répertoire de test se nettoie");
+    }
+
+    /// Tâche 0.13.0 (`./event.sdd`, Scenario « un script d'inspection est marqué ») :
+    /// `SessionEventKind.ts` porte la marque d'inspection en booléen optionnel (omis du JSON
+    /// quand fausse) ; la liste rendue d'`export_typescript` ne compte aucun fichier de plus
+    /// (`EXPECTED_EXPORTS` inchangée : la marque vit dans la variante déjà exportée).
+    #[test]
+    fn lexport_type_couvre_la_marque_d_inspection() {
+        let dir = scratch_dir("export-inspection");
+        let written = export_typescript(&dir).expect("l'export réussit dans un répertoire créé");
+        let expected: Vec<std::path::PathBuf> = EXPECTED_EXPORTS.iter().map(|name| dir.join(name)).collect();
+        assert_eq!(
+            written, expected,
+            "la liste rendue n'a aucun fichier de plus que la liste attendue"
+        );
+        let kinds =
+            std::fs::read_to_string(dir.join("SessionEventKind.ts")).expect("SessionEventKind.ts est écrit");
+        assert!(
+            kinds.contains("inspection?: boolean"),
+            "la marque d'inspection est typée en booléen optionnel : {kinds}"
+        );
+        std::fs::remove_dir_all(&dir).expect("le répertoire de test se nettoie");
+    }
+
+    /// Tâche 0.13.0 (`./event.sdd`, Scenario « le démarrage d'un sous-agent est un événement ») :
+    /// `SessionEventKind.ts` porte `subagent_started` avec ses trois identifiants ; la liste
+    /// rendue d'`export_typescript` ne compte aucun fichier de plus (`EXPECTED_EXPORTS`
+    /// inchangée : la variante vit dans l'enum déjà exporté).
+    #[test]
+    fn lexport_type_couvre_le_demarrage_d_un_sous_agent() {
+        let dir = scratch_dir("export-subagent-started");
+        let written = export_typescript(&dir).expect("l'export réussit dans un répertoire créé");
+        let expected: Vec<std::path::PathBuf> = EXPECTED_EXPORTS.iter().map(|name| dir.join(name)).collect();
+        assert_eq!(
+            written, expected,
+            "la liste rendue n'a aucun fichier de plus que la liste attendue"
+        );
+        let kinds =
+            std::fs::read_to_string(dir.join("SessionEventKind.ts")).expect("SessionEventKind.ts est écrit");
+        assert!(
+            kinds.contains("\"type\": \"subagent_started\""),
+            "la variante `subagent_started` figure dans l'export : {kinds}"
+        );
         std::fs::remove_dir_all(&dir).expect("le répertoire de test se nettoie");
     }
 }

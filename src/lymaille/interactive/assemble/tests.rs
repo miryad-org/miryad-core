@@ -1159,10 +1159,11 @@ async fn une_session_config_n_a_pas_de_pilote() {
 }
 
 /// Scenario « les sous-agents déclarés sont ceux que la définition autorise » (lot 9, G2) :
-/// `reviewer` (présent, avec schéma) est déclaré, `ghost` (absent du catalogue) ne l'est pas —
-/// un avis fixe sans nom — et l'empreinte change si le schéma de `reviewer` change. Le
-/// registre n'a pas d'accesseur public des déclarés : la preuve passe par l'empreinte (la
-/// sérialisation canonique de l'ensemble déclaré) et par l'avis.
+/// `reviewer` (présent, avec schéma) est déclaré, `ghost` (absent du catalogue) ne l'est pas — un
+/// avis **nommé** portant sa raison `definition missing` (tâche 0.13.0, cedant l'« avis sans nom »
+/// du 2026-12-07 ; écart de spec remonté) — et l'empreinte change si le schéma de `reviewer`
+/// change. Le registre n'a pas d'accesseur public des déclarés : la preuve passe par l'empreinte
+/// (la sérialisation canonique de l'ensemble déclaré) et par l'avis.
 #[cfg(feature = "workflow")]
 #[tokio::test(flavor = "multi_thread")]
 async fn les_sous_agents_declares_sont_ceux_que_la_definition_autorise() {
@@ -1202,14 +1203,15 @@ async fn les_sous_agents_declares_sont_ceux_que_la_definition_autorise() {
         serde_json::to_string(&attendu).expect("la sérialisation attendue se construit"),
         "seul `reviewer` est déclaré, avec son schéma et les corrections par défaut"
     );
+    // Tâche 0.13.0 : un écarté reçoit un avis **nommé** — le sous-agent et sa raison. `ghost` est
+    // absent du catalogue → `definition missing`. L'ancien Scenario 2026-12-07 (« un avis sans nom
+    // est rendu ») est surcedé par le Scenario 0.13.0 « un sous-agent sans schéma de sortie n'est
+    // pas annoncé » — écart de spec remonté au rapport.
     assert!(
-        assembled.notices().contains(&SOUS_AGENT_NON_DELEGABLE.to_owned()),
-        "un avis fixe sans nom est rendu : {:?}",
-        assembled.notices()
-    );
-    assert!(
-        !assembled.notices().iter().any(|notice| notice.contains("ghost")),
-        "l'avis ne nomme jamais le sous-agent absent : {:?}",
+        assembled
+            .notices()
+            .contains(&format!("{SOUS_AGENT_NON_DELEGABLE}: ghost (definition missing)")),
+        "l'avis nommé porte `ghost` et sa raison `definition missing` : {:?}",
         assembled.notices()
     );
 
@@ -1235,6 +1237,115 @@ async fn les_sous_agents_declares_sont_ceux_que_la_definition_autorise() {
         pilote_neuf.fingerprint, empreinte_avant,
         "l'empreinte change si le schéma de `reviewer` change"
     );
+}
+
+/// Scenario « un sous-agent sans schéma de sortie n'est pas annoncé » (0.13.0, `./assemble.sdd`) :
+/// `bon` (définition, schéma, toolsets disponibles) est déclaré ; `sans_schema` (définition sans
+/// schéma de sortie), `hors_toolsets` (toolsets non disponibles ici) et `fantome` (aucune
+/// définition) sont écartés, chacun avec **un avis nommé** portant sa raison (`no output schema`,
+/// `toolsets not available here`, `definition missing`). Le `Given` du Scenario nomme trois
+/// candidats mais son `Then` rend les trois raisons : le quatrième candidat (`fantome`) couvre la
+/// raison `definition missing`, sinon le `Then` n'est pas vérifiable. La preuve de l'ensemble
+/// déclaré passe par l'empreinte (le registre n'a pas d'accesseur public des déclarés) et par
+/// `delegate::agents()`, qui ne rend que `bon`.
+#[cfg(feature = "workflow")]
+#[tokio::test(flavor = "multi_thread")]
+async fn un_sous_agent_sans_schema_de_sortie_n_est_pas_annonce() {
+    let db = db_test().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    put_active_toolset(&db, &toolset("G_ping", "1.0.0", None), None).await;
+    put_active_toolset(&db, &toolset_delegation_noms(), None).await;
+    inserer_contexte(&db, alice.user_id, "moncontexte", &["G_ping", "G_dl"], &[]).await;
+    put_agent(
+        &db,
+        &alice,
+        &agent_deleguant("dev", &["bon", "sans_schema", "hors_toolsets", "fantome"]),
+    )
+    .await;
+    put_agent(
+        &db,
+        &alice,
+        &sous_agent_avec_schema("bon", json!({"type": "object"})),
+    )
+    .await;
+    // `sans_schema` : définition présente, aucun schéma de sortie (même fixture que
+    // `un_sous_agent_sans_schema_ne_remplit_pas_le_registre_fige`).
+    put_agent(
+        &db,
+        &alice,
+        &AgentDefinition::new("sans_schema".to_owned(), AgentKind::Sub, "le prompt".to_owned()),
+    )
+    .await;
+    // `hors_toolsets` : définition présente, restreinte à un toolset que le contexte de la
+    // session ne porte pas. `fantome` : aucune définition au catalogue.
+    put_agent(&db, &alice, &agent_sous_agent("hors_toolsets", &["G_inconnu"])).await;
+    let table = table_pilotes().await;
+    let mut deps = deps_with(
+        db.clone(),
+        Arc::new(ScriptedProvider::new(Vec::new())),
+        SpyFactory::new(),
+    );
+    deps.delegation = Some(Arc::clone(&table));
+    let session = SessionId::new("s-0130-sans-schema").expect("identifiant de session de test");
+    inserer_session(&deps, &alice, &session, "moncontexte", SessionKind::Work).await;
+
+    let assembled = assemble_session(&deps, &alice, SessionKind::Work, "dev", &session, None, None)
+        .await
+        .expect("la session Work s'assemble");
+    let pilote = assembled.delegation.as_ref().expect("le pilote est construit");
+    let mut attendu = BTreeMap::new();
+    attendu.insert(
+        "bon".to_owned(),
+        (json!({"type": "object"}), ::lymaille::DEFAULT_CORRECTIONS),
+    );
+    assert_eq!(
+        pilote.fingerprint,
+        serde_json::to_string(&attendu).expect("la sérialisation attendue se construit"),
+        "seul `bon` est déclaré"
+    );
+    // Ligne Then du Scenario : `delegate::agents()` ne rend que `bon` — le montage du module
+    // `delegate` porte les candidats réellement déclarés au registre du pilote (les clés de la
+    // map sérialisée dans l'empreinte), pas la liste brute des candidats.
+    let nb = lancer_script(&assembled, "G_dl::nb()").await;
+    assert!(
+        matches!(nb.status(), RunStatus::Ok),
+        "`delegate` répond via le toolset : {:?}",
+        nb.status()
+    );
+    assert_eq!(
+        nb.text().trim(),
+        "1",
+        "`agents()` ne rend qu'un seul nom : {}",
+        nb.text()
+    );
+    let nom = lancer_script(&assembled, "G_dl::nom(0)").await;
+    assert_eq!(
+        nom.text().trim(),
+        "bon",
+        "`agents()` ne rend que `bon`, pas les candidats écartés : {}",
+        nom.text()
+    );
+    // Un avis par écarté nomme le sous-agent et sa raison — aucun avis fixe sans nom, aucun avis
+    // pour le déclaré. Seuls les avis « sub-agent not delegable » sont comptés : la fixture
+    // persiste la session et la reprise ajoute ses propres avis de provenance.
+    let avis: Vec<&String> = assembled
+        .notices()
+        .iter()
+        .filter(|notice| notice.starts_with(SOUS_AGENT_NON_DELEGABLE))
+        .collect();
+    assert_eq!(avis.len(), 3, "un avis par écarté, aucun autre : {avis:?}");
+    for (nom, raison) in [
+        ("sans_schema", "no output schema"),
+        ("hors_toolsets", "toolsets not available here"),
+        ("fantome", "definition missing"),
+    ] {
+        assert!(
+            avis.iter()
+                .any(|notice| notice.contains(nom) && notice.contains(raison)),
+            "un avis nommé porte `{nom}` et sa raison `{raison}` : {avis:?}"
+        );
+    }
 }
 
 // ── Amendement 0.11.0 : liste et cibles de délégation réglées par l'hôte ──────────────
@@ -1435,7 +1546,8 @@ async fn la_liste_de_lhote_remplace_celle_de_la_definition() {
 }
 
 /// Amendement 0.11.0 : un nom de la liste de l'hôte illisible pour l'appelant (définition
-/// absente) n'est pas déclaré — l'avis fixe sans nom est inchangé, l'ensemble déclaré reste vide.
+/// absente) n'est pas déclaré — un avis **nommé** portant sa raison `definition missing` (tâche
+/// 0.13.0, cedant l'« avis fixe sans nom » ; écart de spec remonté), l'ensemble déclaré reste vide.
 #[cfg(feature = "workflow")]
 #[tokio::test(flavor = "multi_thread")]
 async fn un_nom_de_la_liste_de_lhote_illisible_n_est_pas_declare() {
@@ -1468,17 +1580,14 @@ async fn un_nom_de_la_liste_de_lhote_illisible_n_est_pas_declare() {
         serde_json::to_string(&vide).expect("la sérialisation attendue se construit"),
         "le nom illisible n'est pas déclaré : l'ensemble déclaré reste vide"
     );
+    // Tâche 0.13.0 : l'écarté reçoit un avis **nommé** — le sous-agent et sa raison. `fantome` n'a
+    // aucune définition → `definition missing`. (L'ancien amendement 0.11.0 disait « l'avis fixe
+    // sans nom est inchangé » ; le Scenario 0.13.0 l'a cedé — écart de spec remonté.)
     assert!(
-        assembled.notices().contains(&SOUS_AGENT_NON_DELEGABLE.to_owned()),
-        "l'avis fixe inchangé est rendu : {:?}",
-        assembled.notices()
-    );
-    assert!(
-        !assembled
-            .notices()
-            .iter()
-            .any(|notice| notice.contains("fantome")),
-        "l'avis ne nomme jamais le sous-agent illisible : {:?}",
+        assembled.notices().contains(&format!(
+            "{SOUS_AGENT_NON_DELEGABLE}: fantome (definition missing)"
+        )),
+        "l'avis nommé porte `fantome` et sa raison `definition missing` : {:?}",
         assembled.notices()
     );
 }
@@ -10327,6 +10436,182 @@ async fn une_session_avec_un_profil_vision_accepte_une_image_valide() {
     );
 }
 
+/// Fabrique MCP des images d'outils (Scenario « une image d'outil arrive au modèle »,
+/// `./assemble.sdd`, tâche 0.13.0) : chaque connecteur rendu liste un outil `ping` et le rend
+/// avec une image PNG **apart** de sa valeur.
+struct ImageSpyFactory;
+
+impl McpConnectorFactory for ImageSpyFactory {
+    fn make(
+        &self,
+        _url: &str,
+        _request_timeout: Duration,
+        _connect_timeout: Duration,
+        _auth: Option<Arc<dyn DynMcpAuth>>,
+    ) -> Arc<dyn DynMcpConnector> {
+        Arc::new(ImageSpyConnector)
+    }
+}
+
+/// Connecteur espion des images d'outils : sans réseau, `call_tool_with_images` rend la valeur
+/// et l'image PNG posée à la construction.
+struct ImageSpyConnector;
+
+impl McpLister for ImageSpyConnector {
+    fn list_tools(&self) -> impl Future<Output = Result<Vec<McpTool>, McpError>> + Send {
+        std::future::ready(Ok(vec![McpTool::new(
+            "ping",
+            "le ping",
+            json!({"type": "object"}),
+        )]))
+    }
+}
+
+impl McpConnector for ImageSpyConnector {
+    fn call_tool(
+        &self,
+        _name: &str,
+        _arguments: &serde_json::Value,
+    ) -> impl Future<Output = Result<serde_json::Value, McpError>> + Send {
+        std::future::ready(Ok(json!({"pong": true})))
+    }
+
+    fn reconnect(&self) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
+
+    fn call_tool_with_images(
+        &self,
+        _name: &str,
+        _arguments: &serde_json::Value,
+    ) -> impl Future<Output = Result<(serde_json::Value, Vec<ImageData>), McpError>> + Send {
+        std::future::ready(Ok((json!({"pong": true}), vec![image_png()])))
+    }
+}
+
+/// Fixtures du Scenario « une image d'outil arrive au modèle » (`./assemble.sdd`, tâche 0.13.0) :
+/// un type de contexte portant le rôle `shot`, son serveur, le toolset qui déclare le rôle et
+/// l'importe (DEC-32 : le script n'atteint le module du rôle que par le toolset qui le déclare en
+/// dépendance), et le contexte privé qui lie le rôle au serveur.
+async fn ecrire_role_image(db: &DatabaseConnection, alice: &CallerPrincipal) {
+    put_type(db, "T_img", &[("shot", false)]).await;
+    inserer_serveur(db, "srv_img", "http://espion.invalid/img", "none", json!(["all"])).await;
+    let toolset_img = toolset_depends(
+        "G_img",
+        "import \"shot\" as s;\nfn shot() { s::ping(#{}) }",
+        &["shot"],
+    )
+    .with_type_requirement(
+        ::lymaille::TypeRequirement::new(
+            "T_img".to_owned(),
+            Semver::parse("1.0.0").expect("la version de requirement se parse"),
+        )
+        .expect("un nom non vide fait un requirement"),
+    )
+    .expect("la declaration du type est acceptee");
+    put_active_toolset(db, &toolset_img, None).await;
+    inserer_contexte(
+        db,
+        alice.user_id,
+        "moncontexte",
+        &["G_img"],
+        &[("shot", "srv_img")],
+    )
+    .await;
+}
+
+/// Joue un tour « regarde » sur une session neuve du rôle `shot`, avec un fournisseur scripté
+/// (appel d'outil puis réponse finale) : rend les requêtes du fournisseur, dans l'ordre.
+async fn tour_role_image(
+    db: &DatabaseConnection,
+    alice: &CallerPrincipal,
+    session: &str,
+) -> Vec<InferenceRequest> {
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        Ok(appel_rhai_pad("c1", "G_img::shot()")),
+        Ok(final_text("fait")),
+    ]));
+    let deps = deps_with(db.clone(), Arc::clone(&provider), Arc::new(ImageSpyFactory));
+    let identifiant = SessionId::new(session).expect("identifiant de session de test");
+    inserer_session(&deps, alice, &identifiant, "moncontexte", SessionKind::Work).await;
+    let mut assembled = assemble_session(&deps, alice, SessionKind::Work, "dev", &identifiant, None, None)
+        .await
+        .expect("la session au rôle MCP s'assemble");
+    assembled.run_turn("regarde").await.expect("le tour se joue");
+    provider.requests()
+}
+
+/// Scenario « une image d'outil arrive au modèle » (`./assemble.sdd`, tâche 0.13.0) : un profil
+/// qui voit, un rôle MCP dont un tool rend un bloc image `image/png` ; le tour appelle ce tool
+/// par le script, la requête suivante au fournisseur porte les octets — rangés par
+/// `SeaImageStore` puis relus par le port posé sur la session. Avec un profil qui ne voit pas,
+/// le résultat porte « (images non visibles par ce modèle) » et aucun octet ne part.
+/// `multi_thread` : le module du rôle appelle son connecteur par `block_on` (runtime à fils
+/// requis), comme les tests de rôles MCP qui jouent un tour.
+#[tokio::test(flavor = "multi_thread")]
+async fn une_image_doutil_arrive_au_modele() {
+    let db = db_test().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
+    ecrire_role_image(&db, &alice).await;
+
+    // Profil qui voit : le tour appelle le tool par le script ; la requête suivante porte les
+    // octets, relus par le port d'images posé sur la session (`SeaImageStore`).
+    ecrire_profil_qwen(&db, true).await;
+    let requetes = tour_role_image(&db, &alice, "s-images-outil").await;
+    assert_eq!(
+        requetes.len(),
+        2,
+        "deux requêtes : l'appel d'outil puis la réponse finale"
+    );
+    let envoyees: Vec<&ImageData> = requetes[1]
+        .images()
+        .iter()
+        .flat_map(|groupe| groupe.iter())
+        .collect();
+    assert_eq!(
+        envoyees.len(),
+        1,
+        "la requête suivante porte l'image rendue par le tool"
+    );
+    assert_eq!(
+        envoyees[0].media_type(),
+        ImageMediaType::Png,
+        "l'image porte son type déclaré"
+    );
+    assert_eq!(
+        envoyees[0].bytes(),
+        image_png().bytes(),
+        "les octets relus par le port sont ceux rangés par `SeaImageStore`"
+    );
+
+    // Profil qui ne voit pas : le résultat du tool porte la mention fixe, aucun octet ne part.
+    ecrire_profil_qwen(&db, false).await;
+    let requetes_sans = tour_role_image(&db, &alice, "s-images-outil-sans-vision").await;
+    assert_eq!(
+        requetes_sans.len(),
+        2,
+        "deux requêtes : l'appel d'outil puis la réponse finale"
+    );
+    let note = requetes_sans[1]
+        .messages()
+        .iter()
+        .find_map(|message| match message {
+            ::lymaille::Message::ToolResult { content, .. } => Some(content.clone()),
+            _ => None,
+        })
+        .expect("la requête suivante porte le résultat du tool");
+    assert!(
+        note.contains("(images non visibles par ce modèle)"),
+        "le résultat dit que les images ne sont pas visibles : {note}"
+    );
+    assert!(
+        requetes_sans[1].images().iter().all(Vec::is_empty),
+        "aucun octet d'image ne part vers un profil qui ne voit pas"
+    );
+}
+
 // ── Tâche 0.12.0 (`assemble.sdd`) : inspecter un serveur MCP sans contexte ────────────
 
 /// Hôte fixture du Scenario « inspecter un serveur MCP sans contexte (0.12.0) » :
@@ -10530,6 +10815,100 @@ async fn un_serveur_absent_ou_non_autorise_reste_indescriptible() {
     assert!(
         !texte(2).contains("http://mcp.invalid") && !texte(4).contains("http://mcp.invalid"),
         "aucun refus ne porte l'URL du serveur"
+    );
+    assert_eq!(
+        spy.calls(),
+        0,
+        "sans aucune connexion : aucun connecteur n'est construit pour un refus d'usage"
+    );
+}
+
+/// Scenario « un serveur refusé à l'inspection le dit » (0.13.0, `assemble.sdd`) : un serveur que
+/// l'appelant n'a pas le droit d'employer, ouvert par `inspect::open_mcp` — le refus commence par
+/// le texte fixe `mcp server unavailable`, nomme le serveur demandé et dit que la cible reste
+/// dessus : en ouvrir une autre, ne pas réessayer, le signaler à l'utilisateur. Même texte pour un
+/// serveur absent (pas d'oracle d'existence), sans aucune connexion.
+#[tokio::test(flavor = "multi_thread")]
+async fn un_serveur_refuse_a_l_inspection_le_dit() {
+    let db = db_test().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    put_agent(&db, &alice, &agent("cfg", AgentKind::Config)).await;
+    // Réservé au groupe admin : alice (non admin) n'a pas le droit de l'employer. `fantome` n'existe pas.
+    inserer_serveur(
+        &db,
+        "interdit",
+        "http://mcp.invalid/interdit",
+        "none",
+        json!(["admin"]),
+    )
+    .await;
+
+    let spy = SpyFactory::new();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        Ok(appel_rhai_pad("p1", "inspect::open_mcp(\"interdit\")")),
+        Ok(appel_rhai_prod_inspect("p2", "modules()")),
+        Ok(appel_rhai_pad("p3", "inspect::open_mcp(\"fantome\")")),
+        Ok(appel_rhai_prod_inspect("p4", "modules()")),
+        Ok(final_text("fin")),
+    ]));
+    let deps = deps_with(
+        db.clone(),
+        Arc::clone(&provider),
+        Arc::clone(&spy) as Arc<dyn McpConnectorFactory>,
+    );
+    let session = SessionId::new("s-mcp-refus-dit").expect("identifiant de session de test");
+    inserer_session(&deps, &alice, &session, "", SessionKind::Config).await;
+    let mut assembled = assemble_session(&deps, &alice, SessionKind::Config, "cfg", &session, None, None)
+        .await
+        .expect("l'assemblage Config réussit");
+    let _tour = assembled.run_turn("inspecte").await.expect("le tour se joue");
+
+    let requetes = provider.requests();
+    assert_eq!(
+        requetes.len(),
+        5,
+        "cinq requêtes : deux ouvertures, deux inspections, la finale"
+    );
+    // Le refus d'usage est le résultat d'outil de l'appel d'inspection portant le texte fixe et le
+    // nom du serveur (les ouvertures précédentes du même tour rendent aussi leur résultat, `"()"`).
+    let refus_de = |index: usize, serveur: &str| -> String {
+        resultats_d_outil(&requetes[index])
+            .into_iter()
+            .find(|resultat| resultat.contains("mcp server unavailable") && resultat.contains(serveur))
+            .unwrap_or_else(|| {
+                panic!("le refus d'usage de {serveur} figure dans les résultats de la requête {index}")
+            })
+    };
+    let refus_interdit = refus_de(2, "interdit");
+    let refus_fantome = refus_de(4, "fantome");
+    for (refus, serveur) in [(&refus_interdit, "interdit"), (&refus_fantome, "fantome")] {
+        assert!(
+            refus.starts_with("mcp server unavailable"),
+            "le refus commence par le texte fixe : {refus:?}"
+        );
+        assert!(
+            refus.contains(serveur),
+            "le refus nomme le serveur demandé ({serveur}) : {refus:?}"
+        );
+        assert!(
+            refus.contains("stay on this target")
+                && refus.contains("do not open another server")
+                && refus.contains("do not retry")
+                && refus.contains("report it to the user"),
+            "le refus dit que la cible reste dessus : en ouvrir une autre, ne pas réessayer, le signaler à l'utilisateur : {refus:?}"
+        );
+        assert!(
+            !refus.contains("http://mcp.invalid"),
+            "aucun refus ne porte l'URL du serveur : {refus:?}"
+        );
+    }
+    // Même texte pour un serveur absent : pas d'oracle d'existence — à nom rendu, les deux textes
+    // sont identiques.
+    assert_eq!(
+        refus_interdit.replace("interdit", "<serveur>"),
+        refus_fantome.replace("fantome", "<serveur>"),
+        "un serveur absent rend le même texte qu'un serveur refusé : pas d'oracle"
     );
     assert_eq!(
         spy.calls(),

@@ -2,8 +2,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use openidconnect::{
     AuthorizationCode, ClaimsVerificationError, ClientId, ClientSecret, CsrfToken, EndpointMaybeSet,
-    EndpointNotSet, EndpointSet, HttpRequest, HttpResponse, IssuerUrl, Nonce, PkceCodeChallenge,
-    PkceCodeVerifier, RedirectUrl, Scope, SignatureVerificationError, TokenResponse,
+    EndpointNotSet, EndpointSet, HttpRequest, HttpResponse, IssuerUrl, Nonce, OAuth2TokenResponse,
+    PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, RefreshToken, RequestTokenError, Scope,
+    SignatureVerificationError, TokenResponse,
     core::{CoreAuthenticationFlow, CoreClient, CoreIdToken, CoreProviderMetadata},
 };
 
@@ -40,8 +41,8 @@ pub struct OidcIdentity {
 
 /// `Debug` manuel (audit-3a, amendement 2026-12-21, `CON-1` du DSD `auth` prévaut) : `id_token`
 /// est rendu `<redacted>` — jamais le `JWT`, ni un préfixe, ni sa longueur ; `subject`, `email`
-/// et `preferred_username` restent rendus. `OidcLoginResult` garde son `derive(Debug)` et hérite
-/// de cette rédaction par son champ `identity`.
+/// et `preferred_username` restent rendus. `OidcLoginResult` a lui aussi son `Debug` manuel
+/// (tâche 0.13.0) : son champ `refresh_token` y est rendu `<redacted>`, jamais le jeton.
 impl std::fmt::Debug for OidcIdentity {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OidcIdentity")
@@ -56,9 +57,11 @@ impl std::fmt::Debug for OidcIdentity {
 /// Résultat complet d'un échange de code réussi. `groups` (claim `groups`, spécifique à
 /// Authentik — pas un claim OIDC standard) pilote la synchronisation des appartenances de groupe
 /// en base (cf. feature 3, `users::sync_group_memberships`) ; il n'est jamais persisté tel quel.
-/// `Clone`/`Debug` (arbitrage 2026-09-27) : requis par le mode configurable de `MockOidcClient`,
-/// qui rend verbatim une copie du résultat fourni à la construction.
-#[derive(Clone, Debug)]
+/// `Clone` (arbitrage 2026-09-27) : requis par le mode configurable de `MockOidcClient`, qui
+/// rend verbatim une copie du résultat fourni à la construction. `Debug` manuel (tâche 0.13.0) :
+/// `refresh_token` y est rendu `<redacted>`, jamais le jeton — même rédaction que
+/// [`OidcIdentity`] pour son `id_token`.
+#[derive(Clone)]
 pub struct OidcLoginResult {
     /// L'identité quadruple extraite de l'`id_token` vérifié — ce qui survivra dans le cookie
     /// de session.
@@ -67,6 +70,22 @@ pub struct OidcLoginResult {
     /// consommé une seule fois par `users::sync_group_memberships` au login, jamais persisté tel
     /// quel.
     pub groups: Vec<String>,
+    /// Jeton de rafraîchissement éventuel rendu par le fournisseur (tâche 0.13.0) — jamais
+    /// tracé ni affiché par `Debug`.
+    pub refresh_token: Option<String>,
+}
+
+/// `Debug` manuel (tâche 0.13.0) : `refresh_token` est rendu `<redacted>` — jamais le jeton, ni
+/// un préfixe, ni sa longueur ; `identity` hérite de la rédaction de [`OidcIdentity`] et `groups`
+/// restent rendus.
+impl std::fmt::Debug for OidcLoginResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OidcLoginResult")
+            .field("identity", &self.identity)
+            .field("groups", &self.groups)
+            .field("refresh_token", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Abstraction `async` (`Send` + `Sync`) du client du handshake `OIDC` — ce que détiennent
@@ -105,6 +124,20 @@ pub trait OidcClientTrait: Send + Sync {
     /// `AuthError::InvalidBearer` (`MRD-AUTH-019`) pour tout autre rejet (chaîne non parsable,
     /// signature, `iss`, `aud`, autre claim). Le JWT n'entre jamais dans l'erreur.
     fn verify_bearer(&self, jwt: &str) -> Result<OidcIdentity, AuthError>;
+    /// Échange un jeton de rafraîchissement contre une identité neuve (tâche 0.13.0) : `expected_subject`
+    /// doit égaler le claim `sub` de l'`id_token` rendu — le rafraîchissement ne rend jamais la
+    /// session d'un autre sujet.
+    ///
+    /// Corps par défaut : refus — un implémenteur existant du trait compile sans l'implémenter.
+    ///
+    /// # Errors
+    ///
+    /// Le corps par défaut refuse toujours : `AuthError::InvalidSession` (`MRD-AUTH-002`) —
+    /// « un client sans capacité de rafraîchissement (corps par défaut du trait) rend la même
+    /// erreur » qu'un refus du fournisseur (`oidc.sdd`, `Scenario` « rafraîchissement refusé »).
+    async fn refresh(&self, _token: &str, _expected_subject: &str) -> Result<OidcLoginResult, AuthError> {
+        Err(AuthError::InvalidSession)
+    }
 }
 
 /// Client `OIDC` de production, bâti sur `CoreClient` d'`openidconnect` après discovery —
@@ -428,6 +461,10 @@ impl OidcClientTrait for OidcClient {
         let preferred_username = id_token_claims.preferred_username().map(|u| u.to_string());
         let id_token_string = id_token.to_string();
         let groups = extract_groups_claim(&id_token_string);
+        // Tâche 0.13.0 : le jeton de rafraîchissement éventuel du fournisseur est exposé sur le
+        // résultat — `mod.rs` ne pose `miryad_refresh` que s'il en rend un (`mod.sdd`, `Scenario`
+        // « callback et logout avec rafraîchissement »). Jamais tracé, jamais rendu par `Debug`.
+        let refresh_token = token_response.refresh_token().map(|token| token.secret().clone());
 
         Ok(OidcLoginResult {
             identity: OidcIdentity {
@@ -437,6 +474,100 @@ impl OidcClientTrait for OidcClient {
                 preferred_username,
             },
             groups,
+            refresh_token,
+        })
+    }
+
+    async fn refresh(&self, token: &str, expected_subject: &str) -> Result<OidcLoginResult, AuthError> {
+        let client = self.http_client.clone();
+        let exchange_fn = move |req: HttpRequest| {
+            let client = client.clone();
+            async move { send_http_request(&client, req).await }
+        };
+
+        // Tâche 0.13.0 (`oidc.sdd`, `Scenario` « rafraîchir une session ») : même transport que
+        // l'échange de code (plafond de lecture, reprise de connexion, `Policy::none`). Le
+        // contrat refus/panne est tranché sur la variante amont (`Scenario` « rafraîchissement
+        // refusé » / « panne au rafraîchissement ») : une réponse d'erreur OAuth du fournisseur
+        // (`RequestTokenError::ServerResponse`, oauth2 5.0.0) est un refus — `InvalidSession`,
+        // sans trace ; transport, réponse illisible ou autre (`Request`/`Parse`/`Other`) est une
+        // panne — `Oidc` à payload `009`, trace portant la chaîne complète des causes. Le jeton
+        // n'entre dans aucune des deux : ni la trace, ni la charge utile ne le portent. La
+        // construction de la requête (endpoint absent) reste une panne de configuration — `Oidc`.
+        let token_response = self
+            .inner
+            .exchange_refresh_token(&RefreshToken::new(token.to_string()))
+            .map_err(|e| {
+                tracing::error!("MRD-AUTH-009: OIDC refresh config error: {e}");
+                AuthError::Oidc(format!("MRD-AUTH-009: OIDC refresh config error: {e}"))
+            })?
+            .request_async(&exchange_fn)
+            .await
+            .map_err(|e| {
+                // Refus du fournisseur : la réponse porte une erreur OAuth parsable — rejet de
+                // session, jamais une panne. Aucun jeton dans aucun texte ni aucune trace.
+                if let RequestTokenError::ServerResponse(_) = &e {
+                    AuthError::InvalidSession
+                } else {
+                    // Panne : la requête n'a pas abouti à une réponse lisible (connexion fermée,
+                    // corps non-OAuth, autre) — #153 : la trace porte la chaîne des causes, la
+                    // charge utile `{e}` reste inchangée.
+                    tracing::error!("MRD-AUTH-009: OIDC refresh failed: {}", error_cause_chain(&e));
+                    AuthError::Oidc(format!("MRD-AUTH-009: OIDC refresh failed: {e}"))
+                }
+            })?;
+
+        // Réponse réussie sans `id_token` : le fournisseur n'a rien rendu de vérifiable —
+        // refus, pas panne (`Scenario` « rafraîchissement refusé »).
+        let id_token = token_response.id_token().ok_or(AuthError::InvalidSession)?;
+
+        // Aucun nonce au rafraîchissement (`oidc.sdd`, `Scenario`) : même vérificateur neutre que
+        // `verify_bearer` — signature, `iss`, `aud` et `exp` restent vérifiés. Tout rejet de
+        // claims est un refus (`InvalidSession`) — sauf la cause précise « clé/JWKS manquante »,
+        // qui est une panne (JWKS périmé, `Scenario` « panne au rafraîchissement ») : `Oidc` à
+        // payload `011` + armement du signal de rotation. Variante amont, jamais un texte.
+        let nonce_neutre = |_: Option<&Nonce>| -> Result<(), String> { Ok(()) };
+        let id_token_claims = id_token
+            .claims(&self.inner.id_token_verifier(), nonce_neutre)
+            .map_err(|e| {
+                if matches!(
+                    &e,
+                    ClaimsVerificationError::SignatureVerification(SignatureVerificationError::NoMatchingKey)
+                ) {
+                    self.jwks_rotation_needed.store(true, Ordering::Relaxed);
+                    AuthError::Oidc(format!("MRD-AUTH-011: token verification failed: {e}"))
+                } else {
+                    AuthError::InvalidSession
+                }
+            })?;
+
+        let subject = id_token_claims.subject().to_string();
+        if subject != expected_subject {
+            // Le rafraîchissement ne rend jamais la session d'un autre sujet (`Scenario`
+            // « rafraîchissement refusé ») — rejet de session, pas de panne.
+            return Err(AuthError::InvalidSession);
+        }
+
+        let email = id_token_claims.email().map(|e| e.to_string());
+        let preferred_username = id_token_claims.preferred_username().map(|u| u.to_string());
+        let id_token_string = id_token.to_string();
+        let groups = extract_groups_claim(&id_token_string);
+        // Le jeton neuf si le fournisseur en rend un, l'ancien sinon (`Scenario` « l'ancien si
+        // le fournisseur n'en rend pas ») — le cookie de rafraîchissement peut toujours être
+        // renouvelé. Jamais tracé, jamais rendu par `Debug`.
+        let refresh_token = token_response
+            .refresh_token()
+            .map_or_else(|| token.to_string(), |issued| issued.secret().clone());
+
+        Ok(OidcLoginResult {
+            identity: OidcIdentity {
+                id_token: id_token_string,
+                subject,
+                email,
+                preferred_username,
+            },
+            groups,
+            refresh_token: Some(refresh_token),
         })
     }
 
@@ -478,6 +609,11 @@ pub struct MockOidcClient {
     /// Résultat de `verify_bearer` (amendement 2026-10-19) : `None` = panique. Rendu une seule
     /// fois, `AuthError` n'étant pas `Clone` ; un second appel panique comme le mode par défaut.
     bearer_result: std::sync::Mutex<Option<Result<OidcIdentity, AuthError>>>,
+    /// Issue de `refresh` (tâche 0.13.0) : `None` = panique. Rendue une seule fois, `AuthError`
+    /// n'étant pas `Clone` ; un second appel panique comme le mode par défaut. Nom hors postfixe
+    /// `result` des deux champs ci-dessus : `clippy::struct_field_names` (pédantic) l'interdit
+    /// quand tous les champs d'une structure partagent le même postfixe.
+    refresh_outcome: std::sync::Mutex<Option<Result<OidcLoginResult, AuthError>>>,
 }
 
 #[cfg(test)]
@@ -504,6 +640,15 @@ impl MockOidcClient {
     pub fn with_bearer_result(result: Result<OidcIdentity, AuthError>) -> Self {
         Self {
             bearer_result: std::sync::Mutex::new(Some(result)),
+            ..Self::default()
+        }
+    }
+
+    /// Mode configurable (tâche 0.13.0) : `refresh` rend ce résultat verbatim, une seule fois.
+    #[must_use]
+    pub fn with_refresh_result(result: Result<OidcLoginResult, AuthError>) -> Self {
+        Self {
+            refresh_outcome: std::sync::Mutex::new(Some(result)),
             ..Self::default()
         }
     }
@@ -538,6 +683,14 @@ impl OidcClientTrait for MockOidcClient {
         match configured.take() {
             Some(result) => result,
             None => unimplemented!("MockOidcClient::verify_bearer (aucun résultat configuré, ou déjà rendu)"),
+        }
+    }
+
+    async fn refresh(&self, _token: &str, _expected_subject: &str) -> Result<OidcLoginResult, AuthError> {
+        let mut configured = self.refresh_outcome.lock().expect("mutex du mock non empoisonné");
+        match configured.take() {
+            Some(result) => result,
+            None => unimplemented!("MockOidcClient::refresh (aucun résultat configuré, ou déjà rendu)"),
         }
     }
 }

@@ -12,6 +12,7 @@ use std::time::Duration;
 use sea_orm::DatabaseConnection;
 use zeroize::Zeroizing;
 
+use ::lymaille::ImageData;
 use ::lymaille::McpAuth;
 use ::lymaille::McpClientConfig;
 use ::lymaille::McpConnector;
@@ -74,6 +75,12 @@ impl McpAuth for BoxAuth {
     }
 }
 
+/// Future de [`DynMcpConnector::call_tool_with_images_dyn`] : la valeur rendue et les images,
+/// apart (tâche 0.13.0 de `./mcp_mount.sdd`). Le pas de type évite la complexité excessée de la
+/// signature (lint `pedantic`).
+type CallImagesFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<(serde_json::Value, Vec<ImageData>), McpError>> + Send + 'a>>;
+
 /// Connecteur MCP sous forme objet : [`McpConnector`] de `lymaille` n'est pas object-safe ; le
 /// pas d'indirection est posé ici (même raison que `DynInference`).
 pub(crate) trait DynMcpConnector: Send + Sync {
@@ -92,6 +99,20 @@ pub(crate) trait DynMcpConnector: Send + Sync {
     /// rend sans attente ; l'impl blanket le surclasse pour déléger au connecteur réel.
     fn try_next_notification_dyn(&self) -> Option<McpNotification> {
         None
+    }
+    /// Appel d'outil avec les images qu'il rend, à travers l'adaptateur objet (tâche 0.13.0 de
+    /// `./mcp_mount.sdd` : sans lui, aucune image ne passe). Le corps par défaut délègue à
+    /// [`Self::call_dyn`] et ne rend aucune image — même motif que le corps par défaut de
+    /// `McpConnector::call_tool_with_images` d'amont : les implémentations manuelles (espions,
+    /// dont celui de `../dashboards/scripted/executor.rs`) compilent inchangées ; l'impl blanket
+    /// le surclasse pour déléger au connecteur réel.
+    fn call_tool_with_images_dyn(&self, name: &str, arguments: &serde_json::Value) -> CallImagesFuture<'_> {
+        let name = name.to_owned();
+        let arguments = arguments.clone();
+        Box::pin(async move {
+            let value = self.call_dyn(&name, &arguments).await?;
+            Ok((value, Vec::new()))
+        })
     }
 }
 
@@ -123,6 +144,15 @@ where
     fn try_next_notification_dyn(&self) -> Option<McpNotification> {
         self.try_next_notification()
     }
+
+    fn call_tool_with_images_dyn(&self, name: &str, arguments: &serde_json::Value) -> CallImagesFuture<'_> {
+        // Le futur de `call_tool_with_images` ne capture pas les références d'appel (RPITIT sans
+        // `use<'_, '_>`) : nom et arguments sont copiés dans le futur, qui ne garde que l'emprunt
+        // de `self`.
+        let name = name.to_owned();
+        let arguments = arguments.clone();
+        Box::pin(async move { self.call_tool_with_images(&name, &arguments).await })
+    }
 }
 
 /// Connecteur objet rendu compatible avec le générique [`McpConnector`] de `lymaille` — la voie
@@ -144,6 +174,14 @@ impl McpConnector for DynConnector {
         arguments: &serde_json::Value,
     ) -> impl Future<Output = Result<serde_json::Value, McpError>> + Send {
         self.0.call_dyn(name, arguments)
+    }
+
+    fn call_tool_with_images(
+        &self,
+        name: &str,
+        arguments: &serde_json::Value,
+    ) -> impl Future<Output = Result<(serde_json::Value, Vec<ImageData>), McpError>> + Send {
+        self.0.call_tool_with_images_dyn(name, arguments)
     }
 
     fn reconnect(&self) -> impl Future<Output = ()> + Send {
@@ -190,6 +228,20 @@ pub(crate) trait McpConnectorFactory: Send + Sync {
 /// `install_crypto_provider`).
 pub(crate) struct RmcpConnectorFactory;
 
+/// Taille d'une réponse MCP acceptée par les connecteurs montés (tâche 0.13.0 de
+/// `./mcp_mount.sdd`) : 6 Mio, la borne d'une image de 4 Mio rendue en base64. Le défaut d'amont
+/// (1 Mio) rejetterait ces images avec `McpError::LimitExceeded`.
+const MAX_MCP_RESPONSE_BYTES: usize = 6 * 1024 * 1024;
+
+/// Configuration d'un connecteur monté : les timeouts du serveur et le plafond de réponse de
+/// 6 Mio ([`MAX_MCP_RESPONSE_BYTES`]).
+fn client_config(url: &str, request_timeout: Duration, connect_timeout: Duration) -> McpClientConfig {
+    McpClientConfig::new(url)
+        .with_request_timeout(request_timeout)
+        .with_connect_timeout(connect_timeout)
+        .with_max_response_bytes(MAX_MCP_RESPONSE_BYTES)
+}
+
 impl McpConnectorFactory for RmcpConnectorFactory {
     fn make(
         &self,
@@ -198,9 +250,7 @@ impl McpConnectorFactory for RmcpConnectorFactory {
         connect_timeout: Duration,
         auth: Option<Arc<dyn DynMcpAuth>>,
     ) -> Arc<dyn DynMcpConnector> {
-        let config = McpClientConfig::new(url)
-            .with_request_timeout(request_timeout)
-            .with_connect_timeout(connect_timeout);
+        let config = client_config(url, request_timeout, connect_timeout);
         Arc::new(RmcpConnector::new(config, Arc::new(BoxAuth(auth))))
     }
 }
@@ -413,7 +463,10 @@ mod tests {
     use crate::lymaille::host::{HostError, LymailleHost, McpDecision, McpGrant, McpRequest};
     use crate::lymaille::store::test_support::test_db;
     use crate::users::resolve_user;
-    use ::lymaille::{EventSink, McpNotification, McpRetryPolicy, Redactor, SessionId, SystemClock};
+    use ::lymaille::{
+        EventSink, ImageData, ImageMediaType, McpNotification, McpRetryPolicy, Redactor, SessionId,
+        SystemClock,
+    };
     use sea_orm::ActiveModelTrait;
     use sea_orm::ActiveValue::{NotSet, Set};
     use serde_json::json;
@@ -1291,6 +1344,111 @@ mod tests {
         assert!(
             monte_hote.source.is_some(),
             "le jeton émis par l'hôte (décision de l'hôte, `DEC-5` (e)) garde la source"
+        );
+    }
+
+    /// Connecteur espion des images d'outils (Scenario « les images traversent le connecteur ») :
+    /// il rend la valeur posée à sa construction, et les images rendues **apart** de la valeur.
+    struct ImageSpyConnector {
+        valeur: serde_json::Value,
+        images: Vec<ImageData>,
+    }
+
+    impl McpLister for ImageSpyConnector {
+        fn list_tools(&self) -> impl Future<Output = Result<Vec<McpTool>, McpError>> + Send {
+            std::future::ready(Ok(vec![McpTool::new(
+                "shot",
+                "la capture",
+                json!({"type": "object"}),
+            )]))
+        }
+    }
+
+    impl McpConnector for ImageSpyConnector {
+        fn call_tool(
+            &self,
+            _name: &str,
+            _arguments: &serde_json::Value,
+        ) -> impl Future<Output = Result<serde_json::Value, McpError>> + Send {
+            std::future::ready(Ok(self.valeur.clone()))
+        }
+
+        fn reconnect(&self) -> impl Future<Output = ()> + Send {
+            std::future::ready(())
+        }
+
+        fn call_tool_with_images(
+            &self,
+            _name: &str,
+            _arguments: &serde_json::Value,
+        ) -> impl Future<Output = Result<(serde_json::Value, Vec<ImageData>), McpError>> + Send {
+            std::future::ready(Ok((self.valeur.clone(), self.images.clone())))
+        }
+    }
+
+    /// Scenario « les images traversent le connecteur » : un connecteur monté derrière
+    /// `DynConnector` dont `call_tool_with_images` rend une image, puis une réponse de 3 Mio ;
+    /// l'image est rendue à travers l'adaptateur objet, la réponse de 3 Mio arrive intacte, et la
+    /// configuration des connecteurs montés porte 6 Mio (`max_response_bytes`), la borne d'une
+    /// image de 4 Mio rendue en base64.
+    #[tokio::test]
+    async fn les_images_traversent_le_connecteur() {
+        let octets: Vec<u8> = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
+            .iter()
+            .copied()
+            .chain(b"une capture".iter().copied())
+            .collect();
+        let connecteur = DynConnector(Arc::new(ImageSpyConnector {
+            valeur: json!({"pong": true}),
+            images: vec![ImageData::new(ImageMediaType::Png, octets.clone())],
+        }));
+        let (valeur, images) = connecteur
+            .call_tool_with_images("shot", &json!({}))
+            .await
+            .expect("l'appel d'outil traverse l'adaptateur objet");
+        assert_eq!(
+            valeur,
+            json!({"pong": true}),
+            "la valeur rendue est celle du serveur"
+        );
+        assert_eq!(
+            images.len(),
+            1,
+            "l'image rendue traverse `DynConnector`, apart de la valeur"
+        );
+        assert_eq!(images[0].media_type(), ImageMediaType::Png);
+        assert_eq!(
+            images[0].bytes(),
+            &octets[..],
+            "les octets de l'image sont intacts à travers l'adaptateur"
+        );
+
+        // Une réponse de 3 Mio traverse également l'adaptateur : la valeur arrive intacte.
+        let grosse = "x".repeat(3 * 1024 * 1024);
+        let connecteur_gros = DynConnector(Arc::new(ImageSpyConnector {
+            valeur: json!(grosse),
+            images: Vec::new(),
+        }));
+        let (valeur_grosse, images_grosses) = connecteur_gros
+            .call_tool_with_images("shot", &json!({}))
+            .await
+            .expect("la réponse de 3 Mio traverse le connecteur");
+        assert_eq!(valeur_grosse, json!(grosse), "la réponse de 3 Mio arrive intacte");
+        assert!(
+            images_grosses.is_empty(),
+            "aucune image n'est rendue avec cette réponse"
+        );
+
+        // La configuration des connecteurs montés accepte la réponse de 3 Mio : le plafond porte
+        // 6 Mio (6 * 1024 * 1024 = 6 291 456), au-delà du défaut d'amont (1 Mio) qui la rejeterait.
+        let config = client_config(
+            "https://sbx/mcp",
+            DEFAULT_REQUEST_TIMEOUT,
+            DEFAULT_CONNECT_TIMEOUT,
+        );
+        assert!(
+            format!("{config:?}").contains("max_response_bytes: 6291456"),
+            "la configuration des connecteurs montés porte 6 Mio de réponse : {config:?}"
         );
     }
 }

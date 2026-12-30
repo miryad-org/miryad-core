@@ -11,6 +11,36 @@ use crate::embedding::provider::Embedding;
 use crate::embedding::provider::EmbeddingProvider;
 use crate::embedding::provider::ProviderError;
 use async_trait::async_trait;
+use lymaille::Embedded;
+use lymaille::EmbedderError;
+
+/// Rend les vecteurs de l'amont (`./lymaille_provider.sdd`) : pour chaque entrée, le vecteur et
+/// son signal de troncature. `truncated()` emprunte, `into_vector()` consomme : lire le signal
+/// avant.
+fn rendre(embedded: Vec<Embedded>) -> Vec<Embedding> {
+    embedded
+        .into_iter()
+        .map(|one| {
+            let truncated = one.truncated();
+            Embedding {
+                vector: one.into_vector(),
+                truncated,
+            }
+        })
+        .collect()
+}
+
+/// Carte des erreurs de l'amont (`./lymaille_provider.sdd`, `Must`) : la classe `Rejected` de
+/// [`lymaille::EmbedderErrorKind`] devient [`ProviderError::Rejected`], toute autre classe
+/// (présente ou future) devient [`ProviderError::Unavailable`]. Le message de l'amont — sans
+/// adresse, clé ni texte, contrat du port amont — est tracé en `debug`.
+fn carte(error: &EmbedderError) -> ProviderError {
+    tracing::debug!("embedding embedder error: {}", error.message());
+    match error.kind() {
+        lymaille::EmbedderErrorKind::Rejected => ProviderError::Rejected,
+        _ => ProviderError::Unavailable,
+    }
+}
 
 /// Adaptateur d'un `lymaille::Embedder` au port [`EmbeddingProvider`]
 /// (`./lymaille_provider.sdd`, `Exposes`).
@@ -53,26 +83,23 @@ where
     async fn embed(&self, texts: &[String]) -> Result<Vec<Embedding>, ProviderError> {
         lymaille::Embedder::embed(&self.embedder, texts)
             .await
-            .map(|embedded| {
-                embedded
-                    .into_iter()
-                    .map(|one| {
-                        // `truncated()` emprunte, `into_vector()` consomme : lire le signal avant.
-                        let truncated = one.truncated();
-                        Embedding {
-                            vector: one.into_vector(),
-                            truncated,
-                        }
-                    })
-                    .collect()
-            })
-            .map_err(|error| {
-                tracing::debug!("embedding embedder error: {}", error.message());
-                match error.kind() {
-                    lymaille::EmbedderErrorKind::Rejected => ProviderError::Rejected,
-                    _ => ProviderError::Unavailable,
-                }
-            })
+            .map(rendre)
+            .map_err(|error| carte(&error))
+    }
+
+    /// Déléguée à l'amont, voie **requête** (`./lymaille_provider.sdd`, tâche 0.13.0) : la même
+    /// carte d'erreurs que [`EmbeddingProvider::embed`], le même rendu — l'amont reçoit
+    /// `embed_query`, pas `embed`.
+    ///
+    /// # Errors
+    ///
+    /// [`ProviderError::Unavailable`] pour toute classe autre que `Rejected`,
+    /// [`ProviderError::Rejected`] pour la classe `Rejected`.
+    async fn embed_query(&self, texts: &[String]) -> Result<Vec<Embedding>, ProviderError> {
+        lymaille::Embedder::embed_query(&self.embedder, texts)
+            .await
+            .map(rendre)
+            .map_err(|error| carte(&error))
     }
 }
 
@@ -174,6 +201,96 @@ mod tests {
             self.appels.fetch_add(1, Ordering::SeqCst);
             std::future::ready(Err(EmbedderError::new(self.classe, "erreur factice".to_string())))
         }
+    }
+
+    /// Journal partagé du fournisseur factice [`Distingue`] : nom de la méthode appelée et
+    /// textes reçus.
+    type Journal = Arc<std::sync::Mutex<Vec<(String, Vec<String>)>>>;
+
+    /// Embedder factice local qui **distingue** `embed_query` de `embed` (Scenario « la requête
+    /// suit l'amont », tâche 0.13.0) : chaque méthode enregistre son nom et les textes reçus sur
+    /// un journal partagé, puis rend le vecteur fixé — `vec![1.0, 2.0]` par `embed`,
+    /// `vec![3.0, 4.0]` par `embed_query`.
+    struct Distingue {
+        appels: Journal,
+    }
+
+    impl Distingue {
+        fn nouveau() -> (Self, Journal) {
+            let appels = Arc::new(std::sync::Mutex::new(Vec::new()));
+            (
+                Self {
+                    appels: Arc::clone(&appels),
+                },
+                appels,
+            )
+        }
+    }
+
+    impl lymaille::Embedder for Distingue {
+        fn model_id(&self) -> &'static str {
+            "distingue"
+        }
+
+        fn dimensions(&self) -> usize {
+            2
+        }
+
+        fn embed(
+            &self,
+            texts: &[String],
+        ) -> impl std::future::Future<Output = Result<Vec<Embedded>, EmbedderError>> + Send {
+            self.appels
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(("embed".to_owned(), texts.to_vec()));
+            std::future::ready(Ok(texts
+                .iter()
+                .map(|_| Embedded::new(vec![1.0, 2.0], false))
+                .collect()))
+        }
+
+        fn embed_query(
+            &self,
+            texts: &[String],
+        ) -> impl std::future::Future<Output = Result<Vec<Embedded>, EmbedderError>> + Send {
+            self.appels
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(("embed_query".to_owned(), texts.to_vec()));
+            std::future::ready(Ok(texts
+                .iter()
+                .map(|_| Embedded::new(vec![3.0, 4.0], false))
+                .collect()))
+        }
+    }
+
+    /// Scenario « la requête suit l'amont » (tâche 0.13.0) : sur un embedder amont qui distingue
+    /// `embed_query`, l'`embed_query` du port envoie la question à l'amont `embed_query` —
+    /// l'amont ne la reçoit jamais par `embed`, et le vecteur rendu est celui de la voie requête.
+    #[tokio::test]
+    async fn scenario_la_requete_suit_l_amont() {
+        let (embedder, appels) = Distingue::nouveau();
+        let provider = LymailleProvider::new(embedder);
+        let question = vec!["une question".to_string()];
+        let rendu = provider
+            .embed_query(&question)
+            .await
+            .expect("la requête est vectorisée");
+        assert_eq!(
+            rendu.iter().map(|un| un.vector.clone()).collect::<Vec<_>>(),
+            vec![vec![3.0, 4.0]],
+            "le vecteur rendu est celui de l'amont, voie requête"
+        );
+        let journal = appels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(
+            journal,
+            vec![("embed_query".to_owned(), question)],
+            "l'amont reçoit embed_query, jamais embed"
+        );
     }
 
     /// Scenario « seule la classe rejetée est un rejet » : un embedder factice rendant chaque
