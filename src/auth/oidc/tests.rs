@@ -13,7 +13,7 @@ impl<T> ContractErr for Result<T, AuthError> {
     fn contract_err(self, why: &str) -> AuthError {
         match self {
             Err(err) => err,
-            Ok(_) => panic!("un refus `AuthError::Oidc` était attendu : {why}"),
+            Ok(_) => panic!("un refus était attendu : {why}"),
         }
     }
 }
@@ -228,6 +228,11 @@ enum TokenMode {
     NoIdToken,
     /// `400` erreur OAuth `invalid_grant`.
     OAuthError,
+    /// `500` avec un corps qui n'est pas une erreur OAuth — panne serveur, pas un refus du
+    /// fournisseur (tâche 0.13.0, `oidc.sdd` `Scenario` « panne au rafraîchissement ») : à la
+    /// désérialisation oauth2 5.0.0 (`check_response_status`, source vendue), un corps non
+    /// err-OAuth rend `RequestTokenError::Parse`, jamais `ServerResponse`.
+    ServerFault,
     /// `302` avec `Location` — `Policy::none` doit le laisser passer sans le suivre.
     Redirect(String),
     /// Accepte la connexion, ne répond jamais (épreuve du `timeout` total).
@@ -641,6 +646,14 @@ fn build_idp_answer(state: &IdPState, request: &IdPRequest) -> IdPAnswer {
             "400 Bad Request",
             "Content-Type: application/json\r\n",
             &oauth_error_body(),
+            keep_alive,
+        )),
+        // Panne serveur : statut d'erreur avec un corps qui n'est pas une erreur OAuth — la
+        // désérialisation oauth2 échoue (`Parse`), la panne ne se confond pas avec un refus.
+        TokenMode::ServerFault => IdPAnswer::Response(http_status(
+            "500 Internal Server Error",
+            "",
+            "corps-500-sans-erreur-oauth",
             keep_alive,
         )),
         TokenMode::Redirect(location) => IdPAnswer::Response(http_status(
@@ -2602,7 +2615,7 @@ async fn refresh_without_new_refresh_token_keeps_the_old_one() {
 }
 
 /// `Scenario` : « rafraîchissement refusé » (premier motif) — le fournisseur refuse le jeton
-/// (`400` OAuth `invalid_grant`) : erreur à payload `009`, et le jeton ne paraît dans aucun
+/// (`400` OAuth `invalid_grant`) : `AuthError::InvalidSession`, et le jeton ne paraît dans aucun
 /// texte ni aucune trace.
 #[tokio::test]
 async fn refresh_refused_by_provider_fails_without_token_in_text_or_trace() {
@@ -2621,14 +2634,9 @@ async fn refresh_refused_by_provider_fails_without_token_in_text_or_trace() {
         .contract_err("le fournisseur doit refuser le jeton");
     drop(guard);
 
-    let payload = oidc_payload(&err);
     assert!(
-        payload.starts_with("MRD-AUTH-009: OIDC refresh failed: "),
-        "charge utile attendue : {payload}"
-    );
-    assert!(
-        !payload.contains("jeton-secret-a-ne-pas-fuir"),
-        "le jeton ne paraît pas dans la charge utile : {payload}"
+        matches!(err, AuthError::InvalidSession),
+        "un refus du fournisseur est un rejet de session, pas une panne : {err:?}"
     );
     assert!(
         !err.to_string().contains("jeton-secret-a-ne-pas-fuir"),
@@ -2643,9 +2651,9 @@ async fn refresh_refused_by_provider_fails_without_token_in_text_or_trace() {
 }
 
 /// `Scenario` : « rafraîchissement refusé » (deuxième motif) — une réponse réussie sans
-/// `id_token` : payload littéral exact `010`, comme à l'échange.
+/// `id_token` : `AuthError::InvalidSession`, comme le refus du fournisseur.
 #[tokio::test]
-async fn refresh_response_without_id_token_is_exact_010() {
+async fn refresh_response_without_id_token_is_invalid_session() {
     let idp = MockIdP::start(IdPPlan {
         token_mode: TokenMode::NoIdToken,
         ..IdPPlan::default()
@@ -2658,16 +2666,15 @@ async fn refresh_response_without_id_token_is_exact_010() {
         .refresh("jeton", "user-1")
         .await
         .contract_err("une réponse sans id_token doit être refusée");
-    assert_eq!(
-        oidc_payload(&err),
-        "MRD-AUTH-010: no id_token in response",
-        "payload littéral exact partagé avec l'échange"
+    assert!(
+        matches!(err, AuthError::InvalidSession),
+        "absence d'`id_token` : rejet de session : {err:?}"
     );
 }
 
 /// `Scenario` : « rafraîchissement refusé » (troisième motif) — un `id_token` d'un autre sujet :
-/// le rafraîchissement ne rend jamais la session d'un autre (`sub` divergent de `sujet attendu`),
-/// payload `011`, et le jeton ne paraît dans aucun texte ni aucune trace.
+/// le rafraîchissement ne rend jamais la session d'un autre (`sub` divergent de `sujet attendu`) :
+/// `AuthError::InvalidSession`, et le jeton ne paraît dans aucun texte ni aucune trace.
 #[tokio::test]
 async fn refresh_id_token_of_another_subject_is_rejected() {
     let client_id = "test-client";
@@ -2696,14 +2703,13 @@ async fn refresh_id_token_of_another_subject_is_rejected() {
         .contract_err("un id_token d'un autre sujet doit être refusé");
     drop(guard);
 
-    let payload = oidc_payload(&err);
     assert!(
-        payload.starts_with("MRD-AUTH-011: token verification failed: "),
-        "le rejet de claims tombe sous 011 : {payload}"
+        matches!(err, AuthError::InvalidSession),
+        "un sujet divergent est un rejet de session : {err:?}"
     );
     assert!(
-        !payload.contains("jeton-secret-a-ne-pas-fuir"),
-        "le jeton ne paraît pas dans la charge utile : {payload}"
+        !err.to_string().contains("jeton-secret-a-ne-pas-fuir"),
+        "le jeton ne paraît pas dans le texte rendu : {err}"
     );
     for line in captured.lines() {
         assert!(
@@ -2713,11 +2719,12 @@ async fn refresh_id_token_of_another_subject_is_rejected() {
     }
 }
 
-/// `Scenario` : « rafraîchir une session » (clause « signature, `iss`, `aud` et `exp` sont
-/// vérifiés ») — les quatre motifs de rejet du `id_token` neuf tombent sous `011`, par le même
-/// canal de vérification que l'échange (sans nonce).
+/// `Scenario` : « rafraîchissement refusé » — les quatre motifs de rejet du `id_token` neuf
+/// (`exp`, `iss`, `aud`, signature) tombent sous `AuthError::InvalidSession`, par le même canal
+/// de vérification que l'échange (sans nonce) : « signature, `iss`, `aud` et `exp` sont vérifiés »
+/// (« rafraîchir une session »), tout rejet étant un refus.
 #[tokio::test]
-async fn refresh_rejects_invalid_id_token_claims_with_011() {
+async fn refresh_rejects_invalid_id_token_claims_with_invalid_session() {
     let client_id = "test-client";
     let client_secret = "test-secret";
     let idp = MockIdP::start(IdPPlan::default());
@@ -2741,10 +2748,7 @@ async fn refresh_rejects_invalid_id_token_claims_with_011() {
         .refresh("jeton", "user-1")
         .await
         .contract_err("un id_token expiré doit être refusé");
-    assert!(
-        oidc_payload(&err).starts_with("MRD-AUTH-011: token verification failed: "),
-        "exp échu : {err}"
-    );
+    assert!(matches!(err, AuthError::InvalidSession), "exp échu : {err:?}");
 
     // (b) `iss` divergent.
     let divergent_iss = ClaimsFixture {
@@ -2763,8 +2767,8 @@ async fn refresh_rejects_invalid_id_token_claims_with_011() {
         .await
         .contract_err("un issuer divergent doit être refusé");
     assert!(
-        oidc_payload(&err).starts_with("MRD-AUTH-011: token verification failed: "),
-        "iss divergent : {err}"
+        matches!(err, AuthError::InvalidSession),
+        "iss divergent : {err:?}"
     );
 
     // (c) `aud` sans le client configuré.
@@ -2784,8 +2788,8 @@ async fn refresh_rejects_invalid_id_token_claims_with_011() {
         .await
         .contract_err("une audience étrangère doit être refusée");
     assert!(
-        oidc_payload(&err).starts_with("MRD-AUTH-011: token verification failed: "),
-        "aud étrangère : {err}"
+        matches!(err, AuthError::InvalidSession),
+        "aud étrangère : {err:?}"
     );
 
     // (d) Signature invalide — signé avec une autre clé symétrique que le `client_secret`.
@@ -2802,8 +2806,8 @@ async fn refresh_rejects_invalid_id_token_claims_with_011() {
         .await
         .contract_err("une signature invalide doit être refusée");
     assert!(
-        oidc_payload(&err).starts_with("MRD-AUTH-011: token verification failed: "),
-        "signature invalide : {err}"
+        matches!(err, AuthError::InvalidSession),
+        "signature invalide : {err:?}"
     );
 }
 
@@ -2869,8 +2873,9 @@ impl OidcClientTrait for LegacyOidcClient {
     }
 }
 
-/// `Task` 0.13.0 (`oidc.sdd`) : « corps par défaut : refus, un implémenteur existant compile » —
-/// le témoin ci-dessus compile sans définir `refresh`, et le corps par défaut refuse.
+/// `Scenario` : « rafraîchissement refusé » — « un client sans capacité de rafraîchissement
+/// (corps par défaut du trait) rend la même erreur » : `AuthError::InvalidSession`, comme le
+/// refus du fournisseur. Le témoin `LegacyOidcClient` compile sans définir `refresh`.
 #[tokio::test]
 async fn refresh_default_body_refuses_for_implementers_without_refresh() {
     let err = LegacyOidcClient
@@ -2878,7 +2883,142 @@ async fn refresh_default_body_refuses_for_implementers_without_refresh() {
         .await
         .contract_err("le corps par défaut doit refuser");
     assert!(
-        matches!(err, AuthError::Oidc(_)),
-        "le refus est une erreur OIDC : {err:?}"
+        matches!(err, AuthError::InvalidSession),
+        "un client sans capacité de rafraîchissement rend la même erreur : {err:?}"
+    );
+}
+
+/// `Scenario` : « panne au rafraîchissement » (premier motif) — le point de jeton ferme la
+/// connexion sans jamais répondre : une panne, pas un refus — `AuthError::Oidc` à payload `009`,
+/// et la trace journalise la cause (chaîne complète, jamais le jeton).
+#[tokio::test]
+async fn refresh_on_closed_connection_is_oidc_outage() {
+    let idp = MockIdP::start(IdPPlan {
+        token_mode: TokenMode::CloseAfterRead,
+        ..IdPPlan::default()
+    });
+    let client = OidcClient::new(&idp.config("test-client", "test-secret"))
+        .await
+        .expect("mock IdP discovery succeeds");
+
+    let (guard, captured) = capture_traces();
+    let err = client
+        .refresh("jeton-secret-a-ne-pas-fuir", "user-1")
+        .await
+        .contract_err("une connexion fermée sans réponse est une panne");
+    drop(guard);
+
+    let payload = oidc_payload(&err);
+    assert!(
+        payload.starts_with("MRD-AUTH-009: OIDC refresh failed: "),
+        "charge utile attendue : {payload}"
+    );
+    assert!(
+        !payload.contains("jeton-secret-a-ne-pas-fuir"),
+        "le jeton ne paraît pas dans la charge utile : {payload}"
+    );
+    let traces = captured.lines();
+    assert!(
+        traces
+            .iter()
+            .any(|line| line.contains("MRD-AUTH-009: OIDC refresh failed")),
+        "la panne est journalisée : {traces:?}"
+    );
+    for line in traces {
+        assert!(
+            !line.contains("jeton-secret-a-ne-pas-fuir"),
+            "le jeton ne paraît dans aucune trace : {line}"
+        );
+    }
+}
+
+/// `Scenario` : « panne au rafraîchissement » (deuxième motif) — le point de jeton répond `500`
+/// avec un corps qui n'est pas une erreur OAuth : `RequestTokenError::Parse` côté oauth2 5.0.0
+/// (`check_response_status`, source vendue), donc une panne — `AuthError::Oidc` à payload `009`.
+#[tokio::test]
+async fn refresh_on_non_oauth_server_fault_is_oidc_outage() {
+    let idp = MockIdP::start(IdPPlan {
+        token_mode: TokenMode::ServerFault,
+        ..IdPPlan::default()
+    });
+    let client = OidcClient::new(&idp.config("test-client", "test-secret"))
+        .await
+        .expect("mock IdP discovery succeeds");
+
+    let (guard, captured) = capture_traces();
+    let err = client
+        .refresh("jeton-secret-a-ne-pas-fuir", "user-1")
+        .await
+        .contract_err("un 500 non-OAuth est une panne");
+    drop(guard);
+
+    let payload = oidc_payload(&err);
+    assert!(
+        payload.starts_with("MRD-AUTH-009: OIDC refresh failed: "),
+        "charge utile attendue : {payload}"
+    );
+    assert!(
+        !payload.contains("jeton-secret-a-ne-pas-fuir"),
+        "le jeton ne paraît pas dans la charge utile : {payload}"
+    );
+    let traces = captured.lines();
+    assert!(
+        traces
+            .iter()
+            .any(|line| line.contains("MRD-AUTH-009: OIDC refresh failed")),
+        "la panne est journalisée : {traces:?}"
+    );
+    for line in traces {
+        assert!(
+            !line.contains("jeton-secret-a-ne-pas-fuir"),
+            "le jeton ne paraît dans aucune trace : {line}"
+        );
+    }
+}
+
+/// `Scenario` : « panne au rafraîchissement » (troisième motif) — un `id_token` signé d'une clé
+/// inconnue (`kid` absent du JWKS) : `AuthError::Oidc` à payload `011`, et la cause précise
+/// « clé/kid introuvable » arme le signal de rotation JWKS — même discipline que l'échange
+/// (variante amont, jamais une correspondance de texte).
+#[tokio::test]
+async fn refresh_with_unknown_kid_is_oidc_outage_and_arms_rotation_signal() {
+    let plan = IdPPlan {
+        algs_json: r#""HS256","RS256""#.to_string(),
+        ..IdPPlan::default()
+    };
+    let idp = MockIdP::start(plan);
+    let client = OidcClient::new(&idp.config("test-client", "test-secret"))
+        .await
+        .expect("mock IdP discovery succeeds");
+    assert!(
+        !client.jwks_rotation_needed(),
+        "le signal est désarmé à la construction"
+    );
+
+    let token = build_signed_token(
+        &ClaimsFixture {
+            alg: "RS256",
+            kid: Some("kid-apres-rotation".to_string()),
+            ..ClaimsFixture::default()
+        },
+        &idp.issuer,
+        "test-client",
+        "aucun-nonce-attendu",
+        "test-secret",
+    );
+    idp.set_id_token(token);
+
+    let err = client
+        .refresh("jeton", "user-1")
+        .await
+        .contract_err("une clé inconnue du JWKS est une panne");
+    let payload = oidc_payload(&err);
+    assert!(
+        payload.starts_with("MRD-AUTH-011: token verification failed: "),
+        "la panne de vérification porte 011 : {payload}"
+    );
+    assert!(
+        client.jwks_rotation_needed(),
+        "la cause « clé/kid introuvable » arme le signal de readiness"
     );
 }

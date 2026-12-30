@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use openidconnect::{
     AuthorizationCode, ClaimsVerificationError, ClientId, ClientSecret, CsrfToken, EndpointMaybeSet,
     EndpointNotSet, EndpointSet, HttpRequest, HttpResponse, IssuerUrl, Nonce, OAuth2TokenResponse,
-    PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, RefreshToken, Scope, SignatureVerificationError,
-    TokenResponse,
+    PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, RefreshToken, RequestTokenError, Scope,
+    SignatureVerificationError, TokenResponse,
     core::{CoreAuthenticationFlow, CoreClient, CoreIdToken, CoreProviderMetadata},
 };
 
@@ -132,11 +132,11 @@ pub trait OidcClientTrait: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Le corps par défaut refuse toujours : `AuthError::Oidc`.
+    /// Le corps par défaut refuse toujours : `AuthError::InvalidSession` (`MRD-AUTH-002`) —
+    /// « un client sans capacité de rafraîchissement (corps par défaut du trait) rend la même
+    /// erreur » qu'un refus du fournisseur (`oidc.sdd`, `Scenario` « rafraîchissement refusé »).
     async fn refresh(&self, _token: &str, _expected_subject: &str) -> Result<OidcLoginResult, AuthError> {
-        Err(AuthError::Oidc(
-            "MRD-AUTH-009: OIDC refresh config error: this OIDC client does not support refresh".to_string(),
-        ))
+        Err(AuthError::InvalidSession)
     }
 }
 
@@ -486,10 +486,14 @@ impl OidcClientTrait for OidcClient {
         };
 
         // Tâche 0.13.0 (`oidc.sdd`, `Scenario` « rafraîchir une session ») : même transport que
-        // l'échange de code (plafond de lecture, reprise de connexion, `Policy::none`), mêmes
-        // codes de charge utile — `009` pour la construction/l'envoi, `010` pour une réponse
-        // sans `id_token`, `011` pour tout rejet de claims. Le jeton n'entre dans aucune des
-        // deux : ni la trace, ni la charge utile ne le portent.
+        // l'échange de code (plafond de lecture, reprise de connexion, `Policy::none`). Le
+        // contrat refus/panne est tranché sur la variante amont (`Scenario` « rafraîchissement
+        // refusé » / « panne au rafraîchissement ») : une réponse d'erreur OAuth du fournisseur
+        // (`RequestTokenError::ServerResponse`, oauth2 5.0.0) est un refus — `InvalidSession`,
+        // sans trace ; transport, réponse illisible ou autre (`Request`/`Parse`/`Other`) est une
+        // panne — `Oidc` à payload `009`, trace portant la chaîne complète des causes. Le jeton
+        // n'entre dans aucune des deux : ni la trace, ni la charge utile ne le portent. La
+        // construction de la requête (endpoint absent) reste une panne de configuration — `Oidc`.
         let token_response = self
             .inner
             .exchange_refresh_token(&RefreshToken::new(token.to_string()))
@@ -500,16 +504,28 @@ impl OidcClientTrait for OidcClient {
             .request_async(&exchange_fn)
             .await
             .map_err(|e| {
-                tracing::error!("MRD-AUTH-009: OIDC refresh failed: {}", error_cause_chain(&e));
-                AuthError::Oidc(format!("MRD-AUTH-009: OIDC refresh failed: {e}"))
+                // Refus du fournisseur : la réponse porte une erreur OAuth parsable — rejet de
+                // session, jamais une panne. Aucun jeton dans aucun texte ni aucune trace.
+                if let RequestTokenError::ServerResponse(_) = &e {
+                    AuthError::InvalidSession
+                } else {
+                    // Panne : la requête n'a pas abouti à une réponse lisible (connexion fermée,
+                    // corps non-OAuth, autre) — #153 : la trace porte la chaîne des causes, la
+                    // charge utile `{e}` reste inchangée.
+                    tracing::error!("MRD-AUTH-009: OIDC refresh failed: {}", error_cause_chain(&e));
+                    AuthError::Oidc(format!("MRD-AUTH-009: OIDC refresh failed: {e}"))
+                }
             })?;
 
-        let id_token = token_response
-            .id_token()
-            .ok_or_else(|| AuthError::Oidc("MRD-AUTH-010: no id_token in response".to_string()))?;
+        // Réponse réussie sans `id_token` : le fournisseur n'a rien rendu de vérifiable —
+        // refus, pas panne (`Scenario` « rafraîchissement refusé »).
+        let id_token = token_response.id_token().ok_or(AuthError::InvalidSession)?;
 
         // Aucun nonce au rafraîchissement (`oidc.sdd`, `Scenario`) : même vérificateur neutre que
-        // `verify_bearer` — signature, `iss`, `aud` et `exp` restent vérifiés.
+        // `verify_bearer` — signature, `iss`, `aud` et `exp` restent vérifiés. Tout rejet de
+        // claims est un refus (`InvalidSession`) — sauf la cause précise « clé/JWKS manquante »,
+        // qui est une panne (JWKS périmé, `Scenario` « panne au rafraîchissement ») : `Oidc` à
+        // payload `011` + armement du signal de rotation. Variante amont, jamais un texte.
         let nonce_neutre = |_: Option<&Nonce>| -> Result<(), String> { Ok(()) };
         let id_token_claims = id_token
             .claims(&self.inner.id_token_verifier(), nonce_neutre)
@@ -519,17 +535,17 @@ impl OidcClientTrait for OidcClient {
                     ClaimsVerificationError::SignatureVerification(SignatureVerificationError::NoMatchingKey)
                 ) {
                     self.jwks_rotation_needed.store(true, Ordering::Relaxed);
+                    AuthError::Oidc(format!("MRD-AUTH-011: token verification failed: {e}"))
+                } else {
+                    AuthError::InvalidSession
                 }
-                AuthError::Oidc(format!("MRD-AUTH-011: token verification failed: {e}"))
             })?;
 
         let subject = id_token_claims.subject().to_string();
         if subject != expected_subject {
-            // Le rafraîchissement ne rend jamais la session d'un autre sujet (`Scenario` «
-            // rafraîchissement refusé ») — rejet sous le même code que les rejets de claims.
-            return Err(AuthError::Oidc(
-                "MRD-AUTH-011: token verification failed: subject mismatch".to_string(),
-            ));
+            // Le rafraîchissement ne rend jamais la session d'un autre sujet (`Scenario`
+            // « rafraîchissement refusé ») — rejet de session, pas de panne.
+            return Err(AuthError::InvalidSession);
         }
 
         let email = id_token_claims.email().map(|e| e.to_string());
