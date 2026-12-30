@@ -387,7 +387,7 @@ Handles:
     `MRD-AUTH-009: ...` (échange) après au plus la durée configurée, jamais une attente indéfinie
 
 Tasks:
-  [ ] 0.13.0 `OidcClientTrait::refresh` (corps par défaut : refus, un implémenteur existant compile) et `OidcLoginResult` porte le jeton de rafraîchissement éventuel (jamais tracé ni affiché par `Debug`) ; tests d'abord.
+  [x] 0.13.0 `OidcClientTrait::refresh` (corps par défaut : refus, un implémenteur existant compile) et `OidcLoginResult` porte le jeton de rafraîchissement éventuel (jamais tracé ni affiché par `Debug`) ; tests d'abord.
   [x] #153 : tests des trois Scenario du transport d'abord, puis le code (`send_http_request`, `build_http_client`, trace d'échange).
   [x] AJOUT REQUIS (Sébastien, 2026-09-27) : exposer le claim standard `preferred_username`
     sur @OidcIdentity (@Option<@String>, même patron que @email —

@@ -77,8 +77,8 @@ Scenario: appel de skill
   Then `type` vaut `skill`, les champs sont repris tels quels, `agent` est vide
 
 Tasks:
-  [ ] 0.13.0 variante `SubagentStarted { run, session, agent }` (export TypeScript) ; tests d'abord.
-  [ ] 0.13.0 `Script` porte `inspection` (omis quand faux), repris de `lymaille` en direct et dans l'historique ; tests d'abord.
+  [x] 0.13.0 variante `SubagentStarted { run, session, agent }` (export TypeScript) ; tests d'abord.
+  [x] 0.13.0 `Script` porte `inspection` (omis quand faux), repris de `lymaille` en direct et dans l'historique ; tests d'abord.
   [x] 0.11.0 : le `Model` de `private_context_type` est exporté (`PrivateContextTypeModel.ts`) comme les autres ; onze `Model` ; test d'abord (liste attendue des exports).
     Validé 2026-12-27 (validator Sonnet PASS, tests all-features et clippy verts).
   [x] #151 : variante `Skill { agent, form, query, name, document, result, error }` (`form` ∈ `list`, `search`, `load`), issue de `EventKind::SkillCall` de `lymaille`, identique en direct et à la relecture hormis `agent`, exportée en TypeScript. Tests d'abord.

@@ -79,8 +79,9 @@ Must:
   Sur le succès du callback seulement, et dans cet ordre : @resolve_user sur `subject` et
     `email` de l'identité, puis @sync_group_memberships avec les groupes du résultat
     d'échange, puis trace @tracing de niveau `info` avec le champ `subject`, puis la redirection `302` vers
-    @MiryadAuthState::post_login_redirect portant deux en-têtes @SET_COOKIE ordonnés — le cookie
-    de session construit par @cookie::build_set_cookie, puis la purge
+    @MiryadAuthState::post_login_redirect portant trois en-têtes @SET_COOKIE ordonnés — le cookie
+    de session construit par @cookie::build_set_cookie, puis `miryad_refresh` (posé, ou retiré par `Max-Age=0` quand il n'y
+    en a pas à poser), puis la purge
     `miryad_oidc_pending=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`, `Secure` inséré de même
     selon @MiryadAuthState::secure_cookies (la purge porte les mêmes attributs que la pose,
     arbitré 2026-09-29 — sinon le navigateur ne la substitue pas à la valeur posée en `Secure`).
@@ -233,9 +234,9 @@ Returns:
     `miryad_oidc_pending=<valeur chiffrée>; HttpOnly; SameSite=Lax; Path=/; Max-Age=300` avec
     `; Secure` après `HttpOnly` si @MiryadAuthState::secure_cookies est `true` (arbitré 2026-09-29),
     corps vide.
-  @handler_callback succès — `302`, `Location` = le `post_login_redirect` de l'état, deux
+  @handler_callback succès — `302`, `Location` = le `post_login_redirect` de l'état, trois
     @SET_COOKIE dans
-    l'ordre : celui de @cookie::build_set_cookie (session `miryad_session`), puis
+    l'ordre : celui de @cookie::build_set_cookie (session `miryad_session`), `miryad_refresh` (posé ou retiré), puis
     `miryad_oidc_pending=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0` avec `; Secure` après
     `HttpOnly` selon la même valeur de @MiryadAuthState::secure_cookies que la pose, corps vide.
   @handler_logout — toujours `302`, `Location` = le `post_logout_redirect` de l'état,
@@ -298,7 +299,7 @@ Handles:
     toute trace du module se limite aux deux @tracing citées en `Must`.
 
 Tasks:
-  [ ] 0.13.0 route `POST /auth/refresh`, pose au callback, retrait au logout ; après oidc et cookie ; tests d'abord.
+  [x] 0.13.0 route `POST /auth/refresh`, pose au callback, retrait au logout ; après oidc et cookie ; tests d'abord.
   [x] #153 : page de reprise sur échec d'échange (Scenario « page de reprise ») ; test d'abord.
   [x] `Secure` sur le cookie pending (revue 2026-09-29) : appliquer `MiryadAuthState::secure_cookies`
     à la pose et au retrait de `miryad_oidc_pending` (mêmes règles que la session, `SameSite=Lax`
@@ -461,8 +462,8 @@ Scenario: callback succès pose la session puis purge le pending
     CSRF correspond au param `state`
   When `GET /auth/callback?code=valide&state=<csrf du pending>`
   Then le statut est `302` et `Location` vaut le `post_login_redirect`
-  And deux en-têtes @SET_COOKIE sortent dans l'ordre : d'abord nom `miryad_session`, ensuite
-    nom `miryad_oidc_pending` avec `Max-Age=0`, la purge portant `; Secure` après `HttpOnly` si
+  And trois en-têtes @SET_COOKIE sortent dans l'ordre : nom `miryad_session`, puis `miryad_refresh` (posé ou retiré),
+    puis nom `miryad_oidc_pending` avec `Max-Age=0`, la purge portant `; Secure` après `HttpOnly` si
     l'état porte `secure_cookies: true` et l'omettant sinon (mêmes attributs que la pose,
     arbitré 2026-09-29)
   And la trace `info` du succès porte le champ `subject`

@@ -23,8 +23,8 @@ References:
   ./mod.rs — ré-exporte @AuthError à plat sous @crate::auth et construit @AuthError::Oidc avec les
     codes internes `MRD-AUTH-012` (cookie pending) et `MRD-AUTH-013` (CSRF) ; ses tests inline
     affirment @StatusCode::BAD_GATEWAY sur deux parcours callback
-  ./cookie.rs — seul émetteur de @AuthError::NotAuthenticated et @AuthError::InvalidSession, via
-    @extract_session
+  ./cookie.rs — seul émetteur de @AuthError::NotAuthenticated, via @extract_session ; émet @AuthError::InvalidSession
+    (@extract_session, `extract_refresh`), comme ./oidc.rs (refus de `refresh`)
   ./token.rs — seul émetteur de @AuthError::InvalidToken et @AuthError::TokenExpired, via
     @validate_token ; @issue_token, @revoke_token et @ensure_token propagent les @sea_orm::DbErr
     par l'opérateur `?`

@@ -51,7 +51,7 @@ Exposes:
   `Entity`, `Model`, `ActiveModel`, `Column`, `impl MiryadResource`, `client_config`
 
 Tasks:
-  [ ] 0.13.0 refuser à l'écriture l'ajout d'un groupe inexistant dans `allowed_groups` ; tests d'abord.
+  [x] 0.13.0 refuser à l'écriture l'ajout d'un groupe inexistant dans `allowed_groups` ; tests d'abord.
   [x] Tests d'abord (hooks purs sur des `ActiveModel` construits en test, politiques), puis ./mcp_server.rs. Validé 2026-11-04 (validator PASS checkpoint 4 — verrou AdminOnly en métadonnées, motif `provider.rs`).
   [x] Amendement du 2026-11-11 (hooks asynchrones, DSD `hooks-async` `DEC-2` à `DEC-6`, réécriture totale `DEC-4`) : les hooks de ./mcp_server.rs passent à la signature asynchrone (`db` ignoré : la validation reste pure, aucune lecture en base ajoutée par cette tâche) ; les tests `before_*` du fichier passent à `.await` avec une connexion simulée, assertions inchangées. Le contrôle à la sauvegarde que la connexion rend possible (DSD `hooks-async` `FR-3`) n'est **pas** dans cette tâche : il fera l'objet d'un amendement de spec distinct. Dépend de /src/resource.sdd (même amendement).
     Validé 2026-11-11 (cycle hooks-async : batterie ciblée 6 combinaisons tests+clippy `-D warnings` + fmt, verte).

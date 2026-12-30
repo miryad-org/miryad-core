@@ -72,7 +72,7 @@ Tasks:
   [x] Lot 7, case S5 : tests d'abord (`Scenario` « les skills se cherchent par le sens », « le cache évite de revectoriser » ; fournisseur de test,
     sans base), puis `SkillIndex`. Après S4.
     Validé le 2026-12-04 (validator, Claude Sonnet) : cache LRU global clé (sha256 du texte, modèle, dimension), verrou jamais tenu à travers un await ; score (1+cos)/2 = 1 − d/2 ; limit et erreurs sans repli (SEARCH_UNAVAILABLE, invalid query) ; aucune trace porteuse de contenu ; tests sans base indépendants du cache partagé (20 exécutions parallèles stables) ; mutations lecture du cache, tri, modèle hors clé, éviction, LRU→FIFO, limit rouges ; survivants du validator (panne du fournisseur, valeur du score, empreinte sur le nom, dimension hors clé, validate, index vide) comblés par un test chacun, vus rouges sous mutation ; index sans skill ni fournisseur : liste vide (arbitrage du 2026-12-04), testé ; banc lymaille::semantic 15/15 ; batterie de case verte. Équivalent documenté : contrôle de longueur du lot (embed_checked le porte déjà).
-  [ ] 0.13.0 question par `embed_query_checked`, documents par `embed_checked` ; tests d'abord.
+  [x] 0.13.0 question par `embed_query_checked`, documents par `embed_checked` ; tests d'abord.
 
 Done when:
   Les `Scenario` sont verts (banc PostgreSQL pour `MemoryIndex`).

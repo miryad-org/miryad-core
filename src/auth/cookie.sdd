@@ -20,8 +20,8 @@ Owns:
 References:
   ./error.rs — codes portés par les deux erreurs émises ici : @AuthError::NotAuthenticated =
     `MRD-AUTH-001`, @AuthError::InvalidSession = `MRD-AUTH-002`, tous deux rendus `401` en texte
-  ./error.sdd — contrat frère : confirme que @extract_session est le seul émetteur des variantes
-    @AuthError::NotAuthenticated et @AuthError::InvalidSession de toute la crate
+  ./error.sdd — contrat frère : confirme que @extract_session est le seul émetteur de
+    @AuthError::NotAuthenticated ; @AuthError::InvalidSession vient aussi de `extract_refresh` et de ./oidc.rs (`refresh`)
   ./oidc.rs — définit l’@OidcIdentity quadruplé persisté ici (@preferred_username — AJOUT REQUIS,
     Sébastien 2026-09-27, cf. `./oidc.sdd` `Tasks` : claim standard `preferred_username`, garanti
     unique par le fournisseur, qu'une app consommatrice dérive en identifiant de ressource stable) ;
@@ -262,7 +262,7 @@ Handles:
     leurs conversions en @Option::None suivies de `?` sont des branches vivantes de la lecture
 
 Tasks:
-  [ ] 0.13.0 cookie `miryad_refresh` (le cookie de session est inchangé octet pour octet) ; tests d'abord.
+  [x] 0.13.0 cookie `miryad_refresh` (le cookie de session est inchangé octet pour octet) ; tests d'abord.
   [ ] Dette assumée (revue 2026-09-29, Sébastien) : la vérification en navigateur réel de
     `SameSite=Strict` sur `miryad_session` (Chrome/Firefox + Authentik : la toute première
     requête d'atterrissage après le callback part-elle avec le cookie ?) n'est pas planifiée. Si le

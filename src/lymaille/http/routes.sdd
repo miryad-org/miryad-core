@@ -80,7 +80,7 @@ Scenario: un appel d'inspection se relit marqué
 
 Tasks:
   [ ] 0.11.0 images : après manager.sdd ; tests d'abord.
-  [ ] 0.13.0 message d'images des outils muet et sans tour ; inspection relue en `script` marqué ; tests d'abord.
+  [x] 0.13.0 message d'images des outils muet et sans tour ; inspection relue en `script` marqué ; tests d'abord.
   [x] #151/#152 (2026-12-24, `lymaille` 0.7.5) : avec `?scripts=true`, le `Script` relu porte `duration_ms` et `error` tirés de `outcome` (absent : `0` et `None`, comme avant) ; un appel `skill` persisté est suivi d'un événement `Skill` reconstruit des arguments de l'appel et de son résultat (`result` pour une liste ou une recherche, rien pour un chargement), masqué et borné comme un script. Sans l'option, rendu inchangé. Tests d'abord.
   [x] Littéraux `AssembleDeps` (L1, modules amont, 2026-12-06, voir la tâche « Modules amont » de ../interactive/assemble.sdd) : dans les tests de ./routes.rs, chaque littéral `AssembleDeps { … }` gagne `upstream: Arc::default()` — mécanique, aucun comportement ne change ; après ../interactive/assemble.sdd (champ ajouté), même lot, branche `feat/upstream`.
     Validé 2026-12-06 (synthèse validator PASS, aucun écart bloquant : fmt ; tests `lymaille::` sur `complet` (624 passés) et `vanyline` (607) ; clippy `--all-targets -D warnings` rc 0 sur `complet`, `vanyline`, `defaut`, `socle`, `lymaille` seule et chaque sous-feature seule ; `cargo doc` sans erreur dans les fichiers touchés ; `specdd lint` 0 erreur ; aucun `dead_code`). Un littéral par `upstream: Arc::default()`, aucun autre changement ; `grep -rn 'AssembleDeps {' src tests` ne laisse aucun littéral sans le champ.
