@@ -18,13 +18,14 @@ Session renouvelée sans rechargement, sous-agents visibles, images des outils, 
 
 - **Renouvellement de session** : `POST /auth/refresh` rend un cookie de session neuf à partir du cookie chiffré `miryad_refresh`, posé au callback. Il faut que le fournisseur rende un jeton de rafraîchissement : ajouter `offline_access` aux scopes demandés et au provider OIDC.
 - **Sous-agents** : le démarrage d'un run est publié (`subagent_started`), et sa session se relit par son propriétaire.
-- **Images des outils** : une image rendue par un outil MCP atteint un modèle qui voit ; sinon le résultat le dit. Un pas d'agent de workflow ne les voit pas.
+- **Images des outils** : une image rendue par un outil MCP atteint un modèle qui voit ; sinon le résultat le dit. Les sous-agents délégués et les pas d'agent de workflow ne les voient pas. Une réponse MCP peut désormais peser 6 Mio (1 Mio auparavant).
 - **Embeddings** : `EmbeddingProvider::embed_query` vectorise une question autrement qu'un document (corps par défaut : `embed`).
-- **Inspection** : ses scripts sont marqués (`inspection: true`) en direct et dans l'historique.
+- **Inspection** : ses scripts sont marqués (`inspection: true`) en direct, et relus ainsi par `history?scripts=true`.
 
 ### Corrections
 
 - **Sous-agent non délégable** : il n'est plus annoncé au modèle, et l'avis le nomme avec sa raison.
+- **Renouvellement de session** : se connecter retire le cookie de rafraîchissement d'un précédent utilisateur quand le fournisseur n'en rend pas ; un fournisseur injoignable rend `502` sans déconnecter.
 - **Inspection d'un serveur refusé** : le message nomme le serveur demandé et dit de le signaler au lieu de réessayer.
 
 ## [0.12.0] — 2026-12-29
