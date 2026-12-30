@@ -1335,6 +1335,11 @@ async fn resolve_scope(
 /// rôle au lieu d'échouer (`Must` (g)).
 const FORWARD_NEEDS_SESSION: &str = "forward auth needs an interactive session";
 
+/// Constante appariée à `../mcp_access.rs` (privée là-bas) : le texte fixe du refus d'usage d'un
+/// serveur MCP (`SERVER_UNAVAILABLE`) — serveur absent et serveur non autorisé le portent tous
+/// deux, pas d'oracle d'existence.
+const SERVER_UNAVAILABLE: &str = "mcp server unavailable";
+
 /// Avis fixe d'un rôle `forward` retiré en tour automatique (`./assemble.sdd`, `Must` (g)) :
 /// jamais le rôle, le serveur, le sujet ni la tâche.
 const ROLE_FORWARD_OMIS: &str = "mcp role omitted: forward auth has no token";
@@ -1954,9 +1959,10 @@ impl InspectionHost for InspectionHostSession {
         match self.descripteur_de_serveur(server).await {
             Ok(descriptor) => Ok(descriptor),
             Err(erreur) => {
-                // Refus d'usage : le texte fixe de `../mcp_access.sdd` (`mcp server unavailable`,
-                // `forward auth needs an interactive session` — jamais un secret) ; toute autre
-                // erreur ferme sur la phrase fixe qui nomme le serveur, jamais la source.
+                // Refus d'usage : le texte étendu de `texte_refus_usage` (tâche 0.13.0 — il
+                // commence par le texte fixe de `../mcp_access.sdd`, nomme le serveur, jamais un
+                // secret) ; un autre `Forbidden` garde son texte fixe ; toute autre erreur ferme
+                // sur la phrase fixe qui nomme le serveur, jamais la source.
                 tracing::warn!("mcp server inspection failed");
                 Err(texte_refus_serveur(erreur, server))
             }
@@ -1982,18 +1988,31 @@ fn server_indescriptible(server: &str) -> String {
     format!("mcp server cannot be described: {server}")
 }
 
-/// Texte d'un refus d'inspection de serveur MCP (tâche 0.12.0, `assemble.sdd`) : un refus
-/// d'usage porte le texte fixe de `../mcp_access.rs` (`mcp server unavailable` pour un serveur
-/// absent ou non autorisé — pas d'oracle d'existence ; `forward auth needs an interactive
-/// session` pour un `forward` sans jeton — aucun des deux ne porte de secret) ; toute autre
-/// erreur (panne de base, listage en échec) ferme sur la phrase fixe qui nomme le serveur,
-/// jamais la source.
+/// Texte d'un refus d'inspection de serveur MCP (tâches 0.12.0 et 0.13.0, `assemble.sdd`) : un
+/// refus d'usage (`SERVER_UNAVAILABLE` de `../mcp_access.rs`, serveur absent ou non autorisé)
+/// porte le texte étendu [`texte_refus_usage`] — il commence par le texte fixe, nomme le serveur
+/// demandé et dit que la cible reste dessus ; un autre `Forbidden` (`forward auth needs an
+/// interactive session`) garde son texte fixe ; toute autre erreur (panne de base, listage en
+/// échec) ferme sur la phrase fixe qui nomme le serveur, jamais la source.
 #[must_use]
 fn texte_refus_serveur(erreur: LymailleError, server: &str) -> String {
     match erreur {
+        LymailleError::Forbidden(message) if message == SERVER_UNAVAILABLE => texte_refus_usage(server),
         LymailleError::Forbidden(message) => message,
         _ => server_indescriptible(server),
     }
+}
+
+/// Texte fixe d'un refus d'usage à l'inspection d'un serveur MCP (tâche 0.13.0, `assemble.sdd`,
+/// Scenario « un serveur refusé à l'inspection le dit ») : il commence par le texte fixe de
+/// `../mcp_access.rs`, nomme le serveur demandé et dit à la cible de rester dessus — en ouvrir
+/// une autre, ne pas réessayer, le signaler à l'utilisateur. Même texte pour un serveur absent :
+/// le nom est celui que l'appelant a demandé, rien d'autre ne fuit (pas d'oracle d'existence).
+#[must_use]
+fn texte_refus_usage(server: &str) -> String {
+    format!(
+        "mcp server unavailable: {server} - stay on this target: do not open another server, do not retry, report it to the user"
+    )
 }
 
 /// L'outil d'inspection `rhai_prod_inspect` d'une session `Config` (tâche du 2026-12-24,

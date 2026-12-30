@@ -10647,6 +10647,100 @@ async fn un_serveur_absent_ou_non_autorise_reste_indescriptible() {
     );
 }
 
+/// Scenario « un serveur refusé à l'inspection le dit » (0.13.0, `assemble.sdd`) : un serveur que
+/// l'appelant n'a pas le droit d'employer, ouvert par `inspect::open_mcp` — le refus commence par
+/// le texte fixe `mcp server unavailable`, nomme le serveur demandé et dit que la cible reste
+/// dessus : en ouvrir une autre, ne pas réessayer, le signaler à l'utilisateur. Même texte pour un
+/// serveur absent (pas d'oracle d'existence), sans aucune connexion.
+#[tokio::test(flavor = "multi_thread")]
+async fn un_serveur_refuse_a_l_inspection_le_dit() {
+    let db = db_test().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    put_agent(&db, &alice, &agent("cfg", AgentKind::Config)).await;
+    // Réservé au groupe admin : alice (non admin) n'a pas le droit de l'employer. `fantome` n'existe pas.
+    inserer_serveur(
+        &db,
+        "interdit",
+        "http://mcp.invalid/interdit",
+        "none",
+        json!(["admin"]),
+    )
+    .await;
+
+    let spy = SpyFactory::new();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        Ok(appel_rhai_pad("p1", "inspect::open_mcp(\"interdit\")")),
+        Ok(appel_rhai_prod_inspect("p2", "modules()")),
+        Ok(appel_rhai_pad("p3", "inspect::open_mcp(\"fantome\")")),
+        Ok(appel_rhai_prod_inspect("p4", "modules()")),
+        Ok(final_text("fin")),
+    ]));
+    let deps = deps_with(
+        db.clone(),
+        Arc::clone(&provider),
+        Arc::clone(&spy) as Arc<dyn McpConnectorFactory>,
+    );
+    let session = SessionId::new("s-mcp-refus-dit").expect("identifiant de session de test");
+    inserer_session(&deps, &alice, &session, "", SessionKind::Config).await;
+    let mut assembled = assemble_session(&deps, &alice, SessionKind::Config, "cfg", &session, None, None)
+        .await
+        .expect("l'assemblage Config réussit");
+    let _tour = assembled.run_turn("inspecte").await.expect("le tour se joue");
+
+    let requetes = provider.requests();
+    assert_eq!(
+        requetes.len(),
+        5,
+        "cinq requêtes : deux ouvertures, deux inspections, la finale"
+    );
+    // Le refus d'usage est le résultat d'outil de l'appel d'inspection portant le texte fixe et le
+    // nom du serveur (les ouvertures précédentes du même tour rendent aussi leur résultat, `"()"`).
+    let refus_de = |index: usize, serveur: &str| -> String {
+        resultats_d_outil(&requetes[index])
+            .into_iter()
+            .find(|resultat| resultat.contains("mcp server unavailable") && resultat.contains(serveur))
+            .unwrap_or_else(|| {
+                panic!("le refus d'usage de {serveur} figure dans les résultats de la requête {index}")
+            })
+    };
+    let refus_interdit = refus_de(2, "interdit");
+    let refus_fantome = refus_de(4, "fantome");
+    for (refus, serveur) in [(&refus_interdit, "interdit"), (&refus_fantome, "fantome")] {
+        assert!(
+            refus.starts_with("mcp server unavailable"),
+            "le refus commence par le texte fixe : {refus:?}"
+        );
+        assert!(
+            refus.contains(serveur),
+            "le refus nomme le serveur demandé ({serveur}) : {refus:?}"
+        );
+        assert!(
+            refus.contains("stay on this target")
+                && refus.contains("do not open another server")
+                && refus.contains("do not retry")
+                && refus.contains("report it to the user"),
+            "le refus dit que la cible reste dessus : en ouvrir une autre, ne pas réessayer, le signaler à l'utilisateur : {refus:?}"
+        );
+        assert!(
+            !refus.contains("http://mcp.invalid"),
+            "aucun refus ne porte l'URL du serveur : {refus:?}"
+        );
+    }
+    // Même texte pour un serveur absent : pas d'oracle d'existence — à nom rendu, les deux textes
+    // sont identiques.
+    assert_eq!(
+        refus_interdit.replace("interdit", "<serveur>"),
+        refus_fantome.replace("fantome", "<serveur>"),
+        "un serveur absent rend le même texte qu'un serveur refusé : pas d'oracle"
+    );
+    assert_eq!(
+        spy.calls(),
+        0,
+        "sans aucune connexion : aucun connecteur n'est construit pour un refus d'usage"
+    );
+}
+
 /// Scenario « inspecter un serveur MCP sans contexte (0.12.0) », troisième clause : un listage en
 /// échec rend `mcp server cannot be described: grafana`, sans URL, secret ni source d'erreur.
 #[tokio::test(flavor = "multi_thread")]

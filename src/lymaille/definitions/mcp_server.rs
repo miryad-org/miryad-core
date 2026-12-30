@@ -16,6 +16,7 @@ use crate::auth::AuthPrincipal;
 use crate::resource::AccessPolicy;
 use crate::resource::HookError;
 use crate::resource::MiryadResource;
+use crate::users::group;
 
 /// Serveur MCP persisté — la table `miryad_lymaille_mcp_servers` posée par `../migration.rs`
 /// (`m20261104_000001_lymaille_lot2`), colonnes du contrat `Must` de `./mcp_server.sdd`.
@@ -116,11 +117,11 @@ impl Entity {
     /// Porte commune de `before_create` (`existing` absent) et `before_update`, dans l'ordre du
     /// `Must` de `./mcp_server.sdd`, interrompue au premier échec : nom d'identifiant Rhai, schéma
     /// `http`/`https`, délais bornés, mode d'authentification et cohérence de sa référence,
-    /// groupes autorisés ; sur une mise à jour le nom ne change pas et `created_at` reste celui
-    /// de la ligne existante. Les messages sont fixes : `Must not` — ni l'URL ni `auth_ref` n'y
-    /// figurent. L'existence d'un groupe n'est pas vérifiée en base : un hook est synchrone et
-    /// sans connexion, le droit est relu à l'usage (`../mcp_access.sdd`).
-    fn valider(active: &mut ActiveModel, existing: Option<&Model>) -> Result<(), HookError> {
+    /// groupes autorisés (forme et exclusivité). Les messages sont fixes : `Must not` — ni l'URL
+    /// ni `auth_ref` n'y figurent. L'existence des groupes cités en base n'est **pas** contrôlée
+    /// ici (porte pure) : [`Self::verifier_groupes_existants`] la fait juste après, sur la
+    /// connexion du hook (tâche 0.13.0, `Scenario` « un groupe inexistant est refusé »).
+    fn valider(active: &mut ActiveModel) -> Result<(), HookError> {
         if !Self::lisible(&active.name).is_some_and(Self::est_identifiant) {
             return Err(HookError::new(
                 "mcp server name must be a Rhai identifier ([A-Za-z0-9_]+)",
@@ -164,18 +165,75 @@ impl Entity {
                 "mcp server allowed groups cannot combine all or admin with other groups",
             ));
         }
-        if let Some(ligne) = existing
-            && Self::lisible(&active.name) != Some(ligne.name.as_str())
-        {
-            return Err(HookError::new("mcp server name cannot change"));
-        }
-        match existing {
-            Some(ligne) => active.created_at = ActiveValue::Set(ligne.created_at),
-            // Issue #128 (./mod.sdd) : `created_at` appartient au serveur — instant courant à la
-            // création, quelle que soit la valeur reçue du client.
-            None => active.created_at = ActiveValue::Set(chrono::Utc::now()),
+        Ok(())
+    }
+
+    /// Texte fixe d'une panne de lecture du contrôle d'existence des groupes (échec fermé —
+    /// `Must not` : aucun détail de l'erreur ne traverse, jamais l'URL ni `auth_ref`).
+    const CONTROLE_GROUPES_PANNE: &'static str = "mcp server group check unavailable";
+
+    /// Contrôle d'existence des groupes cités (tâche 0.13.0, `./mcp_server.sdd`, `Scenario` « un
+    /// groupe inexistant est refusé ») : chaque nom de `allowed_groups` doit exister dans
+    /// `miryad_groups` (`crate::users::group`), sauf les mots réservés `all` et `admin`. À la
+    /// mise à jour, seuls les noms **ajoutés** sont contrôlés — un nom déjà porté par la ligne
+    /// n'est pas un ajout : une ligne existante qui porte déjà un groupe inexistant se met donc
+    /// à jour sans toucher `allowed_groups`. Le refus nomme le groupe, jamais l'URL ni `auth_ref`
+    /// (`Must not`) ; une panne de lecture est un refus fermé au texte fixe
+    /// [`Self::CONTROLE_GROUPES_PANNE`]. La connexion du hook est empruntée en lecture
+    /// (`/src/resource.sdd`, amendement 2026-11-11).
+    async fn verifier_groupes_existants<C: sea_orm::ConnectionTrait>(
+        db: &C,
+        active: &ActiveModel,
+        existing: Option<&Model>,
+    ) -> Result<(), HookError> {
+        let noms = Self::groupes(&active.allowed_groups)?;
+        let portees: Vec<&str> = match existing {
+            Some(ligne) => ligne.allowed_groups.as_array().map_or_else(Vec::new, |tableau| {
+                tableau.iter().filter_map(serde_json::Value::as_str).collect()
+            }),
+            None => Vec::new(),
+        };
+        for nom in noms {
+            if matches!(nom, "all" | "admin") || portees.contains(&nom) {
+                continue;
+            }
+            match group::Entity::find()
+                .filter(group::Column::Name.eq(nom))
+                .one(db)
+                .await
+            {
+                Ok(Some(_groupe)) => {}
+                Ok(None) => {
+                    return Err(HookError::new(format!("unknown mcp server allowed group: {nom}")));
+                }
+                Err(_erreur) => return Err(HookError::new(Self::CONTROLE_GROUPES_PANNE)),
+            }
         }
         Ok(())
+    }
+
+    /// Porte commune des deux hooks (motif de `./user_context.rs`) : la porte pure
+    /// [`Self::valider`], puis le contrôle d'existence des groupes cités sur la connexion du hook
+    /// (tâche 0.13.0), puis — à la mise à jour — l'immuabilité du nom (les contextes y renvoient
+    /// par nom) et la conservation de `created_at` ; à la création, `created_at` est l'instant
+    /// courant (issue #128, `./mod.sdd`), quelle que soit la valeur reçue du client.
+    async fn valider_le_contrat<C: sea_orm::ConnectionTrait>(
+        db: &C,
+        mut active: ActiveModel,
+        existing: Option<&Model>,
+    ) -> Result<ActiveModel, HookError> {
+        Self::valider(&mut active)?;
+        Self::verifier_groupes_existants(db, &active, existing).await?;
+        match existing {
+            Some(ligne) => {
+                if Self::lisible(&active.name) != Some(ligne.name.as_str()) {
+                    return Err(HookError::new("mcp server name cannot change"));
+                }
+                active.created_at = ActiveValue::Set(ligne.created_at);
+            }
+            None => active.created_at = ActiveValue::Set(chrono::Utc::now()),
+        }
+        Ok(active)
     }
 
     /// Étape 5 : tableau JSON non vide de noms de groupe — la **liste vide** est refusée (une
@@ -233,40 +291,33 @@ impl MiryadResource for Entity {
         Some(Column::Name)
     }
 
-    /// Applique les cinq premières portes du `Must` et pose `created_at` — voir
-    /// `Entity::valider`.
+    /// Valide le contrat et pose `created_at` — voir [`Entity::valider_le_contrat`].
     fn before_create<C>(
         db: &C,
-        mut active: Self::ActiveModel,
+        active: Self::ActiveModel,
         _principal: &AuthPrincipal,
     ) -> impl std::future::Future<Output = Result<Self::ActiveModel, HookError>> + Send
     where
         C: sea_orm::ConnectionTrait,
     {
-        let _ = db;
-        async move {
-            Entity::valider(&mut active, None)?;
-            Ok(active)
-        }
+        Entity::valider_le_contrat(db, active, None)
     }
 
-    /// Mêmes portes que [`Self::before_create`], plus l'identité : renommer un serveur est
-    /// refusé car les contextes y renvoient par nom ; `created_at` reste celui de la ligne
-    /// existante.
+    /// Mêmes étapes que [`Self::before_create`], plus l'identité : renommer un serveur est refusé
+    /// car les contextes y renvoient par nom ; `created_at` reste celui de la ligne existante.
+    /// Seuls les noms de groupe **ajoutés** à la liste sont contrôlés : une ligne qui porte déjà
+    /// un groupe inexistant se met à jour sans toucher `allowed_groups` (`Scenario` « un groupe
+    /// inexistant est refusé », clause And).
     fn before_update<C>(
         db: &C,
-        mut active: Self::ActiveModel,
+        active: Self::ActiveModel,
         existing: &Self::Model,
         _principal: &AuthPrincipal,
     ) -> impl std::future::Future<Output = Result<Self::ActiveModel, HookError>> + Send
     where
         C: sea_orm::ConnectionTrait,
     {
-        let _ = db;
-        async move {
-            Entity::valider(&mut active, Some(existing))?;
-            Ok(active)
-        }
+        Entity::valider_le_contrat(db, active, Some(existing))
     }
 
     // `before_delete` volontairement non surdéclaré : le défaut identité du trait s'applique
@@ -292,10 +343,19 @@ pub fn client_config(modele: &Model) -> ::lymaille::McpClientConfig {
 mod tests {
     use super::ActiveModel;
 
-    /// Connexion simulée pour appeler les hooks depuis les tests : la validation de ce module
-    /// est pure et n'émet aucune requête ; une connexion à file vide suffit.
+    /// Connexion simulée pour appeler les hooks depuis les tests : les hooks qui n'atteignent pas
+    /// le contrôle d'existence des groupes (refus de forme, noms réservés `all`/`admin`, ou noms
+    /// déjà portés par la ligne existante) n'émettent aucune requête ; une connexion à file vide
+    /// suffit. Le contrôle d'existence (tâche 0.13.0, `./mcp_server.sdd`) lit `miryad_groups` :
+    /// les tests qui l'atteignent passent par [`db_migre`].
     fn hook_db() -> sea_orm::DatabaseConnection {
         sea_orm::MockDatabase::new(sea_orm::DbBackend::Sqlite).into_connection()
+    }
+    /// Base neuve et migrée (SQLite mémoire, ou PostgreSQL derrière `MIRYAD_TEST_PG_URL` —
+    /// `store/test_support.sdd`) : le contrôle d'existence des groupes (tâche 0.13.0) lit
+    /// `miryad_groups`, table posée par la migration et seedée en `admin`.
+    async fn db_migre() -> DatabaseConnection {
+        crate::lymaille::store::test_support::test_db().await
     }
     use super::Column;
     use super::Entity;
@@ -304,17 +364,22 @@ mod tests {
     use crate::auth::PrincipalSource;
     use crate::resource::AccessPolicy;
     use crate::resource::MiryadResource;
+    use crate::users::group;
     use ::lymaille::McpClientConfig;
     use chrono::TimeZone as _;
     use chrono::Utc;
+    use sea_orm::ActiveModelTrait;
     use sea_orm::ActiveValue::NotSet;
     use sea_orm::ActiveValue::Set;
+    use sea_orm::DatabaseConnection;
+    use sea_orm::EntityTrait;
     use serde_json::json;
     use std::time::Duration;
 
-    // ── Fixtures — purement mémoire : les hooks de ./mcp_server.sdd sont des fonctions pures sur
-    // l'`ActiveModel` (position contractuelle après `rest::core::mark_all_set`, avant toute
-    // écriture, aucune connexion).
+    // ── Fixtures — les hooks de ./mcp_server.sdd.valident l'`ActiveModel` (position
+    // contractuelle après `rest::core::mark_all_set`, avant toute écriture) ; depuis la tâche
+    // 0.13.0 le contrôle d'existence des groupes lit `miryad_groups` sur la connexion du hook :
+    // les tests qui l'atteignent passent par [`db_migre`], les autres par [`hook_db`].
 
     fn principal() -> AuthPrincipal {
         AuthPrincipal {
@@ -380,10 +445,15 @@ mod tests {
 
     /// Scenario « un serveur statique valide est accepté » : le Given complet passe
     /// `before_create`, et l'horodatage de création est posé par le hook (`created_at` arrivait
-    /// `NotSet`).
+    /// `NotSet`). Le groupe `ops` cité par le Given existe (tâche 0.13.0 : le contrôle
+    /// d'existence des groupes lit `miryad_groups`).
     #[tokio::test]
     async fn before_create_accepte_un_serveur_statique_valide() {
-        let rendu = Entity::before_create(&hook_db(), serveur_kubectl(), &principal())
+        let db = db_migre().await;
+        group::ensure_group(&db, "ops")
+            .await
+            .expect("le groupe `ops` du Scenario existe");
+        let rendu = Entity::before_create(&db, serveur_kubectl(), &principal())
             .await
             .expect("le serveur `kubectl` statique du Scenario est accepté");
         assert!(
@@ -889,6 +959,110 @@ mod tests {
             rendu_maj.created_at,
             Set(cree),
             "`created_at` reste l'instant de création, la valeur du client est ignorée"
+        );
+    }
+
+    /// Scenario « un groupe inexistant est refusé » (tâche 0.13.0, `./mcp_server.sdd`) : un groupe
+    /// cité dans `allowed_groups` doit exister dans `miryad_groups` — Given les groupes `admin`
+    /// (seedé par la migration) et `me` ; `["default"]` est refusé en nommant `default`, un groupe
+    /// existant (`["me"]`) est accepté. Le refus nomme le groupe, jamais l'URL, et ne porte aucun
+    /// code `MRD-*`.
+    #[tokio::test]
+    async fn un_groupe_inexistant_est_refuse_a_la_creation() {
+        let db = db_migre().await;
+        // Given les groupes `admin` et `me`.
+        group::ensure_group(&db, "me")
+            .await
+            .expect("le groupe `me` existe pour le Scenario");
+
+        let refuse = serveur(
+            "kubectl",
+            "https://mcp.example/",
+            30,
+            5,
+            "none",
+            None,
+            json!(["default"]),
+        );
+        match Entity::before_create(&db, refuse, &principal()).await {
+            Err(erreur) => {
+                assert!(
+                    erreur.code.is_none(),
+                    "aucun code `MRD-*` sur un `HookError` : {erreur:?}"
+                );
+                assert!(
+                    erreur.message.contains("default"),
+                    "le refus nomme le groupe inexistant : {erreur:?}"
+                );
+                assert!(
+                    !erreur.message.contains("mcp.example"),
+                    "l'URL ne traverse jamais le message : {erreur:?}"
+                );
+            }
+            Ok(_) => panic!("`[\"default\"]`, un groupe qui n'existe pas, doit être refusé"),
+        }
+
+        let accepte = serveur(
+            "kubectl",
+            "https://mcp.example/",
+            30,
+            5,
+            "none",
+            None,
+            json!(["me"]),
+        );
+        Entity::before_create(&db, accepte, &principal())
+            .await
+            .expect("un groupe existant est accepté");
+    }
+
+    /// Scenario « un groupe inexistant est refusé », clause And (tâche 0.13.0) : une ligne
+    /// existante portant déjà un groupe inexistant se relit et se met à jour sans toucher
+    /// `allowed_groups` — le contrôle ne porte que sur les noms **ajoutés** à la liste.
+    #[tokio::test]
+    async fn une_ligne_au_groupe_inexistant_se_relit_et_se_met_a_jour_sans_y_toucher() {
+        let db = db_migre().await;
+        // Ligne portant un groupe inexistant, écrite directement (hors hook).
+        let mut actif = serveur(
+            "kubectl",
+            "https://mcp.example/",
+            30,
+            5,
+            "none",
+            None,
+            json!(["fantome"]),
+        );
+        actif.created_at = Set(Utc::now());
+        let ligne = actif.insert(&db).await.expect("la ligne s'écrit directement");
+
+        // Elle se relit.
+        let relue = Entity::find_by_id(ligne.id)
+            .one(&db)
+            .await
+            .expect("la lecture réussit")
+            .expect("la ligne se relit");
+
+        // Mise à jour sans toucher `allowed_groups` (même valeur) : passe, `created_at` conservé.
+        let rendu = Entity::before_update(
+            &db,
+            serveur(
+                "kubectl",
+                "https://mcp.example/",
+                30,
+                5,
+                "none",
+                None,
+                json!(["fantome"]),
+            ),
+            &relue,
+            &principal(),
+        )
+        .await
+        .expect("une mise à jour sans toucher `allowed_groups` passe, même avec un groupe inexistant");
+        assert_eq!(
+            rendu.created_at,
+            Set(relue.created_at),
+            "`created_at` reste celui de la ligne existante"
         );
     }
 }
