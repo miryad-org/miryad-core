@@ -126,6 +126,8 @@ Must:
     `ContextSource::Given(Option<ToolsetContext>)` : `None` (session parente sans contexte lié) ne consulte jamais l'hôte.
 
   **Issue #147** : @DynInference expose @stream_dyn, qui délègue à @InferenceProvider::stream du provider sous-jacent ; @DynProvider implémente @InferenceProvider::stream par cet adaptateur. Les fragments sont transmis séparément, dans l'ordre d'émission, et la réponse ou l'erreur du provider est retournée sans transformation. @complete reste inchangé.
+  0.14.0 : le runner d'un sous-agent **délégué** depuis une conversation est configuré avec `TurnConfig::with_step_save`
+    (`lymaille` 0.11.0), pour que sa sous-conversation soit lisible pendant qu'il travaille. Le step de workflow ne change pas.
 
 Must not:
   Ne pas grouper les fragments ni ajouter de fragment de synthèse dans @DynProvider ; ne pas modifier @complete.
@@ -167,7 +169,13 @@ Scenario: un sous-agent enchaîne plus de huit appels d'outils
   When le step s'exécute
   Then le run conclut `Valid` après treize requêtes
 
+Scenario: la sous-conversation se lit pendant le tour
+  Given un sous-agent délégué qui a exécuté un premier appel d'outil et travaille encore
+  When l'historique de sa session est relu dans le magasin
+  Then il porte la tâche et cet appel avec son résultat
+
 Tasks:
+  [ ] 0.14.0 sauvegarde à chaque étape des sous-agents délégués ; test d'abord.
   [x] Amendements (f) et (g) : budget d'itérations d'un tour à 200, durée d'un run délégué à 3600 s ; test d'abord. Publication avec la prochaine version (décision du 2026-12-31 :
     pas de cycle de publication pour ce seul changement).
     Validé 2026-12-31 (validator Sonnet PASS, batterie ciblée).

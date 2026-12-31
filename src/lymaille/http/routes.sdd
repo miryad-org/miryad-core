@@ -57,6 +57,9 @@ Must:
   est actif dans ce processus n'est pas supprimée et figure dans `active` (limite connue : sous `lymaille-pg`, un tour actif sur
   une autre réplique n'est pas vu). Par ancienneté, sur `updated_at`, seules les sessions de l'appelante. La session
   supprimée est d'abord fermée dans le gestionnaire. `DELETE /conversations/{id}` reste une fermeture, sans rien effacer.
+  0.14.0, cartes de sous-agent après rechargement : la réponse de `GET /conversations/{id}/history` porte en plus
+    `subagents: [{ session, agent }]`, les sessions de sous-agent de la conversation (identifiants `<id>-…` du même sujet), dans
+    l'ordre de création ; liste vide sans sous-agent. `GET …/history` d'une de ces sessions rend son historique.
 
 Must not:
   Attendre la fin d'un tour ; renvoyer le texte d'un message utilisateur dans une erreur ou une trace ; distinguer « absent » et « d'un autre » ;
@@ -100,7 +103,13 @@ Scenario: corps refusé
   Given les corps `{}`, `{ "ids": ["a"], "older_than_days": 3 }` et `{ "older_than_days": 0 }`
   Then `422` à chaque fois et rien n'est supprimé
 
+Scenario: les sous-agents restent visibles après rechargement
+  Given une conversation d'Ana dont un sous-agent a terminé, et la conversation d'identifiant voisin `<id>0`
+  When `GET /conversations/{id}/history`
+  Then `subagents` porte la session du sous-agent et le nom de son agent, et rien de la voisine ni d'un autre sujet
+
 Tasks:
+  [ ] 0.14.0 `subagents` dans l'historique ; test d'abord.
   [x] 0.14.0 `q` sur la liste et `POST /conversations/delete` ; tests d'abord, dont « la session supprimée est d'abord fermée ».
     Validé 2026-12-31 (validator Sonnet PASS, batterie ciblée).
   [ ] 0.11.0 images : après manager.sdd ; tests d'abord.

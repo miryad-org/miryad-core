@@ -1,0 +1,57 @@
+Spec: external — agent externe : `rhai_pad` hors tour et transcription
+
+Purpose:
+  Laisser un hôte conduire lui-même une conversation (agent externe, vanyline `app/acp#FR-6`, `FR-8`) en s'appuyant sur les
+    sessions de la librairie : le `rhai_pad` du contexte, avec les droits d'une session ordinaire, et une transcription rangée
+    dans le même magasin, donc listée, cherchée, supprimée et purgée comme les autres (décisions du 2026-12-31).
+
+Owns:
+  ./external.rs
+
+Can modify:
+  ./mod.rs — déclaration et ré-exports
+  ./manager.rs — méthodes du gestionnaire et refus d'un tour sur une session externe
+  ./assemble.rs — accès au runner assemblé
+
+References:
+  ./manager.sdd
+  ./assemble.sdd
+
+Must:
+  `LymailleManager::open_external(subject, agent_id)` crée et enregistre une session de travail de `subject` avec cet agent, sous
+    les mêmes contrôles de lisibilité que l'ouverture d'une conversation, marquée « externe » dans son état ; rend son identifiant.
+  `LymailleManager::external_record(subject, id, entries)` ajoute des entrées (message utilisateur, réponse, appel d'outil avec
+    son résultat) à une session externe du sujet, masquées par le `redactor` de la session, puis la sauvegarde.
+  `LymailleManager::external_pad(subject, id)` rend le nom, la description et le schéma de `rhai_pad` ;
+    `LymailleManager::external_run_pad(subject, id, token, script, cancel)` l'exécute par `TurnRunner::run_pad` sur la session
+    assemblée exactement comme pour un tour (mêmes toolsets, mêmes droits, mêmes rôles MCP, `token` de l'appelant), sans
+    modèle. La clé du fournisseur du profil n'est pas requise pour exécuter le pad.
+  Toute fonction refuse, comme une session inconnue, la session d'un autre sujet, et refuse une session qui n'est pas externe.
+  Un tour ordinaire (`POST /conversations/{id}/messages`) est refusé sur une session externe par une erreur à message fixe.
+
+Must not:
+  Exécuter un script sans le contrôle de propriété de la session ; journaliser un script, un résultat ou un jeton.
+
+Depends on:
+  ./manager.rs, ./assemble.rs, `lymaille::{TurnRunner, SessionState}`
+
+Exposes:
+  `LymailleManager::{open_external, external_record, external_pad, external_run_pad}`, `ExternalEntry`
+
+Scenario: le pad d'un agent externe a les droits de l'utilisateur
+  Given une session externe d'Ana sur un agent dont un toolset du contexte offre une fonction
+  When `external_run_pad` l'appelle
+  Then la fonction répond comme dans une session ordinaire d'Ana ; pour Bob sur la même session, refus sans exécution
+
+Scenario: la transcription rejoint les conversations
+  Given une session externe où `external_record` a ajouté un message, un appel et une réponse
+  When la liste et l'historique des conversations d'Ana sont lus, puis la session supprimée
+  Then elle y figure avec ces trois entrées, secrets masqués, puis n'a plus aucune ligne
+
+Scenario: pas de tour ordinaire sur une session externe
+  Given une session externe
+  When un message est envoyé par la route ordinaire
+  Then le refus est à message fixe et aucune requête ne part au modèle
+
+Tasks:
+  [ ] 0.14.0 agent externe : pad hors tour et transcription ; tests d'abord.
