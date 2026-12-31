@@ -11,23 +11,28 @@ Owns:
 Can modify:
   ./mod.rs — déclaration et ré-exports
   ./manager.rs — méthodes du gestionnaire et refus d'un tour sur une session externe
-  ./assemble.rs — accès au runner assemblé
+  ./assemble.rs — accès au runner assemblé et clé non résolue tolérée sur le chemin externe
 
 References:
   ./manager.sdd
   ./assemble.sdd
 
 Must:
-  `LymailleManager::open_external(subject, agent_id)` crée et enregistre une session de travail de `subject` avec cet agent, sous
-    les mêmes contrôles de lisibilité que l'ouverture d'une conversation, marquée « externe » dans son état ; rend son identifiant.
-  `LymailleManager::external_record(subject, id, entries)` ajoute des entrées (message utilisateur, réponse, appel d'outil avec
+  `SessionManager::open_external(subject, context, agent_id)` crée et enregistre une session de travail de `subject` avec ce
+    contexte et cet agent, contexte résolu et contrôlé comme par `open`, marquée par `SessionState::mark_external` ; rend son
+    identifiant. « Externe » se lit par `SessionState::is_external`, jamais par une étiquette ni un titre.
+  `SessionManager::external_record(subject, id, entries)` ajoute des entrées (message utilisateur, réponse, appel d'outil avec
     son résultat) à une session externe du sujet, masquées par le `redactor` de la session, puis la sauvegarde.
-  `LymailleManager::external_pad(subject, id)` rend le nom, la description et le schéma de `rhai_pad` ;
-    `LymailleManager::external_run_pad(subject, id, token, script, cancel)` l'exécute par `TurnRunner::run_pad` sur la session
+  `SessionManager::external_pad(subject, id)` rend le nom, la description et le schéma de `rhai_pad` ;
+    `SessionManager::external_run_pad(subject, id, token, script, cancel)` l'exécute par `TurnRunner::run_pad` sur la session
     assemblée exactement comme pour un tour (mêmes toolsets, mêmes droits, mêmes rôles MCP, `token` de l'appelant), sans
-    modèle. La clé du fournisseur du profil n'est pas requise pour exécuter le pad.
+    modèle. La clé du fournisseur du profil n'est pas requise : sur ce seul chemin, une référence de clé que le résolveur refuse
+    n'interrompt pas l'assemblage (`api_key` absente, masquage sur le jeton seul) ; `external_record` suit la même règle. Un tour
+    ordinaire continue d'échouer comme avant.
   Toute fonction refuse, comme une session inconnue, la session d'un autre sujet, et refuse une session qui n'est pas externe.
-  Un tour ordinaire (`POST /conversations/{id}/messages`) est refusé sur une session externe par une erreur à message fixe.
+  Un tour ordinaire (`send`, `send_with_images`, reprise ; donc `POST /conversations/{id}/messages`) est refusé sur une session
+    externe par `InvalidDefinition("external session does not accept turns")` ; une session non externe est refusée aux fonctions
+    `external_*` comme une session inconnue.
 
 Must not:
   Exécuter un script sans le contrôle de propriété de la session ; journaliser un script, un résultat ou un jeton.
@@ -36,7 +41,8 @@ Depends on:
   ./manager.rs, ./assemble.rs, `lymaille::{TurnRunner, SessionState}`
 
 Exposes:
-  `LymailleManager::{open_external, external_record, external_pad, external_run_pad}`, `ExternalEntry`
+  `SessionManager::{open_external, external_record, external_pad, external_run_pad}`, `interactive::external::ExternalEntry`
+    (sans ré-export à plat)
 
 Scenario: le pad d'un agent externe a les droits de l'utilisateur
   Given une session externe d'Ana sur un agent dont un toolset du contexte offre une fonction
