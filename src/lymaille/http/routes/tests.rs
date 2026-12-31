@@ -6,6 +6,7 @@ use super::activate_toolset_route;
 use super::cancel_conversation;
 use super::close_conversation;
 use super::create_conversation;
+use super::delete_conversations;
 use super::discard_draft_route;
 use super::effective_default;
 use super::forward_token;
@@ -59,6 +60,7 @@ fn app_on(manager: SessionManager, state: MiryadAuthState) -> Router {
                     post(create_conversation).get(list_conversations),
                 )
                 .route("/conversations/{id}/messages", post(send_message))
+                .route("/conversations/delete", post(delete_conversations))
                 .route("/conversations/{id}/events", get(sse::events))
                 .route("/conversations/{id}/history", get(history))
                 .route("/conversations/{id}/cancel", post(cancel_conversation))
@@ -2115,6 +2117,465 @@ async fn la_liste_porte_le_contexte_et_la_date_et_se_filtre() {
         chrono::DateTime::parse_from_rfc3339(&updated_at).is_ok(),
         "updated_at est du RFC 3339 : {updated_at}"
     );
+}
+
+/// Scenario « chercher dans ses sessions » (0.14.0, vanyline `app/sessions#FR-19`,
+/// `./routes.sdd`) : deux sessions d'Ana dont une seule parle de « Ingress », et une de Bob qui
+/// en parle aussi — `GET /conversations?q=ingress` ne rend que la session d'Ana qui en parle
+/// (casse ignorée ; la session de Bob n'apparaît jamais dans la liste d'Ana).
+#[tokio::test(flavor = "multi_thread")]
+async fn chercher_dans_ses_sessions() {
+    let (db, _hub, manager) = setup().await;
+    let alice = token_for(&db, "alice").await;
+    let bob = token_for(&db, "bob").await;
+    persister_chez(
+        &db,
+        "alice",
+        &state_history_fixture(
+            "s-ana-ingress",
+            json!([
+                { "role": "user", "content": "regarde Ingress" },
+                { "role": "assistant", "content": "oui", "tool_calls": [] }
+            ]),
+        ),
+    )
+    .await;
+    persister_chez(
+        &db,
+        "alice",
+        &state_history_fixture(
+            "s-ana-silence",
+            json!([
+                { "role": "user", "content": "parle d'autre chose" },
+                { "role": "assistant", "content": "d'accord", "tool_calls": [] }
+            ]),
+        ),
+    )
+    .await;
+    persister_chez(
+        &db,
+        "bob",
+        &state_history_fixture(
+            "s-bob-ingress",
+            json!([
+                { "role": "user", "content": "Ingress aussi" },
+                { "role": "assistant", "content": "moi aussi", "tool_calls": [] }
+            ]),
+        ),
+    )
+    .await;
+
+    let (status, body) = serve_json(
+        app(manager.clone(), db.clone()),
+        get_json("/api/v1/lymaille/conversations?q=ingress", &alice),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "la liste se relit");
+    let items = body["items"].as_array().expect("items en tableau");
+    assert_eq!(items.len(), 1, "la seule session d'Ana qui en parle : {items:?}");
+    assert_eq!(items[0]["id"], json!("s-ana-ingress"));
+
+    // Bob, de son côté, ne voit que la sienne — le cloisonnement au `subject` est intact.
+    let (status, body) = serve_json(
+        app(manager.clone(), db.clone()),
+        get_json("/api/v1/lymaille/conversations?q=ingress", &bob),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let items = body["items"].as_array().expect("items en tableau");
+    assert_eq!(items.len(), 1, "la session de Bob : {items:?}");
+    assert_eq!(items[0]["id"], json!("s-bob-ingress"));
+}
+
+/// `Must` 0.14.0 (`./routes.sdd`) : `q` porte au plus 256 caractères (au-delà, `422`), et
+/// `q` vide ne filtre pas — la liste entière est rendue.
+#[tokio::test(flavor = "multi_thread")]
+async fn le_filtre_q_est_borne_et_le_vide_ne_filtre_pas() {
+    let (db, _hub, manager) = setup().await;
+    let alice = token_for(&db, "alice").await;
+    manager.open("alice", "c1", None).await.expect("session ouverte");
+
+    let (status, _) = serve_json(
+        app(manager.clone(), db.clone()),
+        get_json(
+            &format!("/api/v1/lymaille/conversations?q={}", "q".repeat(257)),
+            &alice,
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "257 caractères : refusé"
+    );
+
+    let (status, body) = serve_json(
+        app(manager.clone(), db.clone()),
+        get_json(
+            &format!("/api/v1/lymaille/conversations?q={}", "q".repeat(256)),
+            &alice,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "256 caractères : accepté");
+    assert_eq!(
+        body["items"].as_array().expect("items").len(),
+        0,
+        "aucune session ne contient cette chaîne"
+    );
+
+    let (status, body) = serve_json(
+        app(manager.clone(), db.clone()),
+        get_json("/api/v1/lymaille/conversations?q=", &alice),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["items"].as_array().expect("items").len(),
+        1,
+        "q vide ne filtre pas : la session est rendue"
+    );
+}
+
+/// `Must` 0.14.0 (`./routes.sdd`) : le filtre `q` s'applique avec les autres, **avant** la
+/// limite — avec `limit=1`, sans `q` la session la plus récente est rendue ; avec `q` ne
+/// correspondant qu'à la plus ancienne, c'est elle qui est rendue.
+#[tokio::test(flavor = "multi_thread")]
+async fn le_filtre_q_sapplique_avant_la_limite() {
+    let (db, _hub, manager) = setup().await;
+    let alice = token_for(&db, "alice").await;
+    persister_chez(
+        &db,
+        "alice",
+        &state_history_fixture(
+            "s-ancienne",
+            json!([
+                { "role": "user", "content": "Ingress" },
+                { "role": "assistant", "content": "ok", "tool_calls": [] }
+            ]),
+        ),
+    )
+    .await;
+    persister_chez(
+        &db,
+        "alice",
+        &state_history_fixture(
+            "s-recente",
+            json!([
+                { "role": "user", "content": "autre chose" },
+                { "role": "assistant", "content": "ok", "tool_calls": [] }
+            ]),
+        ),
+    )
+    .await;
+    vieillir(&db, "alice", "s-ancienne", 2).await;
+
+    let (status, body) = serve_json(
+        app(manager.clone(), db.clone()),
+        get_json("/api/v1/lymaille/conversations?limit=1", &alice),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let items = body["items"].as_array().expect("items en tableau");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["id"], json!("s-recente"), "sans q, la plus récente");
+
+    let (status, body) = serve_json(
+        app(manager.clone(), db.clone()),
+        get_json("/api/v1/lymaille/conversations?limit=1&q=ingress", &alice),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let items = body["items"].as_array().expect("items en tableau");
+    assert_eq!(items.len(), 1, "le filtre porte avant la limite : {items:?}");
+    assert_eq!(items[0]["id"], json!("s-ancienne"));
+}
+
+/// `Must` 0.14.0 (`./routes.sdd`) : le titre entre aussi dans la recherche — une session dont
+/// le titre porte `q` et dont les messages non, est listée ; la session voisine sans `q` dans
+/// son titre ni ses messages ne l'est pas.
+#[tokio::test(flavor = "multi_thread")]
+async fn le_filtre_q_prend_aussi_le_titre() {
+    let (db, _hub, manager) = setup().await;
+    let alice = token_for(&db, "alice").await;
+    let mut state = state_history_fixture(
+        "s-titre",
+        json!([
+            { "role": "user", "content": "bonjour" },
+            { "role": "assistant", "content": "bonjour", "tool_calls": [] }
+        ]),
+    );
+    state
+        .set_title("mon Ingress")
+        .expect("le titre de fixture se pose");
+    persister_chez(&db, "alice", &state).await;
+    persister_chez(
+        &db,
+        "alice",
+        &state_history_fixture(
+            "s-voisine",
+            json!([
+                { "role": "user", "content": "autre sujet" },
+                { "role": "assistant", "content": "ok", "tool_calls": [] }
+            ]),
+        ),
+    )
+    .await;
+
+    let (status, body) = serve_json(
+        app(manager.clone(), db.clone()),
+        get_json("/api/v1/lymaille/conversations?q=ingress", &alice),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let items = body["items"].as_array().expect("items en tableau");
+    assert_eq!(
+        items.len(),
+        1,
+        "seule la session au titre porteur est listée : {items:?}"
+    );
+    assert_eq!(items[0]["id"], json!("s-titre"));
+}
+
+/// Scenario « supprimer une sélection ou par âge » (0.14.0, vanyline `app/sessions#FR-20`,
+/// `./routes.sdd`) : des sessions d'Ana d'âges différents, dont une avec un tour actif, et une
+/// session de Bob — `POST /conversations/delete` par identifiants puis par ancienneté : seules
+/// les sessions d'Ana visées disparaissent, l'active est rendue dans `active`, celle de Bob
+/// reste.
+#[tokio::test(flavor = "multi_thread")]
+async fn supprimer_une_selection_ou_par_age() {
+    let (db, _hub, hang, manager) = setup_with(hang_factory()).await;
+    let alice = token_for(&db, "alice").await;
+    let bob = token_for(&db, "bob").await;
+    let selection = selection_ana_avec_tour_actif(&db, &manager, &hang).await;
+
+    // Passe 1 — par identifiants : une ancienne, l'active, celle de Bob, une inconnue.
+    let (status, body) = serve_json(
+        app(manager.clone(), db.clone()),
+        post_json(
+            "/api/v1/lymaille/conversations/delete",
+            &alice,
+            &json!({
+                "ids": [
+                    selection.ancienne_1.as_str(),
+                    selection.active.as_str(),
+                    "s-bob",
+                    "inconnu"
+                ]
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "suppression par identifiants : {body}");
+    assert_eq!(body["deleted"], json!(1), "seule l'ancienne d'Ana");
+    assert_eq!(
+        body["active"],
+        json!([selection.active.as_str()]),
+        "la session au tour actif est rendue dans `active`"
+    );
+
+    // Ana conserve : la seconde ancienne, la récente, l'active.
+    let (status, body) = serve_json(
+        app(manager.clone(), db.clone()),
+        get_json("/api/v1/lymaille/conversations", &alice),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let mut ids: Vec<String> = body["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|item| item["id"].as_str().expect("id").to_owned())
+        .collect();
+    let mut attendus = vec![
+        selection.ancienne_2.clone(),
+        selection.recente.clone(),
+        selection.active.clone(),
+    ];
+    ids.sort();
+    attendus.sort();
+    assert_eq!(ids, attendus, "seules les sessions d'Ana visées disparaissent");
+
+    // La session de Bob reste.
+    let (status, body) = serve_json(
+        app(manager.clone(), db.clone()),
+        get_json("/api/v1/lymaille/conversations", &bob),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let items = body["items"].as_array().expect("items");
+    assert_eq!(items.len(), 1, "la session de Bob reste : {items:?}");
+    assert_eq!(items[0]["id"], json!("s-bob"));
+
+    // Passe 2 — par ancienneté (30 jours) : la seconde ancienne (35 jours) disparaît ; ni la
+    // récente ni l'active (toutes deux récentes) ne sont touchées.
+    let (status, body) = serve_json(
+        app(manager.clone(), db.clone()),
+        post_json(
+            "/api/v1/lymaille/conversations/delete",
+            &alice,
+            &json!({ "older_than_days": 30 }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "suppression par ancienneté : {body}");
+    assert_eq!(body["deleted"], json!(1), "seule la seconde ancienne");
+    assert_eq!(body["active"], json!([]), "aucune session ancienne active");
+
+    let (status, body) = serve_json(
+        app(manager.clone(), db.clone()),
+        get_json("/api/v1/lymaille/conversations", &alice),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let items = body["items"].as_array().expect("items");
+    let ids: Vec<&str> = items
+        .iter()
+        .map(|item| item["id"].as_str().expect("id"))
+        .collect();
+    assert!(
+        ids.contains(&selection.recente.as_str()) && ids.contains(&selection.active.as_str()),
+        "la session récente et l'active restent : {ids:?}"
+    );
+    assert!(
+        !ids.contains(&selection.ancienne_2.as_str()),
+        "la seconde ancienne a disparu : {ids:?}"
+    );
+
+    hang.release.add_permits(8);
+}
+
+/// Fixtures du Scenario « supprimer une sélection ou par âge » : deux sessions anciennes d'Ana
+/// (40 et 35 jours), une récente, une au tour actif (l'envoi part, le provider reste bloqué dans
+/// `complete`), et une session de Bob persistée directement. Le tour actif est armé : l'appelant
+/// relâche le pilote en fin de test.
+async fn selection_ana_avec_tour_actif(
+    db: &DatabaseConnection,
+    manager: &SessionManager,
+    hang: &fix::Hang,
+) -> SelectionAna {
+    let ancienne_1 = manager
+        .open("alice", "c1", None)
+        .await
+        .expect("session ancienne 1");
+    let ancienne_2 = manager
+        .open("alice", "c1", None)
+        .await
+        .expect("session ancienne 2");
+    let recente = manager.open("alice", "c1", None).await.expect("session récente");
+    vieillir(db, "alice", ancienne_1.id.as_str(), 40).await;
+    vieillir(db, "alice", ancienne_2.id.as_str(), 35).await;
+    persister_chez(
+        db,
+        "bob",
+        &state_history_fixture(
+            "s-bob",
+            json!([
+                { "role": "user", "content": "bonjour" },
+                { "role": "assistant", "content": "ok", "tool_calls": [] }
+            ]),
+        ),
+    )
+    .await;
+
+    let active = manager.open("alice", "c1", None).await.expect("session active");
+    let alice = token_for(db, "alice").await;
+    let (status, _) = serve_json(
+        app(manager.clone(), db.clone()),
+        post_json(
+            &format!("/api/v1/lymaille/conversations/{}/messages", active.id.as_str()),
+            &alice,
+            &json!({ "text": "tour actif" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    wait_entered(hang).await;
+
+    SelectionAna {
+        ancienne_1: ancienne_1.id.as_str().to_owned(),
+        ancienne_2: ancienne_2.id.as_str().to_owned(),
+        recente: recente.id.as_str().to_owned(),
+        active: active.id.as_str().to_owned(),
+    }
+}
+
+/// Les identifiants des sessions posées par `selection_ana_avec_tour_actif`.
+struct SelectionAna {
+    ancienne_1: String,
+    ancienne_2: String,
+    recente: String,
+    active: String,
+}
+
+/// Scenario « corps refusé » (0.14.0, `./routes.sdd`) : les corps `{}`,
+/// `{ "ids": ["a"], "older_than_days": 3 }` et `{ "older_than_days": 0 }` rendent `422` à
+/// chaque fois et rien n'est supprimé — avec, pour le `Must`, le champ inconnu, la liste de
+/// plus de 500 identifiants et le nombre de jours négatif.
+#[tokio::test(flavor = "multi_thread")]
+async fn corps_refuses() {
+    let (db, _hub, manager) = setup().await;
+    let alice = token_for(&db, "alice").await;
+    let session = manager.open("alice", "c1", None).await.expect("session ouverte");
+
+    let corps = [
+        json!({}),
+        json!({ "ids": ["a"], "older_than_days": 3 }),
+        json!({ "older_than_days": 0 }),
+        json!({ "ids": [], "inconnu": 1 }),
+        json!({ "ids": vec!["x"; 501] }),
+        json!({ "older_than_days": -1 }),
+    ];
+    for body in corps {
+        let (status, _) = serve_json(
+            app(manager.clone(), db.clone()),
+            post_json("/api/v1/lymaille/conversations/delete", &alice, &body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "corps {body} refusé");
+    }
+
+    // Rien n'est supprimé : la session est toujours là.
+    let (status, body) = serve_json(
+        app(manager.clone(), db.clone()),
+        get_json("/api/v1/lymaille/conversations", &alice),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let items = body["items"].as_array().expect("items");
+    assert_eq!(items.len(), 1, "rien n'est supprimé : {items:?}");
+    assert_eq!(items[0]["id"], json!(session.id.as_str()));
+}
+
+/// Persiste un état de fixture chez `subject` (généralise `persister_chez_alice` : les tests
+/// 0.14.0 ont besoin de sessions d'autres sujets — le cloisonnement de la liste est au
+/// `subject`).
+async fn persister_chez(db: &DatabaseConnection, subject: &str, state: &::lymaille::SessionState) {
+    use crate::lymaille::store::LymailleStores;
+    use ::lymaille::SessionStore as _;
+    LymailleStores::new(db.clone(), subject.to_owned())
+        .sessions()
+        .save(state)
+        .await
+        .expect("l'état de fixture se persiste");
+}
+
+/// Vieillit la ligne d'une session de `jours` jours (tests 0.14.0 : « par âge » et « avant la
+/// limite ») — même liaison `Expr::val(DateTime)` que `SeaSessionStore::save`, portable entre
+/// SQLite et PostgreSQL.
+async fn vieillir(db: &DatabaseConnection, subject: &str, id: &str, jours: i64) {
+    use sea_orm::ConnectionTrait as _;
+    use sea_orm::sea_query::Alias;
+    use sea_orm::sea_query::Expr;
+    use sea_orm::sea_query::ExprTrait as _;
+    use sea_orm::sea_query::Query;
+    let quand = chrono::Utc::now() - chrono::Duration::days(jours);
+    let mut update = Query::update();
+    update.table(Alias::new("miryad_lymaille_sessions"));
+    update.value(Alias::new("updated_at"), Expr::val(quand));
+    update.and_where(Expr::col(Alias::new("subject")).eq(subject));
+    update.and_where(Expr::col(Alias::new("session_id")).eq(id));
+    db.execute(&update).await.expect("la ligne de session vieillie");
 }
 
 /// Scenario « la liste dit si une session est épinglée » (2026-12-07, case H7 ; amendement

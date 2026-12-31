@@ -16,6 +16,8 @@ use sea_orm::sea_query::ExprTrait;
 use sea_orm::sea_query::Order;
 use sea_orm::sea_query::Query;
 
+use ::lymaille::Message;
+use ::lymaille::Redactor;
 use ::lymaille::ReviewState;
 use ::lymaille::ScriptError;
 use ::lymaille::ScriptErrorClass;
@@ -90,12 +92,15 @@ impl SeaSessionIndex {
     /// Les sessions retenues par `filter` avec leur contexte et leur date de dernière activité
     /// (`./session_index.sdd`, amendement du 2026-12-13, issue #114) : le filtre `context`
     /// (égalité exacte sur le `toolset_context` de l'état) s'applique **avec** les filtres d'agent
-    /// et de revue, **avant** la limite. [`list`](SessionIndex::list) s'appuie sur elle sans
-    /// filtre de contexte.
+    /// et de revue, **avant** la limite. Le filtre `query` (0.14.0, `../http/routes.sdd`) — titre
+    /// ou message d'utilisateur ou d'assistant contenant la requête, casse ignorée — s'applique
+    /// de la même façon, **avant** la limite. [`list`](SessionIndex::list) s'appuie sur elle sans
+    /// filtre de contexte ni de requête.
     pub(crate) async fn list_entries(
         &self,
         filter: &SessionFilter,
         context: Option<&str>,
+        query: Option<&str>,
     ) -> SessionResult<Vec<ListedSession>> {
         let caller = self.principal().await?;
         let mut select = Query::select();
@@ -125,6 +130,9 @@ impl SeaSessionIndex {
             .await
             .map_err(|err| SessionError::Store(db_text(&err)))?;
         let limit = filter.limit().unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
+        // `Redactor` sans secret déclaré — même convention que `SessionSummary::from_state` côté
+        // gestionnaire ; seul le filtre `query` (0.14.0) s'en sert, pour le titre rendu.
+        let redacteur = Redactor::new();
         let mut entries: Vec<ListedSession> = Vec::new();
         for row in rows {
             if entries.len() >= limit {
@@ -149,6 +157,13 @@ impl SeaSessionIndex {
             }
             // Filtre de contexte (égalité exacte), avant la limite (issue #114).
             if context.is_some_and(|contexte| state.toolset_context() != contexte) {
+                continue;
+            }
+            // Filtre `query` (0.14.0, `../http/routes.sdd`) : titre ou message d'utilisateur ou
+            // d'assistant contenant la requête, casse ignorée — avant la limite, avec les autres.
+            if let Some(query) = query
+                && !state_contient(&state, query, &redacteur)
+            {
                 continue;
             }
             let session_text: String = row
@@ -194,6 +209,24 @@ fn kind_text(kind: SessionKind) -> SessionResult<String> {
     }
 }
 
+/// Le state correspond-il au filtre `query` (0.14.0, `../http/routes.sdd`) ? Son titre — rendu
+/// affiché, masqué — ou le contenu d'un message d'utilisateur ou d'assistant le contient, casse
+/// ignorée. Ni les arguments d'outils, ni les résultats d'outils, ni le prompt système ne sont
+/// cherchés.
+fn state_contient(state: &SessionState, query: &str, redacteur: &Redactor) -> bool {
+    let aiguille = query.to_lowercase();
+    if state.display_title(redacteur).to_lowercase().contains(&aiguille) {
+        return true;
+    }
+    state.history().messages().iter().any(|message| {
+        matches!(
+            message,
+            Message::User { content, .. } | Message::Assistant { content, .. }
+                if content.to_lowercase().contains(&aiguille)
+        )
+    })
+}
+
 /// Texte de la colonne `class` de `miryad_lymaille_script_errors` en classe typée. L'audit
 /// (./audit.sdd) stocke ces textes ; `internal` est la classe de repli : une classe inconnue ou
 /// absente est rendue `Internal` — échec fermé, sans inventer de classe.
@@ -211,9 +244,9 @@ fn error_class(text: Option<&str>) -> ScriptErrorClass {
 
 impl SessionIndex for SeaSessionIndex {
     async fn list(&self, filter: &SessionFilter) -> SessionResult<Vec<SessionId>> {
-        // Issue #114 : `list` s'appuie sur `list_entries` sans filtre de contexte — les
-        // identifiants rendus sont inchangés (tri du plus récent au plus ancien).
-        self.list_entries(filter, None)
+        // Issue #114 : `list` s'appuie sur `list_entries` sans filtre de contexte ni de requête —
+        // les identifiants rendus sont inchangés (tri du plus récent au plus ancien).
+        self.list_entries(filter, None, None)
             .await
             .map(|entries| entries.into_iter().map(|entry| entry.id).collect())
     }
@@ -400,7 +433,7 @@ mod tests {
         insert_session_avec_contexte(&db, "alice", "s-new", "work", "2026-11-01T00:00:03Z", "G_home").await;
 
         let entries = index(&db, "alice")
-            .list_entries(&SessionFilter::new().with_limit(1), Some("H_project_a"))
+            .list_entries(&SessionFilter::new().with_limit(1), Some("H_project_a"), None)
             .await
             .expect("la liste filtrée réussit");
         assert_eq!(

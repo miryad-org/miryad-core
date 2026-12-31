@@ -969,8 +969,10 @@ impl SessionManager {
 
     /// Les conversations de `subject` avec leur résumé, leur contexte et leur date de dernière
     /// activité (`./manager.sdd`, amendement du 2026-12-13, issue #114) — le filtre `context`
-    /// (égalité exacte) s'applique **avant** la limite, avec les filtres d'agent et de revue.
-    /// [`list`](Self::list) (publique) est inchangée ; celle-ci est lue par `../http/routes.sdd`.
+    /// (égalité exacte) et le filtre `query` (0.14.0, `../http/routes.sdd` : titre ou message
+    /// d'utilisateur ou d'assistant contenant la requête, casse ignorée) s'appliquent **avant** la
+    /// limite, avec les filtres d'agent et de revue. [`list`](Self::list) (publique) est inchangée
+    /// ; celle-ci est lue par `../http/routes.sdd`.
     ///
     /// # Errors
     ///
@@ -980,6 +982,7 @@ impl SessionManager {
         subject: &str,
         filter: &SessionFilter,
         context: Option<&str>,
+        query: Option<&str>,
     ) -> Result<Vec<ListedConversation>, LymailleError> {
         self.principal(subject).await?;
         let stores = self.stores(subject);
@@ -987,7 +990,7 @@ impl SessionManager {
         let entries = stores
             .session_index()
             .own_only()
-            .list_entries(filter, context)
+            .list_entries(filter, context, query)
             .await
             .map_err(from_session)?;
         let mut conversations = Vec::new();
@@ -1010,6 +1013,15 @@ impl SessionManager {
     #[must_use]
     pub(crate) fn is_pinned(&self, id: &SessionId) -> bool {
         is_pinned_here(&self.inner, id)
+    }
+
+    /// La session `id` a-t-elle un tour actif **dans ce processus** ? (`POST
+    /// /conversations/delete` de ../http/routes.sdd, 0.14.0 : une session dont un tour est actif
+    /// n'est pas supprimée et figure dans `active`.) La porte des tours est la seule source ; la
+    /// visibilité de la session reste à la charge de l'appelant.
+    #[must_use]
+    pub(crate) fn turn_active(&self, id: &SessionId) -> bool {
+        self.inner.deps.gate.is_active(id)
     }
 
     /// Une avance de la délégation (`Must` (c) de ./manager.sdd, amendement du 2026-12-07) :

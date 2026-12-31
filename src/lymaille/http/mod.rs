@@ -56,8 +56,9 @@ const MAX_MESSAGE_BODY_BYTES: usize = 32 * 1024 * 1024;
 /// `S` est l'état de l'application, dont le `MiryadAuthState` est extrait pour l'extracteur
 /// `AuthPrincipal` et les lectures d'état persisté (même borne que `me_router`).
 ///
-/// Les quinze routes servies, sous `/api/v1/lymaille` et nulle part ailleurs :
-/// `POST /conversations` · `GET /conversations` · `POST /conversations/{id}/messages` ·
+/// Les seize routes servies, sous `/api/v1/lymaille` et nulle part ailleurs :
+/// `POST /conversations` · `GET /conversations` · `POST /conversations/delete` ·
+/// `POST /conversations/{id}/messages` ·
 /// `GET /conversations/{id}/events` · `GET /conversations/{id}/history` ·
 /// `POST /conversations/{id}/cancel` · `POST /conversations/{id}/resume` ·
 /// `DELETE /conversations/{id}` · `POST /toolsets/{name}/activate` ·
@@ -65,7 +66,9 @@ const MAX_MESSAGE_BODY_BYTES: usize = 32 * 1024 * 1024;
 /// `GET /memories/{id}` · `PUT /memories/{id}` · `DELETE /memories/{id}`. Aucun slash final
 /// n'est normalisé. Les cinq routes de mémoire servent la mémoire de l'utilisateur authentifié
 /// (`./memories.sdd`, amendement #146 et « Création et modification » du 2026-12-23) ; leur
-/// droit passe par le même `AuthPrincipal` et la même cloisonnement par `subject`.
+/// droit passe par le même `AuthPrincipal` et la même cloisonnement par `subject`. `POST
+/// /conversations/delete` (0.14.0, `./routes.sdd`) supprime des sessions — le `DELETE
+/// /conversations/{id}` reste une fermeture.
 pub fn conversations_router<S>(manager: SessionManager) -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
@@ -78,6 +81,9 @@ where
                 "/conversations",
                 post(routes::create_conversation).get(routes::list_conversations),
             )
+            // 0.14.0 (`./routes.sdd`) : la suppression par identifiants ou par ancienneté — le
+            // segment statique `delete` l'emporte sur le paramètre `{id}` de matchit.
+            .route("/conversations/delete", post(routes::delete_conversations))
             // Amendement 0.11.0 (images) : le corps de l'envoi de message porte sa propre borne
             // de 32 Mio (la couche posée ici prime sur la couche routeur de 64 Ko posée plus bas
             // — chaque `DefaultBodyLimitService` insère sa borne dans les extensions de la

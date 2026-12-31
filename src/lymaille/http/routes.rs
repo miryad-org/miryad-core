@@ -7,6 +7,9 @@ use axum::extract::Query;
 use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
 use axum::http::StatusCode;
+use sea_orm::ConnectionTrait as _;
+use sea_orm::sea_query::Alias;
+use sea_orm::sea_query::Expr;
 use serde::Deserialize;
 use serde::Serialize;
 use std::time::Duration;
@@ -49,12 +52,28 @@ use crate::lymaille::interactive::manager::SessionHandle;
 use crate::lymaille::interactive::manager::SessionManager;
 use crate::lymaille::reasoning::effective_default;
 use crate::lymaille::store::LymailleStores;
+use crate::lymaille::store::db_text;
+use crate::lymaille::store::purge::delete_sessions;
 use crate::rest::error::RestError;
 
 /// Plafond du texte d'un message (`Must` de `./routes.sdd`) : 32 Ko. Le corps total est borné
 /// plus haut par `DefaultBodyLimit` — 32 Mio sur cette seule route depuis l'amendement 0.11.0
 /// (images), 64 Ko ailleurs (`./mod.sdd`).
 const MAX_TEXT_BYTES: usize = 32 * 1024;
+
+/// Plafond du filtre `q` de la liste (`Must` de `./routes.sdd`, 0.14.0) : 256 caractères, au-delà
+/// un `422` à texte fixe.
+const MAX_QUERY_CHARS: usize = 256;
+
+/// Plafond des identifiants de `POST /conversations/delete` (`Must` de `./routes.sdd`, 0.14.0) :
+/// 500 au plus, au-delà un `422` à texte fixe.
+const MAX_DELETE_IDS: usize = 500;
+
+/// Table des sessions, nom complet (`../store/purge.sdd`, `../store/session_index.sdd`) — lue
+/// directement par le filtre « par ancienneté » de `POST /conversations/delete` : le `Purpose` de
+/// `./routes.sdd` autorise les routes à lire le store persisté via l'état d'authentification
+/// (précédent `history` et la garde `DELETE`).
+const SESSIONS_TABLE: &str = "miryad_lymaille_sessions";
 
 /// Traduction des erreurs `LymailleError` (`Must` de `./routes.sdd`) : textes fixes, jamais le
 /// contenu d'un message, d'un jeton, d'un prompt ni d'une URL. `UnknownSubject`/`Forbidden` →
@@ -171,14 +190,17 @@ pub(crate) struct ImageBody {
     data: String,
 }
 
-/// Filtre de liste `?agent=&kind=&limit=&context=` — tout est optionnel, le vide garde tout.
-/// `context` filtre par égalité exacte sur le contexte de la session (issue #114).
+/// Filtre de liste `?agent=&kind=&limit=&context=&q=` — tout est optionnel, le vide garde tout.
+/// `context` filtre par égalité exacte sur le contexte de la session (issue #114) ; `q` (0.14.0)
+/// restreint aux sessions dont le titre ou un message d'utilisateur ou d'assistant contient la
+/// requête, casse ignorée.
 #[derive(Deserialize)]
 pub(super) struct ListQuery {
     agent: Option<String>,
     kind: Option<String>,
     limit: Option<String>,
     context: Option<String>,
+    q: Option<String>,
 }
 
 /// Filtre `?scripts=` de l'historique (issue #144) : booléen, défaut `false` ; toute valeur
@@ -288,8 +310,21 @@ pub(super) async fn list_conversations(
             .map_err(|_cause| RestError::InvalidInput("invalid limit filter".to_owned()))?;
         filter = filter.with_limit(parsed);
     }
+    // Filtre `q` (0.14.0, `Must` de `./routes.sdd`) : au plus 256 caractères, `q` vide ne filtre
+    // pas — le filtre lui-même est appliqué par l'index, **avant** la limite.
+    let query_filter = query.q.as_deref().filter(|q| !q.is_empty());
+    if let Some(q) = query_filter
+        && q.chars().count() > MAX_QUERY_CHARS
+    {
+        return Err(RestError::InvalidInput("invalid q filter".to_owned()));
+    }
     let entries = manager
-        .list_entries(&principal.subject, &filter, query.context.as_deref())
+        .list_entries(
+            &principal.subject,
+            &filter,
+            query.context.as_deref(),
+            query_filter,
+        )
         .await
         .map_err(to_rest)?;
     Ok(Json(ListBody {
@@ -493,6 +528,138 @@ pub(super) async fn close_conversation(
     load_state(&auth.db, &principal.subject, &session).await?;
     manager.close(&principal.subject, &session).await;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Corps de `POST /conversations/delete` (`Must` de `./routes.sdd`, 0.14.0) : `ids` OU
+/// `older_than_days`, jamais les deux ni aucun ; `deny_unknown_fields` refuse tout champ inconnu.
+/// Le handler borne la liste à 500 identifiants et exige `older_than_days ≥ 1`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DeleteBody {
+    /// Identifiants de sessions à supprimer (500 au plus).
+    ids: Option<Vec<String>>,
+    /// Âge minimal en jours (≥ 1) des sessions à supprimer, sur `updated_at`.
+    older_than_days: Option<u64>,
+}
+
+/// Réponse de `POST /conversations/delete` (`Must` de `./routes.sdd`, 0.14.0).
+#[derive(Serialize)]
+pub(crate) struct DeleteReportBody {
+    /// Nombre de sessions supprimées — sous-sessions comprises (`PurgeReport::sessions` de
+    /// `../store/purge.sdd`).
+    deleted: u64,
+    /// Identifiants des sessions visées dont un tour est actif : non supprimées, rendues ici.
+    active: Vec<String>,
+}
+
+/// `POST /conversations/delete` (`Must` de `./routes.sdd`, 0.14.0) : suppression par identifiants
+/// ou par ancienneté, **par** [`delete_sessions`] du store — une session dont un tour est actif
+/// n'est pas supprimée et figure dans `active` ; par ancienneté, sur `updated_at`, seules les
+/// sessions de l'appelante. Une session supprimée est d'abord fermée dans le gestionnaire.
+/// `DELETE /conversations/{id}` reste une fermeture, sans rien effacer.
+pub(super) async fn delete_conversations(
+    State(auth): State<MiryadAuthState>,
+    principal: AuthPrincipal,
+    Extension(manager): Extension<SessionManager>,
+    body: Result<Json<DeleteBody>, JsonRejection>,
+) -> Result<Json<DeleteReportBody>, RestError> {
+    let body = json_body(body)?;
+    // `ids` OU `older_than_days`, jamais les deux ni aucun (`Must`, 0.14.0) : refus à texte fixe.
+    let cible: Vec<String> = match (body.ids, body.older_than_days) {
+        (Some(ids), None) => {
+            if ids.len() > MAX_DELETE_IDS {
+                return Err(RestError::InvalidInput("too many ids".to_owned()));
+            }
+            ids
+        }
+        (None, Some(jours)) => aged_session_ids(&auth.db, &principal.subject, jours).await?,
+        _ => return Err(RestError::InvalidInput("invalid delete body".to_owned())),
+    };
+    // Cloisonnement puis garde du tour actif : une session absente ou tenue par un autre est
+    // ignorée sans erreur — jamais distinguée d'une session inconnue ; une session au tour actif
+    // n'est ni fermée ni supprimée, elle figure dans `active`.
+    let mut active: Vec<String> = Vec::new();
+    let mut a_supprimer: Vec<String> = Vec::new();
+    for id in cible {
+        // Un identifiant vide ne peut pas être une session ; il est ignoré sans erreur, comme un
+        // identifiant inconnu (`../store/purge.sdd`).
+        let Some(session) = SessionId::new(&id) else {
+            continue;
+        };
+        if !session_est_a_soi(&auth.db, &principal.subject, &session).await? {
+            continue;
+        }
+        if manager.turn_active(&session) {
+            active.push(id);
+            continue;
+        }
+        // La session supprimée est d'abord fermée dans le gestionnaire (`Must`, 0.14.0).
+        manager.close(&principal.subject, &session).await;
+        a_supprimer.push(id);
+    }
+    let rapport = delete_sessions(&auth.db, &principal.subject, &a_supprimer)
+        .await
+        .map_err(to_rest)?;
+    Ok(Json(DeleteReportBody {
+        deleted: rapport.sessions,
+        active,
+    }))
+}
+
+/// La session `id` est-elle une session de `subject` ? Garde de visibilité de la suppression
+/// (`Must` de `./routes.sdd`, 0.14.0) : absente comme tenue par un autre rend `false` — la route
+/// ne distingue jamais « absent » et « d'un autre » (`Must not`).
+async fn session_est_a_soi(
+    db: &sea_orm::DatabaseConnection,
+    subject: &str,
+    id: &SessionId,
+) -> Result<bool, RestError> {
+    match load_state(db, subject, id).await {
+        Ok(_) => Ok(true),
+        Err(RestError::NotFound) => Ok(false),
+        Err(erreur) => Err(erreur),
+    }
+}
+
+/// Identifiants des sessions de `subject` dont `updated_at` précède `now - jours` (filtre « par
+/// ancienneté » de `POST /conversations/delete`, `Must` de `./routes.sdd`, 0.14.0) — même
+/// comparaison `updated_at < cutoff` que `purge_sessions` (`../store/purge.sdd`), portable SQLite
+/// et PostgreSQL. `jours < 1` ou hors de portée du calendrier : `422` à texte fixe — jamais une
+/// suppression généralisée par dépassement.
+async fn aged_session_ids(
+    db: &sea_orm::DatabaseConnection,
+    subject: &str,
+    jours: u64,
+) -> Result<Vec<String>, RestError> {
+    // `ExprTrait` en scope local seulement : importé au module, il heurterait les `max`/`min`
+    // natifs du fichier (ambiguïté avec les méthodes SQL du trait).
+    use sea_orm::sea_query::ExprTrait as _;
+    if jours < 1 {
+        return Err(RestError::InvalidInput("invalid older_than_days".to_owned()));
+    }
+    let jours_i64 = i64::try_from(jours)
+        .map_err(|_cause| RestError::InvalidInput("invalid older_than_days".to_owned()))?;
+    let duree = chrono::Duration::try_days(jours_i64)
+        .ok_or_else(|| RestError::InvalidInput("invalid older_than_days".to_owned()))?;
+    let cutoff = chrono::Utc::now()
+        .checked_sub_signed(duree)
+        .ok_or_else(|| RestError::InvalidInput("invalid older_than_days".to_owned()))?;
+    let select = sea_orm::sea_query::Query::select()
+        .column(Alias::new("session_id"))
+        .from(Alias::new(SESSIONS_TABLE))
+        .and_where(Expr::col(Alias::new("subject")).eq(subject))
+        .and_where(Expr::col(Alias::new("updated_at")).lt(cutoff))
+        .to_owned();
+    let rows = db
+        .query_all(&select)
+        .await
+        .map_err(|error| to_rest(LymailleError::Store(db_text(&error))))?;
+    rows.iter()
+        .map(|row| {
+            row.try_get("", "session_id")
+                .map_err(|error| to_rest(LymailleError::Store(db_text(&error))))
+        })
+        .collect()
 }
 
 /// `POST /toolsets/{name}/activate` : le propriétaire promeut son brouillon (`../interactive/

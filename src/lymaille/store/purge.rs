@@ -195,10 +195,7 @@ pub async fn purge_sessions(
 /// # Errors
 ///
 /// [`LymailleError::Store`] (`MRD-LYMAILLE-009`) : panne de la base, texte expurgé (règle 5 de
-/// `./mod.sdd`).
-// `./purge.sdd` 0.14.0 : consommateur `POST /conversations/delete` de `../http/routes.sdd`,
-// pas encore livré — aucun utilisateur hors tests jusqu'à cette route.
-#[allow(dead_code)]
+/// `./mod.sdd`). Consommateur : `POST /conversations/delete` de `../http/routes.sdd` (0.14.0).
 pub(crate) async fn delete_sessions(
     db: &DatabaseConnection,
     subject: &str,
