@@ -144,13 +144,22 @@ pub const DEFAULT_MAX_SECS: u64 = 480;
 /// laisse silencieusement sans effet les contextes déjà liés en base.
 pub const SUBAGENT_CONTEXT_TYPE: &str = "workflow_subagent";
 
-/// Itérations d'inférence permises à un tour de batch (`with_max_steps`) : `DEFAULT_BATCH_MAX_TURNS`.
-/// Un tour enchaîne plusieurs requêtes : chaque appel d'outil (`skill`, `session_context()` dans
-/// `rhai_pad`, soumission) est suivi d'une nouvelle requête du même tour. Ce budget ne borne donc que
-/// ces itérations ; `lymaille` 0.5.2 (`run_batch`, `run_turn_until`) termine le tour dès que le
-/// collecteur est conclu, sans requête de clôture. Avec `1`, le tour échouait dès le premier appel
-/// d'outil (amendement du 2026-12-02, (e)). Le nombre de tours d'un run reste borné par `max_turns`.
-const MAX_INFERENCES_PER_TURN: u32 = DEFAULT_BATCH_MAX_TURNS;
+/// Itérations d'inférence permises à un tour de batch (`with_max_steps`) : 200 — le défaut d'une
+/// session `lymaille`. Un tour enchaîne plusieurs requêtes : chaque appel d'outil (`skill`,
+/// `session_context()` dans `rhai_pad`, soumission) est suivi d'une nouvelle requête du même tour.
+/// Ce budget ne borne donc que ces itérations ; `lymaille` (`run_batch`, `run_turn_until`)
+/// termine le tour dès que le collecteur est conclu, sans requête de clôture. À
+/// `DEFAULT_BATCH_MAX_TURNS` (8, amendement du 2026-12-02 (e)), un sous-agent qui lit, exécute
+/// puis rend compte échouait en plein travail (amendement du 2026-12-31 (f), constaté sur
+/// vanyline : deux runs de validation arrêtés à la huitième réponse). Le nombre de tours d'un run
+/// reste borné par `max_turns`, et sa durée par `max_secs`.
+const MAX_INFERENCES_PER_TURN: u32 = 200;
+
+/// Plafond en secondes d'un run DÉLÉGUÉ depuis une conversation (`run_delegated`, amendement du
+/// 2026-12-31 (g)) : 3600 — le plafond par défaut des sous-agents de workflow — au lieu de
+/// [`DEFAULT_MAX_SECS`] (480) : une validation complète d'un dépôt ne tient pas en 8 minutes. Le
+/// défaut d'un step de workflow reste [`DEFAULT_MAX_SECS`].
+const DELEGATED_MAX_SECS: u64 = 3600;
 
 /// Nom de session déterministe d'un step : `"wf-"` suivi des 32 premiers hexadécimaux de
 /// `sha256(run_key + "\0" + step_id)` — 35 caractères. Un rejeu (la fermeture du `ctx.run`
@@ -807,7 +816,9 @@ impl SubagentStep {
             token,
             cancel,
             max_turns: DEFAULT_BATCH_MAX_TURNS,
-            max_secs: DEFAULT_MAX_SECS,
+            // Amendement du 2026-12-31 (g) : un run délégué est borné à 3600 s (le plafond par
+            // défaut des sous-agents de workflow), pas au défaut des steps de workflow.
+            max_secs: DELEGATED_MAX_SECS,
             collector: Some(collector),
         })
         .await
