@@ -670,6 +670,7 @@ impl SubagentStep {
             max_turns,
             max_secs,
             collector,
+            step_save,
         } = req;
 
         // ── 3 à 6. principal, définition, profil, provider, secret, client ──
@@ -744,6 +745,7 @@ impl SubagentStep {
             render_cap_chars: parts.render_cap_chars,
             skill,
             prompt,
+            step_save,
         })?;
 
         // ── 10. plafond max_secs + run batch ──
@@ -820,6 +822,9 @@ impl SubagentStep {
             // défaut des sous-agents de workflow), pas au défaut des steps de workflow.
             max_secs: DELEGATED_MAX_SECS,
             collector: Some(collector),
+            // 0.14.0 (`./subagent_step.sdd`) : la sous-conversation d'un run délégué se lit dans
+            // le magasin pendant qu'il travaille — sauvegarde à chaque étape (`lymaille` 0.11.0).
+            step_save: true,
         })
         .await
     }
@@ -1299,6 +1304,9 @@ struct RunnerParts<'a> {
     skill: Arc<::lymaille::SkillTool>,
     /// Prompt système rendu et masqué (`prompt_du_step`, amendement du 2026-12-03, (a)).
     prompt: String,
+    /// Sauvegarde à chaque étape (`TurnConfig::with_step_save`, 0.14.0) : vrai pour un run
+    /// délégué, faux pour le step de workflow.
+    step_save: bool,
 }
 
 /// Étape 9 : le `TurnRunner` du principal — le store de session est lié au `subject` du
@@ -1323,7 +1331,7 @@ fn build_runner(
         u64::try_from(DEFAULT_SUMMARY_PROMPT.chars().count()).unwrap_or(u64::MAX),
         u64::try_from(parts.render_cap_chars).unwrap_or(u64::MAX),
     );
-    let turn_config = TurnConfig::new(
+    let mut turn_config = TurnConfig::new(
         Arc::clone(parts.clock),
         redactor,
         Arc::clone(parts.sink),
@@ -1336,6 +1344,12 @@ fn build_runner(
     // montés — le tour le draine après les résultats d'une itération. Le pas n'a pas de port
     // d'images : le résultat dit alors que les images ne sont pas visibles.
     .with_image_collector(Arc::clone(parts.images));
+    if parts.step_save {
+        // 0.14.0 (`./subagent_step.sdd`) : un run délégué depuis une conversation offre la
+        // sauvegarde à chaque étape, pour que sa sous-conversation se lise dans le magasin
+        // pendant qu'il travaille. Le step de workflow ne change pas.
+        turn_config = turn_config.with_step_save();
+    }
     let segment = SegmentContext::new(
         parts.prompt,
         vec![rhai_pad_definition(), skill_definition()],
@@ -1580,6 +1594,11 @@ struct AgentRun {
     /// Collecteur de la requête de délégation ; `None` pour un step de workflow, qui en construit
     /// un depuis le schéma de sortie.
     collector: Option<Arc<ResultCollector>>,
+    /// Sauvegarde à chaque étape offerte au runner (`TurnConfig::with_step_save`, 0.14.0,
+    /// `./subagent_step.sdd`) : vrai pour un run **délégué** depuis une conversation, pour que sa
+    /// sous-conversation soit lisible dans le magasin pendant qu'il travaille ; faux pour le step
+    /// de workflow, dont le comportement ne change pas.
+    step_save: bool,
 }
 
 /// Requête d'un run délégué d'un sous-agent (amendement 2026-12-06, case 2/4, DSD
@@ -1658,6 +1677,9 @@ impl MiryadWorkflowStep for SubagentStep {
                 max_turns,
                 max_secs,
                 collector: None,
+                // 0.14.0 (`./subagent_step.sdd`) : le step de workflow ne change pas — pas de
+                // sauvegarde à chaque étape, seule la sauvegarde de fin de tour.
+                step_save: false,
             })
             .await?;
         outcome_to_result(&outcome)

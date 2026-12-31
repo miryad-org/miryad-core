@@ -28,7 +28,7 @@ use sea_orm::sea_query::ExprTrait as _;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 // ── fixtures ------------------------------------------------------------------------------
 
@@ -4248,6 +4248,181 @@ async fn l_annulation_de_la_requete_interrompt_un_run_delegue() {
     assert!(
         concluded.result().is_none(),
         "un run annulé n'a pas de résultat accepté"
+    );
+}
+
+// ── 0.14.0 : sauvegarde à chaque étape des sous-agents délégués ──────────────────────────────
+
+/// Fixture du `Scenario` « la sous-conversation se lit pendant le tour » (0.14.0) : répond à la
+/// première requête par un appel d'outil puis se bloque à la suivante — le run « travaille
+/// encore ». L'arrivée de la deuxième requête est le signal que la première itération est
+/// terminée : l'appel d'outil et son résultat sont dans l'état, et la sauvegarde d'étape (quand
+/// le runner est configuré avec `TurnConfig::with_step_save`) a été faite avant la requête
+/// suivante.
+struct PremierPuisBlocage {
+    /// Script du premier appel d'outil — exécuté par le pad, ne soumet jamais.
+    script: String,
+    /// La première requête a déjà reçu sa réponse.
+    deja: AtomicBool,
+    /// Canal qui signale l'arrivée de la deuxième requête (émis une seule fois).
+    arrivee: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+}
+
+impl PremierPuisBlocage {
+    /// La fixture et son signal d'arrivée : le récepteur se conclut quand la deuxième requête
+    /// arrive.
+    fn new(script: &str) -> (Arc<Self>, tokio::sync::oneshot::Receiver<()>) {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let fixture = Arc::new(Self {
+            script: script.to_owned(),
+            deja: AtomicBool::new(false),
+            arrivee: Mutex::new(Some(sender)),
+        });
+        (fixture, receiver)
+    }
+}
+
+impl DynInference for PremierPuisBlocage {
+    fn complete_dyn(
+        &self,
+        _request: InferenceRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<InferenceResponse, InferenceError>> + Send + '_>> {
+        if self.deja.swap(true, Ordering::SeqCst) {
+            // La première itération est terminée : l'appel d'outil et son résultat sont dans
+            // l'état, la sauvegarde d'étape a eu lieu avant cette requête.
+            if let Some(sender) = self
+                .arrivee
+                .lock()
+                .expect("le verrou du signal n'est pas empoisonné")
+                .take()
+            {
+                let _ = sender.send(());
+            }
+            // Le run « travaille encore » : seul l'annulation du tour l'interrompt (même forme
+            // que `HangInference`, du `Scenario` du plafond et de la case 4/4).
+            Box::pin(std::future::pending::<Result<InferenceResponse, InferenceError>>())
+        } else {
+            Box::pin(std::future::ready(Ok(pad_call(&self.script))))
+        }
+    }
+
+    fn stream_dyn<'a>(
+        &'a self,
+        request: InferenceRequest,
+        _fragments: &'a mut (dyn FnMut(&str) + Send + 'a),
+    ) -> Pin<Box<dyn Future<Output = Result<InferenceResponse, InferenceError>> + Send + 'a>> {
+        self.complete_dyn(request)
+    }
+
+    fn stream_events_dyn<'a>(
+        &'a self,
+        request: InferenceRequest,
+        _fragments: &'a mut (dyn FnMut(InferenceFragment) + Send + 'a),
+    ) -> Pin<Box<dyn Future<Output = Result<InferenceResponse, InferenceError>> + Send + 'a>> {
+        self.complete_dyn(request)
+    }
+}
+
+/// Fabrique de la fixture : le même provider à chaque run du step (même forme que `ScriptFactory`).
+struct FabriquePremierPuisBlocage(Arc<PremierPuisBlocage>);
+
+impl InferenceFactory for FabriquePremierPuisBlocage {
+    fn make(&self, _address: String, _api_key: Option<String>) -> Arc<dyn DynInference> {
+        let provider: Arc<dyn DynInference> = self.0.clone();
+        provider
+    }
+}
+
+/// `Scenario` « la sous-conversation se lit pendant le tour » (0.14.0) : le sous-agent délégué a
+/// exécuté un premier appel d'outil et travaille encore — l'historique de sa session, relu dans
+/// le magasin **pendant** le tour, porte déjà la tâche et cet appel avec son résultat : le runner
+/// est configuré avec `TurnConfig::with_step_save` (`lymaille` 0.11.0). Le step de workflow ne
+/// change pas : la sauvegarde d'étape est une entrée propre à `AgentRun`, fausse pour lui.
+#[tokio::test(flavor = "multi_thread")]
+async fn la_sous_conversation_se_lit_pendant_le_tour() {
+    let db = test_db().await;
+    user(&db, "alice", false).await;
+    user(&db, "root", true).await;
+    wire_catalog(&db).await;
+    put_catalog_agent(&db, &sub_agent("G_sub", "tu rends un verdict")).await;
+    // La première requête reçoit un appel d'outil qui ne soumet jamais ; la suivante se bloque :
+    // le run « travaille encore » quand le magasin est relu.
+    let (fournisseur, signal) =
+        PremierPuisBlocage::new("memory_session::create(\"notes\", \"titre\", \"corps-session\")");
+    let step = step_with(
+        db.clone(),
+        Arc::new(FabriquePremierPuisBlocage(Arc::clone(&fournisseur))),
+    );
+    let collector = Arc::new(
+        ResultCollector::new("G_sub", &verdict_schema(), DEFAULT_CORRECTIONS)
+            .expect("le schéma de test se compile"),
+    );
+    let session_id = SessionId::new("delegue-lit").expect("un identifiant non vide est valide");
+    let cancel = CancelHandle::new();
+    let cancel_observation = cancel.clone();
+    let db_observation = db.clone();
+    let session_observation = session_id.clone();
+    let observation = async move {
+        // L'arrivée de la deuxième requête prouve que la première itération est terminée :
+        // l'appel d'outil et son résultat sont dans l'état, la sauvegarde d'étape a eu lieu avant.
+        tokio::time::timeout(Duration::from_secs(30), signal)
+            .await
+            .expect("la deuxième requête d'inférence arrive")
+            .expect("le signal d'arrivée est envoyé");
+        // Le run travaille encore : le magasin est relu pendant le tour.
+        let lue = LymailleStores::new(db_observation, "alice")
+            .sessions()
+            .load(&session_observation)
+            .await
+            .expect("la session se lit");
+        let sauvee =
+            lue.expect("la session est lisible dans le magasin pendant le tour (sauvegarde à chaque étape)");
+        let messages = sauvee.history().messages();
+        assert!(
+            messages.iter().any(|message| matches!(
+                message,
+                Message::User { content, .. } if content.contains("TACHE-LUE-PENDANT-LE-TOUR")
+            )),
+            "l'historique porte la tâche : {messages:?}"
+        );
+        assert!(
+            messages.iter().any(|message| matches!(
+                message,
+                Message::Assistant { tool_calls, .. }
+                    if tool_calls.iter().any(|call| call.name() == RHAI_PAD_TOOL)
+            )),
+            "l'historique porte le premier appel d'outil : {messages:?}"
+        );
+        assert!(
+            messages.iter().any(|message| matches!(
+                message,
+                Message::ToolResult { tool, .. } if tool == RHAI_PAD_TOOL
+            )),
+            "l'historique porte le résultat de l'appel : {messages:?}"
+        );
+        // L'observation est faite : le run est annulé pour qu'il puisse se mener à son terme.
+        cancel_observation.cancel();
+    };
+    let req = DelegatedRun {
+        agent: "G_sub".to_owned(),
+        task: "TACHE-LUE-PENDANT-LE-TOUR".to_owned(),
+        subject: "alice".to_owned(),
+        session_id: session_id.clone(),
+        parent: SessionId::new("session-parente").expect("un identifiant non vide est valide"),
+        context: Some(
+            ToolsetContext::new("session_deleguee".to_owned(), ContextLevel::Session)
+                .expect("le contexte de test se construit"),
+        ),
+        token: None,
+        cancel,
+        collector,
+    };
+    let outcome = tokio::join!(step.run_delegated(req), observation)
+        .0
+        .expect("le run délégué se mène à son terme");
+    assert!(
+        matches!(outcome.status(), SubagentStatus::Cancelled),
+        "le run annulé après l'observation se mène à son terme : {outcome:?}"
     );
 }
 
