@@ -214,12 +214,35 @@ pub trait LymailleHost: Send + Sync {
     ) -> Result<Vec<(String, String)>, HostError> {
         Ok(vec![])
     }
+
+    /// Rend les **instructions de projet** que l'hôte donne à la session du sujet `subject` sur
+    /// le contexte `context` (0.14.0, vanyline `app/sessions#FR-16`, ./host.sdd) : un texte joint
+    /// au prompt système de la session, jamais interprété comme gabarit par la crate. Relu à
+    /// chaque assemblage de tour, jamais mis en cache ni persisté. Défaut : `Ok(None)` — aucune
+    /// instruction, prompt inchangé (les hôtes existants compilent sans changement).
+    ///
+    /// # Errors
+    ///
+    /// `HostError` si la résolution d'hôte échoue — erreur sans contenu, cf.
+    /// [`LymailleHost::resolve_mcp`]. Le consommateur (./interactive/assemble.sdd) en fait un
+    /// **échec du tour**, comme pour [`LymailleHost::context_toolsets`] — jamais un échec ouvert
+    /// ni un silence ; la crate ne propage ni ne trace le contenu de l'erreur.
+    async fn session_instructions(
+        &self,
+        _subject: &str,
+        _context: &str,
+    ) -> Result<Option<String>, HostError> {
+        Ok(None)
+    }
 }
 
-/// Requête de [`LymailleHost::resolve_mcp`] : l'identifiant du contexte de la session et le rôle
-/// MCP demandé par un toolset accordé.
+/// Requête de [`LymailleHost::resolve_mcp`] : l'identifiant de la session qui assemble, celui du
+/// contexte de cette session et le rôle MCP demandé par un toolset accordé (0.14.0,
+/// ./host.sdd — l'hôte peut ainsi rattacher sa décision à une session).
 #[derive(Clone, Copy, Debug)]
 pub struct McpRequest<'a> {
+    /// Identifiant de la session qui assemble (`SessionId`, ./interactive/assemble.sdd).
+    pub session: &'a str,
     /// Identifiant du contexte de la session.
     pub context: &'a str,
     /// Rôle MCP demandé par un toolset accordé.
@@ -316,6 +339,7 @@ mod tests {
 
         let host: SharedHost = std::sync::Arc::new(EmptyHost);
         let request = McpRequest {
+            session: "s-host",
             context: "G_prod",
             role: "fetch",
         };
@@ -356,6 +380,7 @@ mod tests {
             .expect("le défaut de default_profile ne peut pas échouer");
         assert!(rendu.is_none(), "attendu None, obtenu : {rendu:?}");
         let request = McpRequest {
+            session: "s-host",
             context: "G_prod",
             role: "fetch",
         };
@@ -495,6 +520,7 @@ mod tests {
         let _garde = crate::test_trace::set_default(subscriber);
 
         let request = McpRequest {
+            session: "s-host",
             context: "G_prod",
             role: "fetch",
         };
@@ -698,6 +724,26 @@ mod tests {
         assert!(
             rendu.is_none(),
             "aucun niveau partagé par défaut, obtenu : {rendu:?}"
+        );
+    }
+
+    /// `Must` de la tâche « 0.14.0 » de ./host.sdd : `session_instructions` a un défaut neutre —
+    /// `Ok(None)`, aucune instruction, prompt inchangé. Les hôtes existants (qui n'implémentent
+    /// pas la méthode) compilent sans changement et gardent leur comportement.
+    #[tokio::test]
+    async fn un_hote_vide_ne_donne_aucune_instruction_de_session() {
+        struct EmptyHost;
+        #[async_trait]
+        impl LymailleHost for EmptyHost {}
+
+        let host: SharedHost = std::sync::Arc::new(EmptyHost);
+        let rendu = host
+            .session_instructions("sub-test", "G_projet")
+            .await
+            .expect("le défaut de session_instructions ne peut pas échouer");
+        assert!(
+            rendu.is_none(),
+            "aucune instruction par défaut, obtenu : {rendu:?}"
         );
     }
 

@@ -22,9 +22,22 @@ Connecteurs fournis par `miryad-connectors` 0.1 : System One, Prometheus, Loki e
   `systemone::error` sont supprimés.
 - **`lymaille`** 0.11.0 (tant qu'il n'est pas publiée, la dépendance porte aussi `path = "../lymaille"` et `path = "../miryad-connectors"`, retiré avant
   toute publication).
+- **`McpRequest`** (hôte applicatif, `LymailleHost`) gagne le champ `session` — l'identifiant de la session qui assemble ;
+  toute construction littérale du type est à compléter. Les fonctions qui portaient le contexte et le rôle prennent la
+  session entre l'appelant et le contexte : `mcp_access::resolve_role`, `mcp_access::forward_token` et
+  `SeaHostMcpAuth::new` ont un paramètre `session` de plus ; `LymailleHost::resolve_mcp` et `forward_token` reçoivent un
+  `McpRequest` déjà porteur.
 
 ### Ajouts
 
+- **Instructions de l'hôte** : `LymailleHost::session_instructions(sujet, contexte)` rend le texte que l'application hôte
+  donne à la session ; il rejoint le prompt système après le gabarit de la définition, sous le titre
+  `## Instructions du projet`, masqué par le redactor de la session et borné à 32 Kio (coupe sur une frontière de
+  caractère, marquée), jamais interprété comme gabarit. Défaut `None` : les hôtes existants compilent sans changement et
+  leur prompt est inchangé. Une panne de l'hôte fait échouer le tour, avec un message fixe.
+- **Session d'un rôle MCP** : chaque requête posée à l'hôte (`resolve_mcp`, `forward_token`) porte l'identifiant de la
+  session qui assemble. La décision est relue à chaque assemblage de tour : un rôle pourvu en cours de session est
+  utilisable au tour suivant, sans rouvrir la session.
 - **Conversations** : `GET /conversations?q=<requête>` restreint la liste aux sessions dont le titre ou un message d'utilisateur ou d'assistant contient la requête — casse ignorée, appliquée avec les autres filtres avant la limite ; 256 caractères au plus, `q` vide ne filtre pas.
 - **Conversations** : `POST /conversations/delete` supprime une sélection (`{ "ids": [..] }`, 500 identifiants au plus) ou par âge (`{ "older_than_days": n }`, `n ≥ 1`) — sous-sessions comprises ; la réponse rend le nombre supprimé et les identifiants des sessions dont un tour est actif, qui ne sont pas supprimées.
 - **Sous-agents délégués** : un run délégué depuis une conversation dispose de 200 inférences par tour (8 auparavant) et d'une heure — 3600 s (8 minutes auparavant) ; le défaut d'un step de workflow reste inchangé.

@@ -913,8 +913,18 @@ async fn assemble_with(
     // Garde : l'outil passe toujours par `skill_tool_de_session`, seul porteur du redactor de session
     // (clé du provider, jeton) ; le test `le_skill_masque_la_cle_du_provider` n'observe que ce chemin.
     // Amendement du 2026-12-03 (a) : prompt rendu puis masqué, avant que `skills` ne parte dans l'outil.
-    let prompt = prompt_de_session(&resolved, &scope, &skills, state.created_at(), token.as_ref())
-        .map_err(|error| au_pas(AssembleStep::AgentUnavailable, error))?;
+    // 0.14.0 (`./assemble.sdd`) : les instructions que l'hôte donne au projet rejoignent ce prompt ;
+    // une panne de l'hôte fait échouer le tour, comme `context_toolsets`.
+    let instructions = instructions_hote(deps, caller, &scope).await?;
+    let prompt = prompt_de_session(
+        &resolved,
+        &scope,
+        &skills,
+        state.created_at(),
+        token.as_ref(),
+        instructions.as_deref(),
+    )
+    .map_err(|error| au_pas(AssembleStep::AgentUnavailable, error))?;
     let skill_tool = skill_tool_de_session(deps, skills, &resolved, &state, &limits, token.as_ref())?;
     // Tâche du 2026-12-24 (`assemble.sdd`) : l'outil `rhai_prod_inspect` de la session `Config` est
     // construit ici — tant que `resolved` est intact (`resolved.client` et `resolved.profile` ne
@@ -930,6 +940,7 @@ async fn assemble_with(
             token.as_ref(),
             capabilities,
             &inspection_slot,
+            session,
         )?)
     } else {
         None
@@ -1172,6 +1183,12 @@ fn empty_context() -> Result<ToolsetContext, LymailleError> {
 /// Message fixe d'une panne de l'hôte sur `context_toolsets` (issue #116) : [`HostError`] ne porte
 /// aucun contenu, la crate rend sa propre phrase — jamais le nom du contexte ni l'appelant.
 const HOST_TOOLSETS_FAILED: &str = "host context toolsets failed";
+
+/// Message fixe d'une panne de l'hôte sur `session_instructions` (0.14.0, `./assemble.sdd`) :
+/// [`HostError`](crate::lymaille::host::HostError) ne porte aucun contenu, la crate rend sa propre
+/// phrase — jamais le sujet, le contexte ni un texte venu de l'hôte. Comme
+/// [`HOST_TOOLSETS_FAILED`], elle fait échouer le tour.
+const HOST_INSTRUCTIONS_FAILED: &str = "host session instructions failed";
 
 /// Message fixe d'une panne de l'hôte sur la délégation (amendement 0.11.0, `./assemble.sdd`) :
 /// [`HostError`] ne porte aucun contenu, la crate rend sa propre phrase — jamais le nom du
@@ -1417,6 +1434,9 @@ async fn mount_mcp_roles(
         secrets: &deps.secrets,
         host: deps.host.as_ref(),
         mcp: deps.mcp.as_ref(),
+        // 0.14.0 (`../host.sdd`) : chaque `McpRequest` posée à l'hôte porte la session qui
+        // assemble — un rôle pourvu en cours de session est utilisable au tour suivant.
+        session: session.as_str(),
     };
     let mcp_redactor = Arc::new(configured_redactor(resolved.api_key.as_ref(), token));
     for role in scope.required.iter().chain(scope.optional.iter()) {
@@ -1804,6 +1824,9 @@ struct InspectionHostSession {
     mcp: Arc<dyn McpConnectorFactory>,
     slot: Arc<InspectionSlot>,
     contexts: SeaContextStore,
+    /// Identifiant de la session `Config` qui inspecte (0.14.0, `../host.sdd`) : il identifie
+    /// chaque `McpRequest` posée à l'hôte pour la cible, jamais une trace.
+    session: String,
 }
 
 impl InspectionHostSession {
@@ -1822,6 +1845,7 @@ impl InspectionHostSession {
             self.host.as_deref(),
             &self.db,
             &self.caller,
+            &self.session,
             context,
             role,
             Some(server),
@@ -1856,6 +1880,7 @@ impl InspectionHostSession {
                     Arc::clone(host),
                     Identity::new(self.db.clone()),
                     self.caller.subject.clone(),
+                    self.session.clone(),
                     context.to_owned(),
                     role.to_owned(),
                 ));
@@ -1871,7 +1896,15 @@ impl InspectionHostSession {
                 // Pas de jeton interactif pour l'inspection : un `forward` rely sur le jeton de
                 // l'hôte, les autres modes ne consultent aucun fournisseur.
                 let token = if forward {
-                    forward_token(self.host.as_deref(), &self.caller, context, role, None).await
+                    forward_token(
+                        self.host.as_deref(),
+                        &self.caller,
+                        &self.session,
+                        context,
+                        role,
+                        None,
+                    )
+                    .await
                 } else {
                     None
                 };
@@ -2044,6 +2077,7 @@ fn outil_inspection_de_session(
     token: Option<&Zeroizing<String>>,
     capabilities: Capabilities,
     inspection_slot: &Arc<InspectionSlot>,
+    session: &SessionId,
 ) -> Result<Arc<dyn NativeTool>, AssembleError> {
     let base = ScratchpadEngine::builder(ScratchpadLimits::new(), Presentation::new())
         .build()
@@ -2062,6 +2096,7 @@ fn outil_inspection_de_session(
         mcp: Arc::clone(&deps.mcp),
         slot: Arc::clone(inspection_slot),
         contexts: resolved.stores.contexts(),
+        session: session.as_str().to_owned(),
     };
     let inspection: Arc<dyn NativeTool> = Arc::new(InspectTool::new(
         ConfigStores::new(
@@ -2093,12 +2128,16 @@ fn resolve_context(scope: &Scope) -> Result<ResolvedContext, LymailleError> {
 
 /// Prompt système de la session (amendement du 2026-12-03, point (a)) : la métadonnée est celle de l'outil `skill`
 /// (`session_meta`, sur le début de session connu), le contexte celui de la portée, puis le rendu est masqué.
+/// `instructions` : les instructions de projet que l'hôte a rendues pour ce tour (0.14.0,
+/// [`LymailleHost::session_instructions`](crate::lymaille::host::LymailleHost::session_instructions),
+/// `../host.sdd`) — `None` laisse le prompt au gabarit seul.
 fn prompt_de_session(
     resolved: &Resolved,
     scope: &Scope,
     skills: &SessionSkills,
     started_at: Timestamp,
     token: Option<&Zeroizing<String>>,
+    instructions: Option<&str>,
 ) -> Result<String, LymailleError> {
     let context = resolve_context(scope)?;
     let meta = skills.session_meta(resolved.definition.id(), started_at)?;
@@ -2108,22 +2147,93 @@ fn prompt_de_session(
         &context,
         &meta,
         &configured_redactor(resolved.api_key.as_ref(), token),
+        instructions,
     )
+}
+
+/// Titre fixe sous lequel les instructions de l'hôte rejoignent le prompt système (0.14.0,
+/// `./assemble.sdd`) : jamais interprété comme gabarit, jamais traduit.
+const TITRE_INSTRUCTIONS_HOTE: &str = "## Instructions du projet";
+
+/// Plafond, en **octets**, des instructions de l'hôte (`Must` 0.14.0) : au-delà, le texte est coupé
+/// sur une frontière de caractère et la coupe est marquée ([`INSTRUCTIONS_COUPES`]).
+const INSTRUCTIONS_MAX_OCTETS: usize = 32 * 1024;
+
+/// Marque posée après des instructions de l'hôte tronquées — jamais sur un texte complet.
+const INSTRUCTIONS_COUPES: &str = " [... truncated]";
+
+/// Borne les instructions de l'hôte à [`INSTRUCTIONS_MAX_OCTETS`] octets : coupe sur une frontière
+/// de caractère (jamais au milieu d'un caractère multioctet), marque de coupe ajoutée. Un texte
+/// déjà dans le plafond repart tel quel.
+fn borner_instructions(texte: &str) -> String {
+    if texte.len() <= INSTRUCTIONS_MAX_OCTETS {
+        return texte.to_owned();
+    }
+    // Le marqueur tient dans le plafond : la soustraction ne sature jamais (32 Kio ≫ la marque).
+    let budget = INSTRUCTIONS_MAX_OCTETS.saturating_sub(INSTRUCTIONS_COUPES.len());
+    // Marche arrière jusqu'à une frontière de caractère : `budget` peut tomber au milieu d'un
+    // caractère multioctet. L'index 0 est toujours une frontière, la boucle termine.
+    let mut fin = budget;
+    while !texte.is_char_boundary(fin) {
+        fin = fin.saturating_sub(1);
+    }
+    format!("{}{INSTRUCTIONS_COUPES}", texte.get(..fin).unwrap_or_default())
+}
+
+/// Instructions de projet que l'hôte donne à la session (0.14.0, `./assemble.sdd`) : `deps.host`
+/// présent → [`LymailleHost::session_instructions`](crate::lymaille::host::LymailleHost::session_instructions)
+/// pour le sujet de l'appelant et le nom du contexte lié ; hôte absent → `None`. Un texte vide ou
+/// blanc vaut aucune instruction — le prompt reste celui du gabarit.
+///
+/// # Errors
+///
+/// [`LymailleError::Store`] (message fixe [`HOST_INSTRUCTIONS_FAILED`]) sur une panne de l'hôte —
+/// comme [`HOST_TOOLSETS_FAILED`], le tour échoue : jamais un échec ouvert ni un silence, et jamais
+/// le texte de l'hôte.
+async fn instructions_hote(
+    deps: &AssembleDeps,
+    caller: &CallerPrincipal,
+    scope: &Scope,
+) -> Result<Option<String>, LymailleError> {
+    let Some(host) = deps.host.as_ref() else {
+        return Ok(None);
+    };
+    match host
+        .session_instructions(&caller.subject, &scope.context_name)
+        .await
+    {
+        Ok(Some(texte)) if !texte.trim().is_empty() => Ok(Some(texte)),
+        Ok(_) => Ok(None),
+        Err(_panne) => Err(LymailleError::Store(HOST_INSTRUCTIONS_FAILED.to_owned())),
+    }
 }
 
 /// Prompt système d'une session (amendement du 2026-12-03, point (a)) : le gabarit de la définition rendu avec le
 /// contexte résolu et la métadonnée de session, puis masqué par le redactor de la session. Un échec du rendu donne le
 /// texte fixe `system prompt template invalid` ; le message de `lymaille` (qui peut citer des lignes du gabarit) ne part
 /// qu'en trace serveur, avec l'identifiant de l'agent.
+///
+/// `instructions` (0.14.0, `./assemble.sdd`) : le texte que l'hôte donne au projet, ajouté **après**
+/// le gabarit sous [`TITRE_INSTRUCTIONS_HOTE`], masqué par le même `redactor` et borné à
+/// [`INSTRUCTIONS_MAX_OCTETS`]. Il n'est jamais passé au rendu de gabarit : `{{…}}` qu'il contient
+/// partent tels quels.
 fn prompt_systeme(
     agent_id: &str,
     gabarit: &str,
     context: &ResolvedContext,
     meta: &::lymaille::SessionMeta,
     redactor: &::lymaille::Redactor,
+    instructions: Option<&str>,
 ) -> Result<String, LymailleError> {
     match ::lymaille::render_prompt(gabarit, context, meta) {
-        Ok(rendu) => Ok(redactor.redact(&rendu)),
+        Ok(rendu) => Ok(match instructions {
+            Some(texte) => format!(
+                "{}\n\n{TITRE_INSTRUCTIONS_HOTE}\n{}",
+                redactor.redact(&rendu),
+                borner_instructions(&redactor.redact(texte))
+            ),
+            None => redactor.redact(&rendu),
+        }),
         Err(error) => {
             tracing::warn!(agent = agent_id, error = %error, "system prompt template invalid");
             Err(LymailleError::InvalidDefinition(

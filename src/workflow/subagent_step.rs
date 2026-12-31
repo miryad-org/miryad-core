@@ -1021,6 +1021,8 @@ async fn mount_context_roles(
         secrets: &step.deps.secrets,
         host: step.deps.host.as_ref(),
         mcp: step.mcp.as_ref(),
+        // 0.14.0 (`../host.sdd`) : la session du run délégué identifie chaque `McpRequest`.
+        session: host.session_id.as_str(),
     };
     let mut mounted = Vec::new();
     let redactor = Arc::new(mcp_redactor(resolved.api_key.as_ref()));

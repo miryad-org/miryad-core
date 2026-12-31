@@ -276,6 +276,9 @@ pub(crate) struct MountDeps<'a> {
     pub(crate) host: Option<&'a SharedHost>,
     /// Couture des connecteurs : [`RmcpConnectorFactory`] en production, espion en test.
     pub(crate) mcp: &'a dyn McpConnectorFactory,
+    /// Identifiant de la session qui assemble (0.14.0, `../host.sdd`) : il identifie chaque
+    /// [`McpRequest`](super::host::McpRequest) posée à l'hôte, jamais une trace.
+    pub(crate) session: &'a str,
 }
 
 /// Connecteur du rôle selon sa liaison (étapes 2 et 3 de `mount_role`), et le drapeau « le
@@ -306,6 +309,7 @@ async fn connector_for(
                 Arc::clone(host),
                 Identity::new(deps.db.clone()),
                 caller.subject.clone(),
+                deps.session.to_owned(),
                 context.to_owned(),
                 role.to_owned(),
             ));
@@ -327,6 +331,7 @@ async fn connector_for(
                 forward_token(
                     deps.host.map(|host| &**host),
                     caller,
+                    deps.session,
                     context,
                     role,
                     interactive_token,
@@ -400,6 +405,7 @@ pub(crate) async fn mount_role_watched(
         deps.host.map(|host| &**host),
         deps.db,
         caller,
+        deps.session,
         context,
         role,
         bound_server,
@@ -742,6 +748,7 @@ mod tests {
             secrets: &secrets,
             host: Some(&shared),
             mcp: &spy,
+            session: "s-mount",
         };
 
         let module = mount_role(&deps, &alice, "G_prod", "sandbox", None, None, &[], env())
@@ -783,6 +790,7 @@ mod tests {
             secrets: &secrets,
             host: Some(&shared),
             mcp: &spy,
+            session: "s-mount",
         };
 
         let erreur = echec_de(mount_role(&deps, &bob, "G_prod", "sandbox", None, None, &[], env()).await);
@@ -809,6 +817,7 @@ mod tests {
             secrets: &secrets,
             host: None,
             mcp: &spy,
+            session: "s-mount",
         };
 
         let _module = mount_role(&deps, &alice, "G_prod", "stat", Some("stat"), None, &[], env())
@@ -835,6 +844,7 @@ mod tests {
             secrets: &secrets,
             host: None,
             mcp: &spy,
+            session: "s-mount",
         };
 
         let _module = mount_role(&deps, &alice, "G_prod", "nu", Some("nu"), None, &[], env())
@@ -860,6 +870,7 @@ mod tests {
             secrets: &secrets,
             host: None,
             mcp: &spy,
+            session: "s-mount",
         };
 
         let refus = echec_de(monter(&deps, &alice, "fwd", "fwd", None).await);
@@ -896,6 +907,7 @@ mod tests {
             secrets: &secrets,
             host: Some(&avec_jeton),
             mcp: &spy,
+            session: "s-mount",
         };
         let _fwd = monter(&deps_hote, &alice, "fwd", "fwd", None)
             .await
@@ -925,6 +937,7 @@ mod tests {
                 secrets: &secrets,
                 host: Some(&hote),
                 mcp: &spy,
+                session: "s-mount",
             };
             let refus = echec_de(monter(&deps_sans, &alice, "fwd", "fwd", None).await);
             assert!(
@@ -960,6 +973,7 @@ mod tests {
             secrets: &secrets,
             host: Some(&shared),
             mcp: &spy,
+            session: "s-mount",
         };
 
         let erreur = echec_de(mount_role(&deps, &alice, "G_prod", "sandbox", None, None, &[], env()).await);
@@ -984,6 +998,7 @@ mod tests {
             secrets: &secrets,
             host: None,
             mcp: &spy,
+            session: "s-mount",
         };
         let liaison = RoleBinding::Host(grant("https://sbx/mcp", "jeton", None));
 
@@ -1014,6 +1029,7 @@ mod tests {
             secrets: &secrets,
             host: Some(&shared),
             mcp: &spy,
+            session: "s-mount",
         };
         let taken = ["resources", "todo"];
 
@@ -1056,6 +1072,7 @@ mod tests {
             secrets: &secrets,
             host: Some(&shared),
             mcp: &spy,
+            session: "s-mount",
         };
 
         let monte = mount_role_watched(&deps, &alice, "G_prod", "sandbox", None, None, &[], env())
@@ -1111,6 +1128,7 @@ mod tests {
             secrets: &secrets,
             host: Some(&shared),
             mcp: &spy,
+            session: "s-mount",
         };
 
         // Collision de nom : la garde répond avant toute résolution — l'hôte n'est pas consulté
@@ -1170,12 +1188,14 @@ mod tests {
             secrets: &secrets,
             host: Some(&shared),
             mcp: &spy,
+            session: "s-mount",
         };
 
         let binding = resolve_role(
             deps.host.map(|host| &**host),
             deps.db,
             &alice,
+            "s-mount",
             "G_prod",
             "sandbox",
             None,
@@ -1220,6 +1240,7 @@ mod tests {
             secrets: &secrets,
             host: Some(&shared),
             mcp: &spy,
+            session: "s-mount",
         };
 
         let monte = mount_role_watched(&deps, &alice, "G_prod", "sandbox", None, None, &[], env())
@@ -1274,6 +1295,7 @@ mod tests {
             secrets: &secrets,
             host: None,
             mcp: &spy,
+            session: "s-mount",
         };
 
         // `forward` avec le jeton interactif : le module est accordé, mais aucune source — le
@@ -1328,6 +1350,7 @@ mod tests {
             secrets: &secrets,
             host: Some(&avec_jeton),
             mcp: &spy,
+            session: "s-mount",
         };
         let monte_hote = mount_role_watched(
             &deps_hote,
