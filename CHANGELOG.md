@@ -3,6 +3,26 @@
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/). L'API reste
 instable avant `1.0` : un changement de version mineure peut être cassant.
 
+## [0.14.0] — 2026-12-31
+
+Connecteurs fournis par `miryad-connectors` 0.1 : System One, Prometheus, Loki et flux ne passent plus par `vynil-core`.
+
+### Ruptures
+
+- **`QueryClient`** et les connecteurs `prometheus`, `loki`, `feeds` viennent de `miryad-connectors` 0.1 et non plus de
+  `vynil-core`, qui passe en 0.11. Les noms de features `prometheus`, `loki`, `lymaille-feeds` ne changent pas ; en
+  revanche le type reçu par l'hôte change de crate : `RhaiStep::with_prometheus`, `RhaiStep::with_loki`,
+  `UpstreamModules::with_prometheus` et `UpstreamModules::with_loki` prennent un
+  `miryad_connectors::query_client::QueryClient` au lieu du `vynil_core::query_client::QueryClient`. L'identité client
+  globale se pose toujours avant toute requête réelle — `miryad_connectors::set_client_name` est la même fonction que
+  `vynil_core::set_client_name` (ré-export).
+- **`systemone`** : le module devient le ré-export de `miryad_connectors::systemone`. Les chemins
+  `miryad_core::systemone::{SystemOneClient, SystemOneConfig, SystemOneRequest, SystemOneResponse, SystemOneError}`
+  ne changent pas, mais les types sont ceux de `miryad-connectors` ; les modules `systemone::client` et
+  `systemone::error` sont supprimés.
+- **`lymaille`** 0.11.0 (tant qu'il n'est pas publiée, la dépendance porte aussi `path = "../lymaille"`, retiré avant
+  toute publication).
+
 ## [0.13.0] — 2026-12-30
 
 Session renouvelée sans rechargement, sous-agents visibles, images des outils, préfixes d'embedding.

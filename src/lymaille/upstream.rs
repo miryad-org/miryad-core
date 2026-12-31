@@ -1,23 +1,24 @@
-//! Modules amont de `vynil-core` relayés par `lymaille` (`src/lymaille/upstream.sdd`).
+//! Modules amont relayés par `lymaille` (`src/lymaille/upstream.sdd`) : `miryad-connectors`
+//! depuis 0.14.0 pour `prometheus` et `loki`, `vynil-core` pour `diag`.
 //!
 //! `lymaille` expose sous feature quatre modules qui ne sont pas des `HostModule` : `prometheus`
-//! et `loki` (connecteurs de lecture, chacun sur un `vynil_core::query_client::QueryClient` que
-//! l'**application** construit et configure — URL, jeton — jamais ici), `diag` (lecture de l'API
-//! de diagnostic des instances vynil, sur un `vynil_core::diag::DiagClient` portant une identité
-//! Kubernetes : le RBAC de l'apiserver ne distingue pas les utilisateurs, la politique `HostAccess`
-//! de l'hôte est la seule barrière de ce côté de miryad) et `feeds` (récupération de flux,
-//! enregistré au registre `Capabilities` par `Capabilities::compiled()` dès que sa feature est
-//! compilée). Ce fichier ne fait que mémoriser les clients fournis au montage, les enregistrer au
-//! registre `Capabilities` d'une session (`apply`), nommer les modules amont réservés aux admins
-//! selon la politique choisie par l'hôte (`reserved_names`, DSD `miryad-core/lymaille#DEC-34`) et
-//! rendre à un script le module et la politique du client fourni (`script_module`, amendement
-//! 2026-12-16, DSD `dashboards#DEC-7`).
+//! et `loki` (connecteurs de lecture de `miryad-connectors`, chacun sur un
+//! `miryad_connectors::query_client::QueryClient` que l'**application** construit et configure —
+//! URL, jeton — jamais ici), `diag` (lecture de l'API de diagnostic des instances vynil, sur un
+//! `vynil_core::diag::DiagClient` portant une identité Kubernetes : le RBAC de l'apiserver ne
+//! distingue pas les utilisateurs, la politique `HostAccess` de l'hôte est la seule barrière de ce
+//! côté de miryad) et `feeds` (récupération de flux, enregistré au registre `Capabilities` par
+//! `Capabilities::compiled()` dès que sa feature est compilée). Ce fichier ne fait que mémoriser
+//! les clients fournis au montage, les enregistrer au registre `Capabilities` d'une session
+//! (`apply`), nommer les modules amont réservés aux admins selon la politique choisie par l'hôte
+//! (`reserved_names`, DSD `miryad-core/lymaille#DEC-34`) et rendre à un script le module et la
+//! politique du client fourni (`script_module`, amendement 2026-12-16, DSD `dashboards#DEC-7`).
 //!
 //! Ordre d'enregistrement (contrat pour les consommateurs) : `Capabilities::compiled()`, puis
 //! `apply`, **puis** `resources` et les modules d'hôte — un `HostModule` de l'hôte nommé
 //! `prometheus`, `loki`, `diag` ou `feeds` échoue donc en « host module name invalid or taken »
 //! (échec fermé) au lieu de remplacer silencieusement le module amont. Aucune logique de requête,
-//! de pagination ni de rendu : tout est dans `vynil-core`.
+//! de pagination ni de rendu : tout est dans `miryad-connectors` et `vynil-core`.
 
 use std::fmt;
 
@@ -33,20 +34,20 @@ use ::lymaille::Capabilities;
 ))]
 use crate::lymaille::host_module::HostAccess;
 
-/// Les modules amont `prometheus`, `loki`, `diag` et `feeds` de `vynil-core` relayés par
-/// `lymaille` : les clients fournis au montage par l'application et la politique de `feeds`.
-/// `Default` ne porte aucun client : une application qui n'en fournit pas ne change en rien
-/// (`apply` rend le registre inchangé, `reserved_names()` est vide). `Debug` est manuel : il ne
-/// montre que les noms des modules présents et leur politique, jamais l'URL ni le jeton d'un
+/// Les modules amont `prometheus`, `loki` (`miryad-connectors`), `diag` (`vynil-core`) et `feeds`
+/// relayés par `lymaille` : les clients fournis au montage par l'application et la politique de
+/// `feeds`. `Default` ne porte aucun client : une application qui n'en fournit pas ne change en
+/// rien (`apply` rend le registre inchangé, `reserved_names()` est vide). `Debug` est manuel : il
+/// ne montre que les noms des modules présents et leur politique, jamais l'URL ni le jeton d'un
 /// client.
 #[derive(Clone, Default)]
 pub struct UpstreamModules {
     /// Client `prometheus` et politique de l'hôte (feature `prometheus`).
     #[cfg(feature = "prometheus")]
-    prometheus: Option<(vynil_core::query_client::QueryClient, HostAccess)>,
+    prometheus: Option<(miryad_connectors::query_client::QueryClient, HostAccess)>,
     /// Client `loki` et politique de l'hôte (feature `loki`).
     #[cfg(feature = "loki")]
-    loki: Option<(vynil_core::query_client::QueryClient, HostAccess)>,
+    loki: Option<(miryad_connectors::query_client::QueryClient, HostAccess)>,
     /// Client `diag` et politique de l'hôte (feature `diag`) : le client porte une identité
     /// Kubernetes unique pour l'application, la politique est la seule barrière de ce côté de
     /// miryad (amendement 2026-12-16, DSD `miryad-core/lymaille#DEC-38`).
@@ -58,7 +59,7 @@ pub struct UpstreamModules {
 }
 
 impl UpstreamModules {
-    /// Relie le module `prometheus` sur `client`, un [`vynil_core::query_client::QueryClient`]
+    /// Relie le module `prometheus` sur `client`, un [`miryad_connectors::query_client::QueryClient`]
     /// que l'application a construit et configuré (URL, jeton) ; rien n'est lu du processus.
     /// `access` est la politique de l'hôte — paramètre **obligatoire** : aucun défaut implicite
     /// pour des données d'exploitation. Un second appel du même constructeur **remplace** le
@@ -67,21 +68,25 @@ impl UpstreamModules {
     #[must_use]
     pub fn with_prometheus(
         mut self,
-        client: vynil_core::query_client::QueryClient,
+        client: miryad_connectors::query_client::QueryClient,
         access: HostAccess,
     ) -> Self {
         self.prometheus = Some((client, access));
         self
     }
 
-    /// Relie le module `loki` sur `client`, un [`vynil_core::query_client::QueryClient`] que
+    /// Relie le module `loki` sur `client`, un [`miryad_connectors::query_client::QueryClient`] que
     /// l'application a construit et configuré (URL, jeton) ; rien n'est lu du processus.
     /// `access` est la politique de l'hôte — paramètre **obligatoire** : aucun défaut implicite
     /// pour des données d'exploitation. Un second appel du même constructeur **remplace** le
     /// premier, sans erreur (comme `lymaille`).
     #[cfg(feature = "loki")]
     #[must_use]
-    pub fn with_loki(mut self, client: vynil_core::query_client::QueryClient, access: HostAccess) -> Self {
+    pub fn with_loki(
+        mut self,
+        client: miryad_connectors::query_client::QueryClient,
+        access: HostAccess,
+    ) -> Self {
         self.loki = Some((client, access));
         self
     }
@@ -213,7 +218,10 @@ impl UpstreamModules {
         #[cfg(feature = "prometheus")]
         if name == "prometheus" {
             return self.prometheus.as_ref().map(|(client, access)| {
-                (vynil_core::prometheus::prometheus_module(client.clone()), *access)
+                (
+                    miryad_connectors::prometheus::prometheus_module(client.clone()),
+                    *access,
+                )
             });
         }
         #[cfg(feature = "loki")]
@@ -221,7 +229,7 @@ impl UpstreamModules {
             return self
                 .loki
                 .as_ref()
-                .map(|(client, access)| (vynil_core::loki::loki_module(client.clone()), *access));
+                .map(|(client, access)| (miryad_connectors::loki::loki_module(client.clone()), *access));
         }
         #[cfg(feature = "diag")]
         if name == "diag" {
@@ -294,12 +302,12 @@ mod tests {
     use crate::lymaille::host_module::HostAccess;
     use ::lymaille::Capabilities;
 
-    /// Un `vynil_core::query_client::QueryClient` de style hôte : URL et jeton porteur, rien de
+    /// Un `miryad_connectors::query_client::QueryClient` de style hôte : URL et jeton porteur, rien de
     /// lu du processus, aucune connexion (le client ne fait que valider sa configuration) — même
     /// construction que les tests de `lymaille` (`src/scratchpad/capabilities.rs`).
     #[cfg(any(feature = "prometheus", feature = "loki"))]
-    fn query_client(base_url: &str, token: &str) -> vynil_core::query_client::QueryClient {
-        use vynil_core::query_client::{QueryAuth, QueryClient, QueryClientConfig};
+    fn query_client(base_url: &str, token: &str) -> miryad_connectors::query_client::QueryClient {
+        use miryad_connectors::query_client::{QueryAuth, QueryClient, QueryClientConfig};
         let config = QueryClientConfig {
             base_url: base_url.to_owned(),
             auth: QueryAuth::Bearer(token.to_owned()),
@@ -610,7 +618,10 @@ mod tests {
                 .script_module("prometheus")
                 .expect("un module prometheus sur le client fourni");
             assert_eq!(access, HostAccess::AdminOnly, "la politique de l'hôte");
-            assert!(!module.is_empty(), "le module de vynil-core, pas un module vide");
+            assert!(
+                !module.is_empty(),
+                "le module de miryad-connectors, pas un module vide"
+            );
         }
         #[cfg(feature = "loki")]
         {
@@ -622,7 +633,10 @@ mod tests {
                 .script_module("loki")
                 .expect("un module loki sur le client fourni");
             assert_eq!(access, HostAccess::Authenticated, "la politique de l'hôte");
-            assert!(!module.is_empty(), "le module de vynil-core, pas un module vide");
+            assert!(
+                !module.is_empty(),
+                "le module de miryad-connectors, pas un module vide"
+            );
         }
         #[cfg(feature = "diag")]
         {

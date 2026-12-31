@@ -15,7 +15,7 @@ References:
 
 Must:
   `mod.rs` ne contient que `pub use miryad_connectors::systemone::{SystemOneClient, SystemOneConfig, SystemOneError,
-    SystemOneRequest, SystemOneResponse};` et son bloc `//!`.
+    SystemOneRequest, SystemOneResponse};`, son bloc `//!` et son bloc de tests.
   `/Cargo.toml` : `systemone = ["dep:miryad-connectors", "miryad-connectors/systemone"]`, hors de `default`.
 
 Must not:

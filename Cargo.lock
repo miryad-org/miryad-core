@@ -3707,9 +3707,7 @@ checksum = "112b39cec0b298b6c1999fee3e31427f74f676e4cb9879ed1a121b43661a4154"
 
 [[package]]
 name = "lymaille"
-version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "891d91ea4c3462a9550ff6f3891e598a4cde6584f616bbae1f49fddd4ec7529c"
+version = "0.11.0"
 dependencies = [
  "base64 0.23.1",
  "futures-core",
@@ -3717,6 +3715,7 @@ dependencies = [
  "http",
  "jsonschema 0.61.2",
  "kube",
+ "miryad-connectors",
  "rhai",
  "rig-core",
  "rmcp",
@@ -4301,8 +4300,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "miryad-connectors"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "935d47a23e79adb6e059cbe19fe1fa3fdc4a9c327da61b115fd86b3df91873f6"
+dependencies = [
+ "chrono",
+ "feed-rs",
+ "hex",
+ "reqwest 0.12.28",
+ "rhai",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
+ "vynil-core",
+]
+
+[[package]]
 name = "miryad-core"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "ammonia",
  "assert_matches",
@@ -4328,6 +4349,7 @@ dependencies = [
  "matrix-sdk-crypto",
  "matrix-sdk-store-encryption",
  "matrix-sdk-test",
+ "miryad-connectors",
  "openidconnect",
  "rand 0.10.5",
  "reqwest 0.12.28",
@@ -8135,14 +8157,13 @@ checksum = "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64"
 
 [[package]]
 name = "vynil-core"
-version = "0.10.3"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ab4849d412a8517e6cf817aacb56087ee8907472fdef60728f78977df594b5a5"
+checksum = "75b621c65a0e9eb10a28e52984eb037365664f312a3e173fc1b7b340219a14f1"
 dependencies = [
  "base64 0.23.1",
  "chrono",
  "crc32fast",
- "feed-rs",
  "handlebars",
  "handlebars_misc_helpers",
  "hex",

@@ -7637,12 +7637,12 @@ async fn le_raisonnement_rejoue_entre_dans_le_resume() {
 
 // ── Modules amont `prometheus`, `loki` et `feeds` (`DEC-34`, 2026-11-23) ────
 
-/// Un `vynil_core::query_client::QueryClient` de style hôte : URL et jeton porteur, rien de
+/// Un `miryad_connectors::query_client::QueryClient` de style hôte : URL et jeton porteur, rien de
 /// lu du processus, aucune connexion (le client ne fait que valider sa configuration) — même
 /// construction que les tests de `../upstream.rs`.
 #[cfg(feature = "prometheus")]
-fn query_client(base_url: &str, token: &str) -> vynil_core::query_client::QueryClient {
-    use vynil_core::query_client::{QueryAuth, QueryClient, QueryClientConfig};
+fn query_client(base_url: &str, token: &str) -> miryad_connectors::query_client::QueryClient {
+    use miryad_connectors::query_client::{QueryAuth, QueryClient, QueryClientConfig};
     let config = QueryClientConfig {
         base_url: base_url.to_owned(),
         auth: QueryAuth::Bearer(token.to_owned()),

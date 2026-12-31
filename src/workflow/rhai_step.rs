@@ -162,11 +162,11 @@ pub struct RhaiStep {
     /// Client `prometheus` fourni par l'application, monté à chaque `run` par
     /// `Self::with_prometheus` (amendement 2026-12-16) ; `None` par défaut : module absent.
     #[cfg(feature = "prometheus")]
-    prometheus: Option<vynil_core::query_client::QueryClient>,
+    prometheus: Option<miryad_connectors::query_client::QueryClient>,
     /// Client `loki` fourni par l'application, monté à chaque `run` par `Self::with_loki`
     /// (amendement 2026-12-16) ; `None` par défaut : module absent.
     #[cfg(feature = "loki")]
-    loki: Option<vynil_core::query_client::QueryClient>,
+    loki: Option<miryad_connectors::query_client::QueryClient>,
     /// Client `diag` fourni par l'application, identité comprise, monté à chaque `run` par
     /// `Self::with_diag` (amendement 2026-12-16) ; `None` par défaut : module absent.
     #[cfg(feature = "diag")]
@@ -245,32 +245,32 @@ impl RhaiStep {
 
     /// Monte le module statique `prometheus` du script (amendement 2026-12-16, DSD
     /// `miryad-core/lymaille#DEC-38`) : à **chaque** `run`, le moteur neuf reçoit
-    /// `vynil_core::prometheus::prometheus_module(client)` (fonctions `query` et `query_range`),
-    /// enregistré **avant** les closures de [`Self::with_setup`] — l'application peut donc le
-    /// remplacer. Un second appel remplace le premier ; sans appel, le module est absent et un
-    /// script qui l'appelle échoue (fonction introuvable). Aucune politique d'accès : comme
-    /// `with_setup`, c'est un choix de l'application au montage, et le client est toujours fourni
-    /// par elle — la crate n'en construit ni URL ni identité. Ni URL ni jeton n'apparaît dans une
-    /// trace ou une erreur de ce fichier.
+    /// `miryad_connectors::prometheus::prometheus_module(client)` (fonctions `query` et
+    /// `query_range`), enregistré **avant** les closures de [`Self::with_setup`] — l'application
+    /// peut donc le remplacer. Un second appel remplace le premier ; sans appel, le module est
+    /// absent et un script qui l'appelle échoue (fonction introuvable). Aucune politique d'accès :
+    /// comme `with_setup`, c'est un choix de l'application au montage, et le client est toujours
+    /// fourni par elle — la crate n'en construit ni URL ni identité. Ni URL ni jeton n'apparaît
+    /// dans une trace ou une erreur de ce fichier.
     #[cfg(feature = "prometheus")]
     #[must_use]
-    pub fn with_prometheus(mut self, client: vynil_core::query_client::QueryClient) -> Self {
+    pub fn with_prometheus(mut self, client: miryad_connectors::query_client::QueryClient) -> Self {
         self.prometheus = Some(client);
         self
     }
 
     /// Monte le module statique `loki` du script (amendement 2026-12-16, DSD
     /// `miryad-core/lymaille#DEC-38`) : à **chaque** `run`, le moteur neuf reçoit
-    /// `vynil_core::loki::loki_module(client)` (fonction `query_range`), enregistré **avant** les
-    /// closures de [`Self::with_setup`] — l'application peut donc le remplacer. Un second appel
-    /// remplace le premier ; sans appel, le module est absent et un script qui l'appelle échoue
-    /// (fonction introuvable). Aucune politique d'accès : comme `with_setup`, c'est un choix de
-    /// l'application au montage, et le client est toujours fourni par elle — la crate n'en
-    /// construit ni URL ni identité. Ni URL ni jeton n'apparaît dans une trace ou une erreur de
-    /// ce fichier.
+    /// `miryad_connectors::loki::loki_module(client)` (fonction `query_range`), enregistré
+    /// **avant** les closures de [`Self::with_setup`] — l'application peut donc le remplacer. Un
+    /// second appel remplace le premier ; sans appel, le module est absent et un script qui
+    /// l'appelle échoue (fonction introuvable). Aucune politique d'accès : comme `with_setup`,
+    /// c'est un choix de l'application au montage, et le client est toujours fourni par elle — la
+    /// crate n'en construit ni URL ni identité. Ni URL ni jeton n'apparaît dans une trace ou une
+    /// erreur de ce fichier.
     #[cfg(feature = "loki")]
     #[must_use]
-    pub fn with_loki(mut self, client: vynil_core::query_client::QueryClient) -> Self {
+    pub fn with_loki(mut self, client: miryad_connectors::query_client::QueryClient) -> Self {
         self.loki = Some(client);
         self
     }
@@ -749,14 +749,15 @@ impl MiryadWorkflowStep for RhaiStep {
             if let Some(client) = prometheus {
                 script.engine.register_static_module(
                     "prometheus",
-                    rhai::Shared::new(vynil_core::prometheus::prometheus_module(client)),
+                    rhai::Shared::new(miryad_connectors::prometheus::prometheus_module(client)),
                 );
             }
             #[cfg(feature = "loki")]
             if let Some(client) = loki {
-                script
-                    .engine
-                    .register_static_module("loki", rhai::Shared::new(vynil_core::loki::loki_module(client)));
+                script.engine.register_static_module(
+                    "loki",
+                    rhai::Shared::new(miryad_connectors::loki::loki_module(client)),
+                );
             }
             #[cfg(feature = "diag")]
             if let Some(client) = diag {
@@ -2353,13 +2354,13 @@ import_template("zz_module_absent", #{});
     /// port fermé, connexion refusée immédiatement, aucun serveur. La construction ne peut pas
     /// échouer (URL absolue valide, aucune CA) ; un échec ici serait un bug du test lui-même.
     #[cfg(any(feature = "prometheus", feature = "loki"))]
-    fn query_client_connexion_refusee() -> vynil_core::query_client::QueryClient {
-        let config = vynil_core::query_client::QueryClientConfig {
+    fn query_client_connexion_refusee() -> miryad_connectors::query_client::QueryClient {
+        let config = miryad_connectors::query_client::QueryClientConfig {
             base_url: "http://127.0.0.1:1".to_string(),
-            auth: vynil_core::query_client::QueryAuth::Bearer("jeton-de-test".to_string()),
-            ..vynil_core::query_client::QueryClientConfig::default()
+            auth: miryad_connectors::query_client::QueryAuth::Bearer("jeton-de-test".to_string()),
+            ..miryad_connectors::query_client::QueryClientConfig::default()
         };
-        vynil_core::query_client::QueryClient::new(config)
+        miryad_connectors::query_client::QueryClient::new(config)
             .expect("client de test : URL absolue valide, la construction ne peut pas échouer")
     }
 

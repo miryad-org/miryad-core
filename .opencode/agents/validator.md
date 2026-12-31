@@ -96,8 +96,8 @@ cargo tree --no-default-features --features feeds -e normal -i feed-rs
 cargo tree --no-default-features --features lymaille -e normal -i feed-rs
 cargo tree --no-default-features --features lymaille-feeds -e normal -i feed-rs
 cargo tree --no-default-features --features lymaille -e features -i vynil-core
-cargo tree --no-default-features --features lymaille,prometheus -e features -i vynil-core
-cargo tree --no-default-features --features lymaille,loki -e features -i vynil-core
+cargo tree --no-default-features --features lymaille,prometheus -e features -i miryad-connectors
+cargo tree --no-default-features --features lymaille,loki -e features -i miryad-connectors
 cargo tree --no-default-features --features lymaille,diag -e features -i vynil-core
 cargo tree --no-default-features --features prometheus -e normal -i lymaille
 cargo tree --no-default-features --features loki -e normal -i lymaille
@@ -114,7 +114,7 @@ cinq profils (`socle`, `defaut`, `vanyline`, `monitoring-bot`, `complet` ; `moni
 `--features lymaille` pour `sea-orm`, `--features lymaille-pg` pour `sqlx-postgres`, `--features mcp` pour `jsonschema`,
 `--features embedding` pour `sqlx-postgres` (non-fuite : `sqlx-postgres` n'entre que par `embedding`, et `cargo tree --no-default-features --features events -e normal -i sqlx-postgres` doit alors être vide), `--features dashboards` pour `ts-rs`
 et `--features feeds` pour `feed-rs` (amendement `feeds` 2026-11-27 : `feed-rs` n'entre dans le graphe que par `feeds`), la sortie doit imprimer une ligne.
-Relais amont de `lymaille` (amendement 2026-12-06) : `--features lymaille` ne doit pas tirer `feed-rs` (stdout vide) et `--features lymaille-feeds` l'y met (une ligne) ; Amendement 2026-12-16 : `cargo tree --no-default-features --features lymaille -e features -i vynil-core` ne liste ni `feature "prometheus"`, ni `feature "loki"`, ni `feature "diag"`, et la même commande avec `--features lymaille,<f>` liste `feature "<f>"` ; `cargo tree --no-default-features --features <f> -e normal -i lymaille` rend une sortie stdout vide (`<f>` seule n'active pas `lymaille`). Le profil `vanyline` inclut `lymaille-feeds`.
+Relais amont de `lymaille` (amendement 2026-12-06) : `--features lymaille` ne doit pas tirer `feed-rs` (stdout vide) et `--features lymaille-feeds` l'y met (une ligne) ; Amendement 2026-12-16 : `cargo tree --no-default-features --features lymaille -e features -i vynil-core` ne liste ni `feature "prometheus"`, ni `feature "loki"`, ni `feature "diag"`, et la même commande avec `--features lymaille,<f>` liste `feature "<f>"` (pour `prometheus` et `loki`, la crate inspectée est `miryad-connectors` depuis 0.14.0) ; `cargo tree --no-default-features --features <f> -e normal -i lymaille` rend une sortie stdout vide (`<f>` seule n'active pas `lymaille`). Le profil `vanyline` inclut `lymaille-feeds`.
 
 - Les cinq profils et la passe `cargo hack` comptent tous : un lint `pedantic` peut ne se
   déclencher que sur un seul graphe de features (`must_use_candidate`, `missing_errors_doc`), sur un

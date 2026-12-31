@@ -2915,13 +2915,13 @@ async fn un_toolset_du_catalogue_dependant_dun_module_brut_passe_au_step_pour_un
 
 // ── Scenario: un toolset à dépendance amont AdminOnly échoue sans exécution pour un non-admin ──
 
-/// Un `vynil_core::query_client::QueryClient` de style hôte : URL et jeton porteur, rien de
+/// Un `miryad_connectors::query_client::QueryClient` de style hôte : URL et jeton porteur, rien de
 /// lu du processus, aucune connexion (le client ne fait que valider sa configuration) — même
 /// construction que les tests de `../lymaille/upstream.rs` et de
 /// `../lymaille/interactive/assemble.rs`.
 #[cfg(feature = "prometheus")]
-fn query_client(base_url: &str, token: &str) -> vynil_core::query_client::QueryClient {
-    use vynil_core::query_client::{QueryAuth, QueryClient, QueryClientConfig};
+fn query_client(base_url: &str, token: &str) -> miryad_connectors::query_client::QueryClient {
+    use miryad_connectors::query_client::{QueryAuth, QueryClient, QueryClientConfig};
     let config = QueryClientConfig {
         base_url: base_url.to_owned(),
         auth: QueryAuth::Bearer(token.to_owned()),

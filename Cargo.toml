@@ -1,6 +1,6 @@
 [package]
 name = "miryad-core"
-version = "0.13.0"
+version = "0.14.0"
 edition = "2024"
 description = "Moteur générique (auth OIDC, RBAC, REST/MCP, workflow) derrière le template d'application miryad — une ligne de trait par entité, tout le reste est fourni"
 license = "BSD-3-Clause AND Apache-2.0"
@@ -75,7 +75,7 @@ hex = { version = "0.4", optional = true }
 chrono = { version = "0.4", optional = true }
 utoipa = "6"
 utoipa-swagger-ui = { version = "10", optional = true, features = ["axum", "vendored"] }
-vynil-core = { version = "0.10.3", default-features = false, features = ["hbs"], optional = true }
+vynil-core = { version = "0.11", default-features = false, features = ["hbs"], optional = true }
 # Validation des arguments des outils MCP applicatifs (src/mcp/app_tool.sdd, DSD `mcp#DEC-3`) : `default-features = false`
 # retire `resolve-http` et `resolve-file` (aucune résolution de `$ref` distante ou de fichier). Cargo unifie les features :
 # `lymaille` tire la même crate avec ses features par défaut, d'où le récupérateur de `$ref` qui refuse tout (spec).
@@ -96,7 +96,16 @@ zeroize = { version = "1.9.1", optional = true }
 # (`mcp-http`, `rig`) ; `fs` et `shell` ne sont jamais activés (relais de `vynil-core`, DSD `OI-1`).
 # La feature amont `ts-rs` (montée 0.3.0, mod.sdd amendement 2026-11-13) dérive `TS` sur les types de
 # définition ; elle ne tire `ts-rs` dans le graphe que sous notre feature `lymaille`.
-lymaille = { version = "0.10.0", optional = true, features = ["ts-rs"] }
+# 0.14.0 : `lymaille` passe en 0.11 — ses connecteurs `feeds`, `prometheus`, `loki` viennent de
+# `miryad-connectors`. Tant que `lymaille` 0.11.0 n'est pas publiée, la dépendance porte aussi
+# `path = "../lymaille"`, retiré avant toute publication (miryad-core.sdd, tâche 0.14.0).
+lymaille = { version = "0.11.0", path = "../lymaille", optional = true, features = ["ts-rs"] }
+# Connecteurs System One, Prometheus, Loki et flux (0.14.0, décision 2026-12-31) : les features
+# `systemone`, `prometheus`, `loki` et `lymaille-feeds` passent par cette crate au lieu de
+# `vynil-core` ; les noms de features de miryad-core ne changent pas. `default-features = false` ;
+# `rhai` et `metadata` viennent avec la dépendance elle-même, comme pour `lymaille` (faces Rhai des
+# connecteurs sous `workflow` et `lymaille`, `miryad-connectors` `DEC-2`).
+miryad-connectors = { version = "0.1", default-features = false, features = ["rhai", "metadata"], optional = true }
 # Provider `ring` du provider TLS de src/lymaille/tls.sdd (DSD `DEC-4`) ; `rustls` est déjà dans
 # le graphe via `reqwest`, aucune dépendance de fond nouvelle.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"], optional = true }
@@ -150,8 +159,9 @@ mcp = ["db", "dep:vynil-core", "dep:jsonschema"]
 # gating (src/auth/oidc.rs, src/migration/*) ; la rendre optionnelle casserait tout build sans
 # workflow — contrat tranché dans src/workflow/mod.sdd `Must` (implémentation 2026-09-23).
 workflow = ["db", "dep:restate-sdk", "dep:uuid", "dep:vynil-core", "vynil-core?/rhai", "dep:tokio", "dep:rhai"]
-# Client System One (src/systemone/mod.sdd) : aucune dépendance nouvelle, hors `default` (décision 2026-10-06).
-systemone = []
+# Client System One (src/systemone/mod.sdd) : ré-export de `miryad_connectors::systemone`
+# (0.14.0), hors `default` (décision 2026-10-06, montée connecteurs 2026-12-31).
+systemone = ["dep:miryad-connectors", "miryad-connectors/systemone"]
 # Client Matrix de bot (src/matrix/mod.sdd), hors `default` (arbitrage 2026-10-06).
 # `dep:rustls` (arbitrage 2026-11-18, DSD `matrix` `DEC-4`) : provider `ring` de src/matrix/tls.sdd,
 # sans lequel `reqwest` 0.13 panique à la construction du client HTTP sous `matrix-sdk` 0.20.
@@ -171,13 +181,16 @@ lymaille = ["db", "dep:lymaille", "dep:rustls", "dep:zeroize", "dep:tokio", "dep
 lymaille-pg = ["lymaille", "sea-orm/sqlx-postgres"]
 # Relais des modules amont de `lymaille` (DSD `lymaille` `DEC-33`, `DEC-34`), modèle de `lymaille-pg` :
 # une sous-feature par capacité amont, hors `default`, sans logique propre au-delà de ce que l'amont expose.
-# Flux Atom/RSS : relais `feeds` de `lymaille` (récupération gardée côté serveur, accès `AdminOnly` par défaut).
-lymaille-feeds = ["lymaille", "lymaille/feeds", "vynil-core/feeds"]
+# Flux Atom/RSS : relais `feeds` de `lymaille` (récupération gardée côté serveur, accès `AdminOnly` par défaut) —
+# depuis 0.14.0 par `miryad-connectors` au lieu de `vynil-core` (décision 2026-12-31).
+lymaille-feeds = ["lymaille", "lymaille/feeds", "miryad-connectors/feeds"]
 # `prometheus`, `loki`, `diag` (DSD `lymaille` `DEC-38`) : nommées comme en amont, la combinaison décide de ce qui est
-# branché. Seule, chacune n'active que `vynil-core` ; `lymaille?/` ajoute le relais quand l'hôte demande aussi `lymaille` ;
+# branché. `prometheus` et `loki` passent par `miryad-connectors` depuis 0.14.0 (décision 2026-12-31) ;
+# `diag` reste un relais de `vynil-core`. Seule, chacune n'active que sa crate de connecteur ;
+# `lymaille?/` ajoute le relais quand l'hôte demande aussi `lymaille` ;
 # les steps `rhai` sous `workflow` se branchent par `cfg`.
-prometheus = ["dep:vynil-core", "vynil-core/prometheus", "lymaille?/prometheus"]
-loki = ["dep:vynil-core", "vynil-core/loki", "lymaille?/loki"]
+prometheus = ["dep:miryad-connectors", "miryad-connectors/prometheus", "lymaille?/prometheus"]
+loki = ["dep:miryad-connectors", "miryad-connectors/loki", "lymaille?/loki"]
 diag = ["dep:vynil-core", "vynil-core/diag", "lymaille?/diag"]
 # Six features neuves de l'amendement 2026-11-24 de tooling.sdd (DSD `miryad-core` `DEC-2`), toutes
 # hors `default`, chaîne d'implications arbitrée. Vide de code pour l'instant : les modules viennent
@@ -238,7 +251,7 @@ sha2 = "0.11"
 # Graphe de test seulement (miryad-core.sdd A1, `dsd/miryad-core/workflow.md` `DEC-7`/`OI-1`) : les
 # features `fs` et `shell` activées ici prouvent, par un `Scenario` de src/workflow/rhai_step.sdd
 # (tâche A4), qu'aucune feature de `vynil-core` unifiée ailleurs dans le graphe n'atteint les scripts.
-vynil-core = { version = "0.10", default-features = false, features = ["hbs", "fs", "shell"] }
+vynil-core = { version = "0.11", default-features = false, features = ["hbs", "fs", "shell"] }
 
 [package.metadata.docs.rs]
 all-features = false
