@@ -253,6 +253,24 @@ pub(crate) struct CancelledBody {
 pub(crate) struct HistoryBody {
     /// L'état persisté rendu en événements (chronologique).
     events: Vec<SessionEvent>,
+    /// Cartes de sous-agent de la conversation (`Must` de 0.14.0) : sessions `<id>-…` du même
+    /// sujet, dans l'ordre de création ; liste vide sans sous-agent. Le type TypeScript est rendu
+    /// **en ligne** (`#[ts(type = …)]`) : `SubagentBody` n'est pas exporté et la liste
+    /// d'`export_typescript` de ../interactive/event.rs reste inchangée (précédent
+    /// `TextBody.images`).
+    #[ts(type = "Array<{ session: string; agent: string }>")]
+    subagents: Vec<SubagentBody>,
+}
+
+/// Carte d'un sous-agent de l'historique (`Must` de 0.14.0, `./routes.sdd`) : l'identifiant de
+/// la session de sous-agent (`<id>-…`) et le nom de son agent. Non exportée pour TypeScript — le
+/// type est rendu en ligne sur `HistoryBody.subagents` (précédent `ImageBody`).
+#[derive(Serialize)]
+pub(crate) struct SubagentBody {
+    /// Identifiant de la session de sous-agent.
+    session: String,
+    /// Nom de l'agent de la session de sous-agent.
+    agent: String,
 }
 
 /// Le rapport d'activation rendu par `POST /toolsets/{name}/activate` (miroir JSON de
@@ -498,7 +516,9 @@ fn scripts_flag(query: &HistoryQuery) -> Result<bool, RestError> {
 /// (`DEC-30`). Session inconnue ou d'un autre : le même `404` que partout. L'option
 /// `?scripts=true` (issue #144) ajoute, après le résumé de chaque appel `rhai_pad` ou
 /// `rhai_prod_inspect` (celui-ci marqué `inspection`, tâche 0.13.0), l'événement `Script` relu
-/// de l'état ; sans elle, le rendu est strictement celui d'avant l'amendement.
+/// de l'état ; sans elle, le rendu est strictement celui d'avant l'amendement. La réponse porte
+/// en plus `subagents` (`Must` de 0.14.0) : les sessions de sous-agent de la conversation
+/// (identifiants `<id>-…` du même sujet), dans l'ordre de création.
 pub(super) async fn history(
     State(auth): State<MiryadAuthState>,
     principal: AuthPrincipal,
@@ -513,7 +533,64 @@ pub(super) async fn history(
     } else {
         history_events(&state)
     };
-    Ok(Json(HistoryBody { events }))
+    let subagents = subagent_cards(&auth.db, &principal.subject, &session).await?;
+    Ok(Json(HistoryBody { events, subagents }))
+}
+
+/// Cartes de sous-agent d'une conversation (`Must` de 0.14.0, `./routes.sdd`) : sessions du même
+/// sujet dont l'identifiant commence par `<id>-` — le préfixe est filtré **côté Rust**, jamais en
+/// SQL (`../store/purge.sdd` : les identifiants sont des textes libres, `%` et `_` y seraient
+/// des jokers). Ordre de création : le champ `created_at` de l'état (millisecondes, nombre nu —
+/// la table des sessions n'a pas cette colonne), départagé par identifiant pour que le rendu soit
+/// déterministe à instants égaux. Une ligne d'état illisible est ignorée avec une trace, jamais
+/// l'échec de la route (`../store/session_index.rs`) ; la trace ne cite ni la session ni le
+/// contenu.
+async fn subagent_cards(
+    db: &sea_orm::DatabaseConnection,
+    subject: &str,
+    id: &SessionId,
+) -> Result<Vec<SubagentBody>, RestError> {
+    // `ExprTrait` en scope local seulement : importé au module, il heurterait les `max`/`min`
+    // natifs du fichier (ambiguïté avec les méthodes SQL du trait) — même motif que
+    // `aged_session_ids`.
+    use sea_orm::sea_query::ExprTrait as _;
+    let prefix = format!("{}-", id.as_str());
+    let select = sea_orm::sea_query::Query::select()
+        .column(Alias::new("session_id"))
+        .column(Alias::new("state"))
+        .from(Alias::new(SESSIONS_TABLE))
+        .and_where(Expr::col(Alias::new("subject")).eq(subject))
+        .to_owned();
+    let rows = db
+        .query_all(&select)
+        .await
+        .map_err(|error| to_rest(LymailleError::Store(db_text(&error))))?;
+    let mut cartes: Vec<(u64, String, SubagentBody)> = Vec::new();
+    for row in rows {
+        let session_text: String = row
+            .try_get("", "session_id")
+            .map_err(|error| to_rest(LymailleError::Store(db_text(&error))))?;
+        if !session_text.starts_with(prefix.as_str()) {
+            continue;
+        }
+        let state_text: String = row
+            .try_get("", "state")
+            .map_err(|error| to_rest(LymailleError::Store(db_text(&error))))?;
+        let Ok(state) = SessionState::from_json(&state_text) else {
+            tracing::warn!("lymaille history: unreadable sub-agent session state, card skipped");
+            continue;
+        };
+        cartes.push((
+            state.created_at().as_millis(),
+            session_text.clone(),
+            SubagentBody {
+                session: session_text,
+                agent: state.agent().name().to_owned(),
+            },
+        ));
+    }
+    cartes.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    Ok(cartes.into_iter().map(|(_, _, carte)| carte).collect())
 }
 
 /// `DELETE /conversations/{id}` : fermeture — la session d'un autre est le même `404` qu'une

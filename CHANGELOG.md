@@ -40,6 +40,7 @@ Connecteurs fournis par `miryad-connectors` 0.1 : System One, Prometheus, Loki e
   utilisable au tour suivant, sans rouvrir la session.
 - **Conversations** : `GET /conversations?q=<requête>` restreint la liste aux sessions dont le titre ou un message d'utilisateur ou d'assistant contient la requête — casse ignorée, appliquée avec les autres filtres avant la limite ; 256 caractères au plus, `q` vide ne filtre pas.
 - **Conversations** : `POST /conversations/delete` supprime une sélection (`{ "ids": [..] }`, 500 identifiants au plus) ou par âge (`{ "older_than_days": n }`, `n ≥ 1`) — sous-sessions comprises ; la réponse rend le nombre supprimé et les identifiants des sessions dont un tour est actif, qui ne sont pas supprimées.
+- **Conversations** : `GET /conversations/{id}/history` rend en plus `subagents` — la carte (`{ session, agent }`) de chaque session de sous-agent de la conversation (identifiants `<id>-…` du même sujet), dans l'ordre de création ; liste vide sans sous-agent. L'historique d'une de ces sessions se relit par son propriétaire.
 - **Sous-agents délégués** : un run délégué depuis une conversation dispose de 200 inférences par tour (8 auparavant) et d'une heure — 3600 s (8 minutes auparavant) ; le défaut d'un step de workflow reste inchangé.
 - **Sous-agents délégués** : leur sous-conversation se lit dans le magasin pendant qu'ils travaillent — le runner sauvegarde à chaque étape (`lymaille` 0.11.0) ; le pas de workflow ne change pas.
 

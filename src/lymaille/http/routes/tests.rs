@@ -2583,6 +2583,171 @@ async fn la_session_supprimee_est_dabord_fermee() {
     );
 }
 
+/// Fixture d'état de sous-agent (tests 0.14.0 `subagents`, `./routes.sdd`) : nature `sub`,
+/// rattachée à `parent`, agent `agent`, créée à `millis` (champ `created_at` de l'état, nombre
+/// nu de millisecondes), historique `history` — bâtie par patch du JSON d'état, même motif que
+/// `state_avec_historique` (l'état amont n'a pas de pousseur public de la nature ni du parent).
+fn sous_agent_fix(
+    id: &str,
+    agent: &str,
+    parent: &str,
+    millis: u64,
+    history: serde_json::Value,
+) -> ::lymaille::SessionState {
+    let state = ::lymaille::SessionState::new(
+        SessionId::new(id).expect("id de fixture"),
+        ::lymaille::AgentRef::new(agent, "empreinte"),
+        "c1",
+        std::collections::BTreeMap::new(),
+        ::lymaille::Timestamp::from_millis(millis),
+    );
+    let mut value: serde_json::Value =
+        serde_json::from_str(&state.to_json().expect("l'etat se serialise")).expect("JSON d'etat");
+    value["kind"] = json!("sub");
+    value["parent"] = json!(parent);
+    value["history"] = history;
+    ::lymaille::SessionState::from_json(&value.to_string()).expect("l'etat de sous-agent se relit")
+}
+
+/// Scenario « les sous-agents restent visibles après rechargement » (0.14.0, `./routes.sdd`) :
+/// la réponse de `GET /conversations/{id}/history` porte `subagents` — les sessions de
+/// sous-agent de la conversation (identifiants `<id>-…` du même sujet), avec la session et le
+/// nom de son agent ; la voisine d'identifiant `<id>0` (préfixe sans `-`) et la session d'un
+/// autre sujet n'en relèvent jamais. `GET …/history` d'une de ces sessions rend son historique ;
+/// sans sous-agent, la liste est vide.
+#[tokio::test(flavor = "multi_thread")]
+async fn les_sous_agents_restant_visibles_apres_rechargement() {
+    let (db, _hub, manager) = setup().await;
+    let alice = token_for(&db, "alice").await;
+
+    // La conversation d'Ana, avec un tour terminé.
+    persister_chez(&db, "alice", &state_history_fixture("conv-1", json!([]))).await;
+    // Le sous-agent terminé : identifiant `<id>-…`, agent nommé distinct de `dev`, nature `sub`,
+    // créé après la conversation, avec son propre historique.
+    persister_chez(
+        &db,
+        "alice",
+        &sous_agent_fix(
+            "conv-1-abc123",
+            "reviewer",
+            "conv-1",
+            1_730_000_001_000,
+            json!([
+                { "role": "boundary", "kind": "Start" },
+                { "role": "user", "content": "relis le diff" },
+                {
+                    "role": "assistant",
+                    "content": "rien a signaler",
+                    "reasoning": null,
+                    "tool_calls": []
+                }
+            ]),
+        ),
+    )
+    .await;
+    // La voisine : préfixe `conv-1` mais pas `conv-1-` (le huitième caractère est `0`, pas `-`).
+    persister_chez(&db, "alice", &state_history_fixture("conv-10", json!([]))).await;
+    // Un autre sujet : même préfixe, cloisonné par `subject`.
+    persister_chez(&db, "bob", &state_history_fixture("conv-1-x", json!([]))).await;
+
+    let (status, body) = serve_json(
+        app(manager.clone(), db.clone()),
+        get_json("/api/v1/lymaille/conversations/conv-1/history", &alice),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "l'historique d'Ana se lit : {body}");
+    assert_eq!(
+        body["subagents"],
+        json!([{ "session": "conv-1-abc123", "agent": "reviewer" }]),
+        "la carte du sous-agent, ni la voisine ni l'autre sujet : {body}"
+    );
+
+    // `GET …/history` d'une de ces sessions rend son historique — et le sous-agent n'a pas de
+    // sous-agent : liste vide.
+    let (status, body) = serve_json(
+        app(manager.clone(), db.clone()),
+        get_json("/api/v1/lymaille/conversations/conv-1-abc123/history", &alice),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "l'historique du sous-agent se lit : {body}"
+    );
+    assert_eq!(
+        body["subagents"],
+        json!([]),
+        "le sous-agent n'a pas de sous-agent"
+    );
+    let evenements = body["events"].as_array().expect("les evenements du sous-agent");
+    assert!(
+        evenements
+            .iter()
+            .any(|event| event["kind"]["type"] == json!("user_message")
+                && event["kind"]["text"] == json!("relis le diff")),
+        "l'historique du sous-agent rend son tour : {evenements:?}"
+    );
+    assert!(
+        evenements
+            .iter()
+            .any(|event| event["kind"]["type"] == json!("turn_ended")),
+        "le tour du sous-agent est ferme : {evenements:?}"
+    );
+
+    // Sans sous-agent : liste vide (la voisine n'a aucune session `conv-10-…`).
+    let (status, body) = serve_json(
+        app(manager, db),
+        get_json("/api/v1/lymaille/conversations/conv-10/history", &alice),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "l'historique de la voisine se lit : {body}"
+    );
+    assert_eq!(body["subagents"], json!([]), "liste vide sans sous-agent");
+}
+
+/// Les cartes sont dans l'ordre de création (`Must` de 0.14.0, `./routes.sdd`) : le champ
+/// `created_at` de l'état (millisecondes), pas l'ordre des lignes du store ni celui des
+/// identifiants. La session créée **ensuite** est persistée la **première** : quel que soit
+/// l'ordre de rendu du store (lignes ou index), un rendu non trié sortirait `conv-2-a` avant
+/// `conv-2-b` et échouerait.
+#[tokio::test(flavor = "multi_thread")]
+async fn les_cartes_de_sous_agents_sont_dans_l_ordre_de_creation() {
+    let (db, _hub, manager) = setup().await;
+    let alice = token_for(&db, "alice").await;
+
+    persister_chez(&db, "alice", &state_history_fixture("conv-2", json!([]))).await;
+    persister_chez(
+        &db,
+        "alice",
+        &sous_agent_fix("conv-2-a", "deux", "conv-2", 1_730_000_002_000, json!([])),
+    )
+    .await;
+    persister_chez(
+        &db,
+        "alice",
+        &sous_agent_fix("conv-2-b", "un", "conv-2", 1_730_000_001_000, json!([])),
+    )
+    .await;
+
+    let (status, body) = serve_json(
+        app(manager, db),
+        get_json("/api/v1/lymaille/conversations/conv-2/history", &alice),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "l'historique se lit : {body}");
+    assert_eq!(
+        body["subagents"],
+        json!([
+            { "session": "conv-2-b", "agent": "un" },
+            { "session": "conv-2-a", "agent": "deux" }
+        ]),
+        "l'ordre de creation, pas l'ordre des lignes ni celui des identifiants : {body}"
+    );
+}
+
 /// Persiste un état de fixture chez `subject` (généralise `persister_chez_alice` : les tests
 /// 0.14.0 ont besoin de sessions d'autres sujets — le cloisonnement de la liste est au
 /// `subject`).
@@ -3669,7 +3834,11 @@ fn les_corps_de_la_surface_de_session_sont_types_pour_typescript() {
         ),
         (
             "HistoryBody",
-            serde_json::to_value(super::HistoryBody { events: vec![] }).expect("l'historique serialise"),
+            serde_json::to_value(super::HistoryBody {
+                events: vec![],
+                subagents: vec![],
+            })
+            .expect("l'historique serialise"),
         ),
     ];
     for (nom, valeur) in corps {
