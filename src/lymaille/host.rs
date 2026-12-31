@@ -218,7 +218,8 @@ pub trait LymailleHost: Send + Sync {
     /// Rend les **instructions de projet** que l'hôte donne à la session du sujet `subject` sur
     /// le contexte `context` (0.14.0, vanyline `app/sessions#FR-16`, ./host.sdd) : un texte joint
     /// au prompt système de la session, jamais interprété comme gabarit par la crate. Relu à
-    /// chaque assemblage de tour, jamais mis en cache ni persisté. Défaut : `Ok(None)` — aucune
+    /// chaque assemblage de tour, jamais mis en cache ; seul le prompt
+    /// système rendu, masqué, est enregistré avec l'état de la session. Défaut : `Ok(None)` — aucune
     /// instruction, prompt inchangé (les hôtes existants compilent sans changement).
     ///
     /// # Errors
