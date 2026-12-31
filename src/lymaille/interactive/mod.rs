@@ -34,6 +34,11 @@ pub mod pg_relay;
 /// Assemblage du moteur d'une session interactive (`src/lymaille/interactive/assemble.sdd`).
 pub mod assemble;
 
+/// Agent externe : pad hors tour et transcription (`src/lymaille/interactive/external.sdd`). Aucun
+/// ré-export à plat : la liste fermée du `Must` de ./mod.sdd ne le porte pas — `ExternalEntry` se
+/// lit par son chemin `interactive::external::ExternalEntry`.
+pub mod external;
+
 /// Les octets des images des conversations — port `ImageStore` de `lymaille` sur la base de
 /// l'hôte (`src/lymaille/interactive/images.sdd`, amendement du 2026-12-28, tâche 0.11.0).
 /// Montage à l'assemblage (`./assemble.rs`) ; aucun ré-export à plat : la liste fermée du `Must`

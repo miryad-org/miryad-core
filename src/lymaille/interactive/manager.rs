@@ -66,10 +66,14 @@ use crate::lymaille::store::LymailleStores;
 use super::assemble::AssembleDeps;
 #[cfg(feature = "workflow")]
 use super::assemble::AssembledSession;
+use super::assemble::assemble_external;
 use super::assemble::assemble_session;
 use super::assemble::assemble_turn;
 use super::assemble::complete_context_toolsets;
+use super::assemble::redactor_externe;
 use super::event::SessionEventKind;
+use super::external::ExternalEntry;
+use super::external::appliquer_transcription;
 use super::hub::EventHub;
 use super::hub::RelayCommand;
 use super::hub::Subscription;
@@ -97,6 +101,10 @@ const CONTEXT_NOT_FOUND: &str = "context not found";
 /// AC-19 de la DSD) — l'agent retenu n'appartient pas à `allowed_agents` ou n'a pas la nature
 /// du type.
 const AGENT_NOT_ALLOWED: &str = "agent not allowed for this context type";
+/// Texte fixe du refus d'un tour sur une session externe (`./external.sdd`) : `send`,
+/// `send_with_images`, `send_auto` et la reprise sont refusés à ce message — jamais d'autre
+/// texte, jamais de révélation de l'état de la session.
+const EXTERNAL_NO_TURNS: &str = "external session does not accept turns";
 
 /// Limites appliquées par le gestionnaire (`Must` de `./manager.sdd` : déchargement mémoire après
 /// `idle_ttl`, défaut 30 min). Amendement du 2026-12-13 (issue #126, DSD `DEC-37`) : le plafond de
@@ -396,6 +404,28 @@ impl SessionManager {
         context: &str,
         agent: Option<&str>,
     ) -> Result<SessionHandle, LymailleError> {
+        self.open_session(subject, context, agent, false).await
+    }
+
+    /// Cœur de [`open`](Self::open) et [`open_external`](Self::open_external)
+    /// (`./external.sdd`) : résolution `DEC-28` (nature portée par le type du contexte, agent
+    /// explicite sinon défaut du type), contexte résolu et contrôlé, état neuf enregistré avec la
+    /// colonne `context` — et, quand `external`, marqué par `SessionState::mark_external` **avant
+    /// le premier `save`** (« externe » se lit par `SessionState::is_external`, jamais par une
+    /// étiquette ni un titre).
+    ///
+    /// # Errors
+    ///
+    /// Les mêmes que [`open`](Self::open).
+    // manager.sdd (`open`) et ./external.sdd (`open_external`) : le cœur partagé porte le
+    // drapeau externe — le découper en deux fonctions dupliquerait la résolution DEC-28.
+    async fn open_session(
+        &self,
+        subject: &str,
+        context: &str,
+        agent: Option<&str>,
+        external: bool,
+    ) -> Result<SessionHandle, LymailleError> {
         let caller = self.principal(subject).await?;
         let stores = self.stores(subject);
         // Résolution (`DEC-28`) : la nature vient du TYPE du contexte, l'agent retenu est
@@ -429,7 +459,7 @@ impl SessionManager {
             .await?;
         let id = SessionId::new(uuid::Uuid::new_v4().to_string())
             .ok_or_else(|| LymailleError::Store("generated session identifier was rejected".to_string()))?;
-        let state = SessionState::new(
+        let mut state = SessionState::new(
             id.clone(),
             AgentRef::new(definition.id(), definition.fingerprint()),
             context,
@@ -437,6 +467,11 @@ impl SessionManager {
             self.inner.deps.assemble.clock.now(),
         )
         .with_kind(kind);
+        if external {
+            // `./external.sdd` : la marque d'agent externe, lue par `SessionState::is_external`
+            // — jamais une étiquette ni un titre. Posée avant le premier `save`.
+            state.mark_external();
+        }
         stores.sessions().save(&state).await.map_err(from_session)?;
         // La colonne `context` est posée ici et nulle part ailleurs : le `save` du state par
         // les tours ne l'écrit jamais (`DEC-28`).
@@ -450,6 +485,122 @@ impl SessionManager {
             context: context.to_owned(),
             notices: Vec::new(),
         })
+    }
+
+    /// Ouvre une session **externe** (`./external.sdd`) : même résolution que
+    /// [`open`](Self::open) — contexte résolu et contrôlé, nature portée par le type du
+    /// contexte (`DEC-28`) — avec l'agent `agent_id` explicite, et la marque posée par
+    /// `SessionState::mark_external` : « externe » se lit par `SessionState::is_external`,
+    /// jamais par une étiquette ni un titre. Rend l'identifiant de la session.
+    ///
+    /// # Errors
+    ///
+    /// Les mêmes que [`open`](Self::open) — l'agent est explicite, donc le contrôle d'hôte
+    /// n'exige rien de plus.
+    pub async fn open_external(
+        &self,
+        subject: &str,
+        context: &str,
+        agent_id: &str,
+    ) -> Result<SessionId, LymailleError> {
+        let handle = self.open_session(subject, context, Some(agent_id), true).await?;
+        Ok(handle.id)
+    }
+
+    /// Rangée une transcription sur la session externe `id` (`./external.sdd`) : les `entries`
+    /// (message utilisateur, réponse, appel d'outil avec son résultat) sont masquées par le
+    /// `Redactor` de la session — clé du provider du profil de l'agent, jeton absent sur ce
+    /// chemin — puis rangées par les `record_*` de `lymaille`, horodatées de l'instant courant,
+    /// et la session est sauvegardée.
+    ///
+    /// # Errors
+    ///
+    /// [`LymailleError::NotFound`] (session absente, d'un autre sujet, ou non externe — le même
+    /// indiscernable), [`LymailleError::Forbidden`] (principal inconnu),
+    /// [`LymailleError::Store`] (panne du store).
+    pub async fn external_record(
+        &self,
+        subject: &str,
+        id: &SessionId,
+        entries: &[ExternalEntry],
+    ) -> Result<(), LymailleError> {
+        let caller = self.principal(subject).await?;
+        let mut state = self.readable(subject, id).await?;
+        // Une session non externe est refusée comme une session inconnue (`./external.sdd`).
+        if !state.is_external() {
+            return Err(LymailleError::NotFound(SESSION_NOT_FOUND.to_string()));
+        }
+        let redactor = redactor_externe(&self.inner.deps.assemble, &caller, state.agent().name()).await?;
+        appliquer_transcription(
+            &mut state,
+            entries,
+            &redactor,
+            self.inner.deps.assemble.clock.now(),
+        );
+        self.stores(subject)
+            .sessions()
+            .save(&state)
+            .await
+            .map_err(from_session)
+    }
+
+    /// Rend la définition `rhai_pad` de la session externe `id` (`./external.sdd`) : nom,
+    /// description et schéma — la valeur constante que `TurnRunner::pad_definition` donne au
+    /// modèle.
+    ///
+    /// # Errors
+    ///
+    /// [`LymailleError::NotFound`] (session absente, d'un autre sujet, ou non externe — le même
+    /// indiscernable), [`LymailleError::Forbidden`] (principal inconnu).
+    pub async fn external_pad(
+        &self,
+        subject: &str,
+        id: &SessionId,
+    ) -> Result<serde_json::Value, LymailleError> {
+        self.principal(subject).await?;
+        let state = self.readable(subject, id).await?;
+        // Une session non externe est refusée comme une session inconnue (`./external.sdd`).
+        if !state.is_external() {
+            return Err(LymailleError::NotFound(SESSION_NOT_FOUND.to_string()));
+        }
+        Ok(::lymaille::rhai_pad_definition())
+    }
+
+    /// Exécute le script Rhai `script` du pad hors tour de la session externe `id`
+    /// (`./external.sdd`) : la session est assemblée exactement comme pour un tour (mêmes
+    /// toolsets, mêmes droits, mêmes rôles MCP, jeton `token` de l'appelant, clé non résolue
+    /// tolérée) puis le script court par `TurnRunner::run_pad`, sans aucun appel au modèle. Rend
+    /// le texte que le script a produit et dit s'il a échoué.
+    ///
+    /// # Errors
+    ///
+    /// [`LymailleError::NotFound`] (session absente, d'un autre sujet, ou non externe — le même
+    /// indiscernable), [`LymailleError::Forbidden`] (principal inconnu), les erreurs de
+    /// l'assemblage externe, [`LymailleError::Store`] sur panne du store.
+    pub async fn external_run_pad(
+        &self,
+        subject: &str,
+        id: &SessionId,
+        token: Option<Zeroizing<String>>,
+        script: &str,
+        cancel: &CancelHandle,
+    ) -> Result<(String, bool), LymailleError> {
+        let caller = self.principal(subject).await?;
+        let state = self.readable(subject, id).await?;
+        // Une session non externe est refusée comme une session inconnue (`./external.sdd`).
+        if !state.is_external() {
+            return Err(LymailleError::NotFound(SESSION_NOT_FOUND.to_string()));
+        }
+        let kind = state.kind();
+        let agent_id = state.agent().name().to_owned();
+        let mut assembled =
+            assemble_external(&self.inner.deps.assemble, &caller, kind, &agent_id, id, token).await?;
+        let sortie = assembled.run_pad(script, cancel).await?;
+        // Fin de pad (`./external.sdd`, parité avec la fin de tour) : la portée de tour du
+        // pilote est effacée puis l'épinglage rafraîchi, quelle qu'ait été l'issue.
+        #[cfg(feature = "workflow")]
+        refresh_pin(&self.inner, id, &assembled);
+        Ok(sortie)
     }
 
     /// Lance le tour `text` de la session `id` en tâche détachée ; le jeton `forward` ne vit que
@@ -600,6 +751,11 @@ impl SessionManager {
     ) -> Result<(), SendImagesError> {
         let caller = self.principal(subject).await?;
         let state = self.readable(subject, id).await?;
+        // Session externe (`./external.sdd`) : aucun tour ordinaire — refus à message fixe,
+        // avant tout permis, assemblage ou requête au modèle.
+        if state.is_external() {
+            return Err(LymailleError::InvalidDefinition(EXTERNAL_NO_TURNS.to_string()).into());
+        }
         // Session fermée par `close` et non encore reprise : le même `NotFound` indiscernable
         // qu'une session absente (`Scenario` « fermer libère la session » de ./manager.sdd).
         if lock(&self.inner.turns).is_closed(id) {
@@ -880,6 +1036,11 @@ impl SessionManager {
     pub async fn resume(&self, subject: &str, id: &SessionId) -> Result<SessionHandle, LymailleError> {
         let caller = self.principal(subject).await?;
         let state = self.readable(subject, id).await?;
+        // Session externe (`./external.sdd`) : la reprise est un tour ordinaire, refusée à
+        // message fixe — aucun assemblage, aucune requête.
+        if state.is_external() {
+            return Err(LymailleError::InvalidDefinition(EXTERNAL_NO_TURNS.to_string()));
+        }
         // La colonne `context` de la ligne est la source du contexte rendu ; une ligne qui n'en
         // porte pas (session d'avant le lot 2 — garde) est un `NotFound` indiscernable.
         let context = self

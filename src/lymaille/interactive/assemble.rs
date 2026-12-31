@@ -408,6 +408,23 @@ impl AssembledSession {
             .map_err(from_session)
     }
 
+    /// Le script Rhai `script` du pad hors tour (`./external.sdd`) : exécuté par
+    /// `TurnRunner::run_pad` exactement comme dans un tour — mêmes toolsets, mêmes droits, mêmes
+    /// rôles MCP, annulation `cancel` de l'appelant fusionnée à la racine de la session — sans
+    /// aucun appel au modèle et sans ajouter de message à l'historique. Rend le texte que le
+    /// script a produit et dit s'il a échoué ; l'état est sauvegardé après le script.
+    ///
+    /// # Errors
+    ///
+    /// `LymailleError::Store` sur panne du store de session, `LymailleError::Run` sinon.
+    pub(crate) async fn run_pad(
+        &mut self,
+        script: &str,
+        cancel: &CancelHandle,
+    ) -> Result<(String, bool), LymailleError> {
+        self.runner.run_pad(script, cancel).await.map_err(from_session)
+    }
+
     /// L'anse d'annulation racine de la session.
     #[must_use]
     pub const fn cancel(&self) -> &CancelHandle {
@@ -643,13 +660,19 @@ pub async fn assemble_session(
 
 /// L'origine d'un tour (`./assemble.sdd`, amendement du 2026-12-07 (g), DSD `DEC-5` (e)) :
 /// privée à ce fichier — la seule différence de politique est le retrait d'un rôle `forward`
-/// sans jeton en tour automatique.
+/// sans jeton en tour automatique. L'origine externe (`./external.sdd`) n'a aucune politique de
+/// rôle propre (`is_automatic` faux comme `Human`) ; sa seule différence est la clé non résolue
+/// tolérée à l'étape 3 ([`TurnOrigin::tolere_cle_absente`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TurnOrigin {
     /// `assemble_session` : l'appelant fournit (ou non) le jeton interactif.
     Human,
     /// `assemble_auto_session` : tour déclenché sans jeton interactif.
     Automatic,
+    /// `assemble_external` (`./external.sdd`) : pad hors tour d'un agent externe — même
+    /// politique de rôles que `Human`, mais une référence de clé refusée n'interrompt pas
+    /// l'assemblage.
+    External,
 }
 
 impl TurnOrigin {
@@ -657,6 +680,14 @@ impl TurnOrigin {
     #[must_use]
     const fn is_automatic(self) -> bool {
         matches!(self, Self::Automatic)
+    }
+
+    /// La clé du fournisseur est-elle non résolue tolérée (`./external.sdd`) ? Sur ce seul
+    /// chemin, une référence de clé que le résolveur refuse n'interrompt pas l'assemblage :
+    /// `api_key` absente, masquage sur le jeton seul.
+    #[must_use]
+    const fn tolere_cle_absente(self) -> bool {
+        matches!(self, Self::External)
     }
 }
 
@@ -716,6 +747,38 @@ pub(crate) async fn assemble_turn(
     assemble_with(deps, caller, kind, agent_id, session, token, lease, &[], origin).await
 }
 
+/// Assemblage du chemin externe (`./external.sdd`, `SessionManager::external_run_pad`) : même
+/// configuration qu'un tour ordinaire (origine humaine, jeton fourni par l'appelant, bail
+/// **absent** — le pad hors tour prend son propre permis dans sa `TurnConfig`), mais une
+/// référence de clé que le résolveur refuse n'interrompt pas l'assemblage : `api_key` absente,
+/// masquage sur le jeton seul.
+///
+/// # Errors
+///
+/// Les mêmes que [`assemble_session`], moins le refus de clé non résolue (tolérée sur ce chemin).
+pub(crate) async fn assemble_external(
+    deps: &AssembleDeps,
+    caller: &CallerPrincipal,
+    kind: SessionKind,
+    agent_id: &str,
+    session: &SessionId,
+    token: Option<Zeroizing<String>>,
+) -> Result<AssembledSession, LymailleError> {
+    assemble_with(
+        deps,
+        caller,
+        kind,
+        agent_id,
+        session,
+        token,
+        None,
+        &[],
+        TurnOrigin::External,
+    )
+    .await
+    .map_err(|error| error.source)
+}
+
 /// Stratégie de compaction d'une session (`./assemble.sdd`, amendement du 2026-12-03 (b)) : le
 /// résumé passe par le fournisseur de la session, avec le profil de la session ; le rejeu du
 /// raisonnement suit ce même profil.
@@ -759,7 +822,9 @@ async fn assemble_with(
     // d'inférence — la référence d'auth n'est résolue qu'ici, à la construction du client
     // (`DEC-16`). Étape 3 (`DEC-32`) : la définition ne porte plus de modules, plus de
     // `check_grants` sur elle — le droit se lit sur les dépendances des toolsets (étape 4 bis).
-    let resolved = resolve_inference(deps, caller, agent_id).await?;
+    // Origine externe (`./external.sdd`) : une référence de clé refusée n'interrompt pas
+    // l'assemblage (`tolere_cle_absente`).
+    let resolved = resolve_inference_cle(deps, caller, agent_id, origin.tolere_cle_absente()).await?;
     // Étape 4 : toolsets actifs du contexte lié (immuable, porté par l'état persisté — `DEC-28`),
     // complétés par les ajouts de l'hôte pour l'appelant (issue #116, DSD `DEC-36`), restreints
     // pour un sous-agent par `select_toolsets` ; les noms ignorés de la restriction et les noms
@@ -1031,16 +1096,31 @@ struct Resolved {
     client: Arc<dyn DynInference>,
 }
 
+/// Enveloppe à trois arguments de [`resolve_inference_cle`] — **test seulement** : le chemin de
+/// production passe par [`resolve_inference_cle`] (l'origine porte la tolérance), les tests
+/// d'`./assemble.rs` appellent la forme sans tolérance.
+#[cfg(test)]
+async fn resolve_inference(
+    deps: &AssembleDeps,
+    caller: &CallerPrincipal,
+    agent_id: &str,
+) -> Result<Resolved, AssembleError> {
+    resolve_inference_cle(deps, caller, agent_id, false).await
+}
+
 /// Stores liés au sujet de l'appelant (routage `owner_id` de `../store/toolset.rs` — un contexte,
 /// un toolset ou une ligne d'autrui est introuvable par construction), définition relue, puis
 /// profil et provider ; la référence d'auth n'est résolue qu'ici, à la construction du client
 /// (`DEC-16`). Étape 3 (`DEC-32`) : la définition ne porte plus de modules — aucun `check_grants`
 /// ici, le droit se contrôle sur les dépendances des toolsets à l'étape 4 bis de
-/// `assemble_with`.
-async fn resolve_inference(
+/// `assemble_with`. `tolere_cle` vrai ⇒ une référence de clé que le résolveur refuse rend
+/// `api_key` **absente** au lieu d'échouer l'assemblage (chemin externe, `./external.sdd`) ;
+/// faux ⇒ l'erreur remonte taguée `ProviderUnavailable`, comme avant.
+async fn resolve_inference_cle(
     deps: &AssembleDeps,
     caller: &CallerPrincipal,
     agent_id: &str,
+    tolere_cle: bool,
 ) -> Result<Resolved, AssembleError> {
     let stores = match &deps.host {
         Some(host) => {
@@ -1126,14 +1206,20 @@ async fn resolve_inference(
         })?;
     // La référence d'auth du provider est résolue **sous le sujet de l'appelant**
     // (`resolve_for`, tâche 2026-12-24, `../secret.sdd`) : une clé par utilisateur est rendue
-    // pour le propriétaire de la session, jamais pour un sujet absent.
+    // pour le propriétaire de la session, jamais pour un sujet absent. Origine externe
+    // (`./external.sdd`) : une référence refusée n'interrompt pas l'assemblage — `api_key`
+    // absente, masquage sur le jeton seul ; trace à message fixe, jamais le contenu.
     let api_key: Option<Zeroizing<String>> = match provider.auth() {
-        Some(reference) => Some(
-            deps.secrets
-                .resolve_for(reference, &caller.subject)
-                .await
-                .map_err(|error| au_pas(AssembleStep::ProviderUnavailable, error))?,
-        ),
+        Some(reference) => match deps.secrets.resolve_for(reference, &caller.subject).await {
+            Ok(key) => Some(key),
+            Err(_) if tolere_cle => {
+                tracing::warn!("lymaille assemble: provider key unresolved on the external path");
+                None
+            }
+            Err(error) => {
+                return Err(au_pas(AssembleStep::ProviderUnavailable, error));
+            }
+        },
         None => None,
     };
     let client = deps.inference.make(
@@ -1147,6 +1233,30 @@ async fn resolve_inference(
         api_key,
         client,
     })
+}
+
+/// Le `Redactor` de la session du chemin externe (`./external.sdd`, consommé par
+/// `SessionManager::external_record`) : la clé du provider du profil de l'agent `agent_id`,
+/// résolue sous le sujet de l'appelant par la chaîne definition → profil → provider →
+/// `resolve_for` de [`resolve_inference_cle`] (étapes 1 à 3), posée sur le `Redactor` — pas de
+/// jeton sur ce chemin. Une référence de clé refusée n'interrompt pas (`tolere_cle` vrai) :
+/// `api_key` absente, masquage sur rien. Le client d'inférence construit par
+/// [`resolve_inference_cle`] est jeté : seule la clé sert ici.
+///
+/// # Errors
+///
+/// Les erreurs de la chaîne definition → profil → provider ([`AssembleStep::AgentUnavailable`],
+/// [`AssembleStep::ProfileMissing`], [`AssembleStep::ProviderUnavailable`]) — jamais la clé
+/// refusée.
+pub(crate) async fn redactor_externe(
+    deps: &AssembleDeps,
+    caller: &CallerPrincipal,
+    agent_id: &str,
+) -> Result<::lymaille::Redactor, LymailleError> {
+    let resolved = resolve_inference_cle(deps, caller, agent_id, true)
+        .await
+        .map_err(|error| error.source)?;
+    Ok(configured_redactor(resolved.api_key.as_ref(), None))
 }
 
 /// Étape 4 : le périmètre de la session — toolsets actifs (sélection du contexte), contexte
