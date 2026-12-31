@@ -16,6 +16,13 @@
 //! touchées. Amendement 0.11.0 images : elle retire aussi les lignes de `miryad_lymaille_images`
 //! dont `session_id` désigne une session purgée — une seule requête, même patron
 //! (`PurgeReport::session_images`).
+//!
+//! Amendement 0.14.0 : `delete_sessions` supprime, pour les seules sessions d'un `subject` parmi
+//! des identifiants donnés — et leurs sous-sessions (`<id>-…` du même `subject`) — les mêmes
+//! lignes que `purge_sessions`, rattachées aux sessions visées plutôt qu'à un âge ; un
+//! identifiant inconnu ou d'autrui est ignoré sans erreur.
+
+use std::collections::BTreeSet;
 
 use sea_orm::ConnectionTrait;
 use sea_orm::DatabaseConnection;
@@ -45,6 +52,15 @@ const MEMORIES_TABLE: &str = "miryad_lymaille_memories";
 
 /// Table des images, nom complet (`../migration.sdd`, amendement 0.11.0 images).
 const IMAGES_TABLE: &str = "miryad_lymaille_images";
+
+/// Table des erreurs de script, nom complet (`./audit.sdd`).
+const SCRIPT_ERRORS_TABLE: &str = "miryad_lymaille_script_errors";
+
+/// Table du journal d'écritures, nom complet (`./write_journal.sdd`).
+const WRITE_JOURNAL_TABLE: &str = "miryad_lymaille_write_journal";
+
+/// Table du journal de session, nom complet (`./events.sdd`).
+const SESSION_EVENTS_TABLE: &str = "miryad_lymaille_session_events";
 
 /// Rétention par défaut proposée à l'application (`./purge.sdd`) : 30 jours.
 pub const DEFAULT_RETENTION: Duration = Duration::days(30);
@@ -168,10 +184,177 @@ pub async fn purge_sessions(
     })
 }
 
+/// Supprime les sessions demandées (`./purge.sdd`, 0.14.0) : pour les seules sessions de
+/// `subject` parmi `ids`, les mêmes lignes que [`purge_sessions`] (mémoires de session, images,
+/// état, erreurs de script, journal d'écritures, événements du journal de session), plus les
+/// lignes de leurs sessions de sous-agent — identifiants `<id>-…` du même `subject`. Un
+/// identifiant inconnu ou d'autrui est ignoré sans erreur ; les agents, toolsets, contextes et
+/// mémoires d'un autre niveau ne sont jamais touchés. Chaque suppression dans sa propre requête,
+/// sans transaction englobante ; idempotente — un second appel immédiat rend des zéros.
+///
+/// # Errors
+///
+/// [`LymailleError::Store`] (`MRD-LYMAILLE-009`) : panne de la base, texte expurgé (règle 5 de
+/// `./mod.sdd`).
+// `./purge.sdd` 0.14.0 : consommateur `POST /conversations/delete` de `../http/routes.sdd`,
+// pas encore livré — aucun utilisateur hors tests jusqu'à cette route.
+#[allow(dead_code)]
+pub(crate) async fn delete_sessions(
+    db: &DatabaseConnection,
+    subject: &str,
+    ids: &[String],
+) -> Result<PurgeReport, LymailleError> {
+    if ids.is_empty() {
+        return Ok(empty_report());
+    }
+    // Résolution des cibles : les sessions de `subject` parmi `ids` — un identifiant inconnu ou
+    // d'autrui n'y rend aucune ligne, il est ignoré sans erreur — plus leurs sous-sessions,
+    // identifiants `<id>-…` du même `subject`. Le rapprochement de préfixe se fait en Rust : les
+    // identifiants de session sont des textes libres (`SessionId` ne refuse que le vide), un
+    // préfixe en `LIKE` y croiserait les jokers `%` et `_`.
+    let select = Query::select()
+        .column(Alias::new("session_id"))
+        .from(Alias::new(SESSIONS_TABLE))
+        .and_where(Expr::col(Alias::new("subject")).eq(subject))
+        .to_owned();
+    let rows = db
+        .query_all(&select)
+        .await
+        .map_err(|error| LymailleError::Store(db_text(&error)))?;
+    let requested: BTreeSet<&str> = ids.iter().map(String::as_str).collect();
+    let mut owned: BTreeSet<String> = BTreeSet::new();
+    let mut seen: Vec<String> = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let id: String = row
+            .try_get("", "session_id")
+            .map_err(|error| LymailleError::Store(db_text(&error)))?;
+        if requested.contains(id.as_str()) {
+            owned.insert(id.clone());
+        }
+        seen.push(id);
+    }
+    if owned.is_empty() {
+        return Ok(empty_report());
+    }
+    let prefixes: Vec<String> = owned.iter().map(|id| format!("{id}-")).collect();
+    let targets: Vec<String> = seen
+        .into_iter()
+        .filter(|id| {
+            owned.contains(id.as_str()) || prefixes.iter().any(|prefix| id.starts_with(prefix.as_str()))
+        })
+        .collect();
+    // Les mêmes lignes que [`purge_sessions`], rattachées aux cibles plutôt qu'à un âge ; même
+    // ordre (les traces avant l'état), chaque suppression dans sa propre requête.
+    let session_memories = delete_rows(
+        db,
+        MEMORIES_TABLE,
+        vec![
+            Expr::col(Alias::new("subject")).eq(subject),
+            Expr::col(Alias::new("level")).eq(MemoryLevel::Session.as_str()),
+            Expr::col(Alias::new("reference")).is_in(targets.iter().cloned()),
+        ],
+    )
+    .await?;
+    let session_images = delete_rows(
+        db,
+        IMAGES_TABLE,
+        vec![Expr::col(Alias::new("session_id")).is_in(targets.iter().cloned())],
+    )
+    .await?;
+    let sessions = delete_rows(
+        db,
+        SESSIONS_TABLE,
+        vec![
+            Expr::col(Alias::new("subject")).eq(subject),
+            Expr::col(Alias::new("session_id")).is_in(targets.iter().cloned()),
+        ],
+    )
+    .await?;
+    let script_errors = delete_rows(
+        db,
+        SCRIPT_ERRORS_TABLE,
+        vec![
+            Expr::col(Alias::new("subject")).eq(subject),
+            Expr::col(Alias::new("session_id")).is_in(targets.iter().cloned()),
+        ],
+    )
+    .await?;
+    // Le journal d'écritures se range par (`run_key`, `step_key`) : la ligne d'un run délégué
+    // porte la session parente en `run_key` et la session du run en `step_key`
+    // (`../../workflow/subagent_step.sdd`). Deux requêtes, des ensembles de lignes disjoints : la
+    // première retire ses lignes, la seconde ne voit que les autres.
+    let journal_runs = delete_rows(
+        db,
+        WRITE_JOURNAL_TABLE,
+        vec![Expr::col(Alias::new("run_key")).is_in(targets.iter().cloned())],
+    )
+    .await?;
+    let journal_steps = delete_rows(
+        db,
+        WRITE_JOURNAL_TABLE,
+        vec![Expr::col(Alias::new("step_key")).is_in(targets.iter().cloned())],
+    )
+    .await?;
+    // Somme de deux comptages de lignes disjoints : aucun débordement possible (un `u64` de
+    // lignes d'une table).
+    let write_journal = journal_runs.saturating_add(journal_steps);
+    let session_events = delete_rows(
+        db,
+        SESSION_EVENTS_TABLE,
+        vec![Expr::col(Alias::new("session_id")).is_in(targets.iter().cloned())],
+    )
+    .await?;
+    Ok(PurgeReport {
+        sessions,
+        script_errors,
+        write_journal,
+        session_events,
+        session_memories,
+        session_images,
+    })
+}
+
+/// Rapport à zéro — aucune cible supprimée (`./purge.sdd`).
+fn empty_report() -> PurgeReport {
+    PurgeReport {
+        sessions: 0,
+        script_errors: 0,
+        write_journal: 0,
+        session_events: 0,
+        session_memories: 0,
+        session_images: 0,
+    }
+}
+
+/// Suppression d'une table avec ses conditions — chaque requête de [`delete_sessions`] ; rend le
+/// nombre de lignes supprimées.
+///
+/// # Errors
+///
+/// [`LymailleError::Store`] (`MRD-LYMAILLE-009`) : panne de la base, texte expurgé (règle 5 de
+/// `./mod.sdd`).
+async fn delete_rows(
+    db: &DatabaseConnection,
+    table: &str,
+    conditions: Vec<Expr>,
+) -> Result<u64, LymailleError> {
+    let mut statement = Query::delete();
+    statement.from_table(Alias::new(table));
+    for condition in conditions {
+        statement.and_where(condition);
+    }
+    db.execute(&statement)
+        .await
+        .map_err(|error| LymailleError::Store(db_text(&error)))
+        .map(|result| result.rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
     use super::DEFAULT_RETENTION;
     use super::PurgeReport;
+    use super::delete_sessions;
+    use super::empty_report;
     use super::purge_sessions;
     use crate::lymaille::store::test_support::test_db;
     use sea_orm::ConnectionTrait as _;
@@ -639,5 +822,193 @@ mod tests {
         ))
         .await
         .expect("ligne du journal de session insérée");
+    }
+
+    /// Erreur de script posée brutalement pour le sujet donné (`./purge.sdd`, 0.14.0 — même motif
+    /// que [`insert_script_error`], qui fixe `alice`).
+    async fn insert_script_error_for(db: &DatabaseConnection, subject: &str, session_id: &str, at: &str) {
+        db.execute_unprepared(&format!(
+            "INSERT INTO miryad_lymaille_script_errors (subject, session_id, turn, class, text, at) \
+             VALUES ('{subject}', '{session_id}', NULL, 'runtime', 'erreur masquée', '{at}')"
+        ))
+        .await
+        .expect("ligne d'audit de test insérée");
+    }
+
+    /// Identifiants de session restants, triés.
+    async fn remaining_session_ids(db: &DatabaseConnection) -> Vec<String> {
+        let rows = db
+            .query_all(
+                &Query::select()
+                    .column(Alias::new("session_id"))
+                    .from(Alias::new("miryad_lymaille_sessions"))
+                    .to_owned(),
+            )
+            .await
+            .expect("relecture des sessions");
+        let mut ids: Vec<String> = rows
+            .iter()
+            .map(|row| row.try_get("", "session_id").expect("colonne session_id"))
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// Fixture du `Scenario` « supprimer ses sessions » : deux sessions d'Ana dont une a une
+    /// sous-session, une session de Bob, chacune avec ses traces — erreurs de script, journal
+    /// d'écritures, journal de session, images, mémoires de session — plus les mémoires utilisateur
+    /// et partagée d'Ana et un agent et un toolset anciens (`Must not` : jamais touchés).
+    async fn seed_delete_sessions_fixture(db: &DatabaseConnection) {
+        insert_session(db, "ana", "s-ana-1", &ago(40)).await;
+        insert_session(db, "ana", "s-ana-1-abc", &ago(40)).await;
+        insert_session(db, "ana", "s-ana-2", &ago(1)).await;
+        insert_session(db, "bob", "s-bob-1", &ago(1)).await;
+
+        insert_script_error_for(db, "ana", "s-ana-1", &ago(40)).await;
+        insert_script_error_for(db, "ana", "s-ana-1-abc", &ago(40)).await;
+        insert_script_error_for(db, "ana", "s-ana-2", &ago(1)).await;
+        insert_script_error_for(db, "bob", "s-bob-1", &ago(1)).await;
+
+        insert_journal_row(db, "s-ana-1", "s-ana-1", "op-1", &ago(40)).await;
+        insert_journal_row(db, "s-ana-1", "s-ana-1-abc", "op-2", &ago(40)).await;
+        insert_journal_row(db, "run-hors", "s-ana-1-abc", "op-5", &ago(40)).await;
+        insert_journal_row(db, "s-ana-2", "s-ana-2", "op-3", &ago(1)).await;
+        insert_journal_row(db, "s-bob-1", "s-bob-1", "op-4", &ago(1)).await;
+
+        insert_journal_event(db, "s-ana-1", 1, &ago(40)).await;
+        insert_journal_event(db, "s-ana-1-abc", 1, &ago(40)).await;
+        insert_journal_event(db, "s-ana-2", 1, &ago(1)).await;
+        insert_journal_event(db, "s-bob-1", 1, &ago(1)).await;
+
+        insert_image(db, "s-ana-1", "img-ana-1").await;
+        insert_image(db, "s-ana-1-abc", "img-ana-1-sub").await;
+        insert_image(db, "s-ana-2", "img-ana-2").await;
+        insert_image(db, "s-bob-1", "img-bob-1").await;
+
+        insert_memory(db, "ana", "session", "s-ana-1", "m-ana-1").await;
+        insert_memory(db, "ana", "session", "s-ana-1-abc", "m-ana-1-sub").await;
+        insert_memory(db, "ana", "session", "s-ana-2", "m-ana-2").await;
+        insert_memory(db, "bob", "session", "s-bob-1", "m-bob-1").await;
+        // Mémoires d'un autre niveau : jamais touchées (`Must not`).
+        insert_memory(db, "ana", "user", "ana", "m-ana-user").await;
+        insert_memory(db, "ana", "shared", "s-ana-1", "m-ana-shared").await;
+
+        // Agent et toolset anciens : jamais touchés (`Must not`).
+        let old = ago(40);
+        db.execute_unprepared(&format!(
+            "INSERT INTO miryad_lymaille_agents (owner_id, agent_id, kind, profile, definition, created_at) \
+             VALUES (1, 'vieux', 'work', 'qwen', '{{}}', '{old}')"
+        ))
+        .await
+        .expect("agent privé ancien inséré");
+        db.execute_unprepared(&format!(
+            "INSERT INTO miryad_lymaille_toolsets (owner_id, toolset_id, version, active, draft, created_at) \
+             VALUES (1, 'vieux-ts', '1.0.0', NULL, NULL, '{old}')"
+        ))
+        .await
+        .expect("toolset privé ancien inséré");
+    }
+
+    /// `Scenario` « supprimer ses sessions » (0.14.0) : deux sessions d'Ana dont une a une
+    /// sous-session, et une session de Bob ; `delete_sessions` pour Ana avec la première et celle
+    /// de Bob — la première et sa sous-session n'ont plus aucune ligne, la seconde d'Ana et celle
+    /// de Bob sont intactes. L'identifiant de Bob est d'autrui : ignoré sans erreur. Les agents,
+    /// toolsets et mémoires d'un autre niveau ne sont jamais touchés (`Must not`).
+    #[tokio::test]
+    async fn delete_sessions_removes_a_session_and_its_sub_session() {
+        let db = test_db().await;
+        seed_delete_sessions_fixture(&db).await;
+
+        let report = delete_sessions(&db, "ana", &["s-ana-1".to_string(), "s-bob-1".to_string()])
+            .await
+            .expect("la suppression réussit, l'identifiant de Bob est ignoré sans erreur");
+        assert_eq!(
+            report,
+            PurgeReport {
+                sessions: 2,
+                script_errors: 2,
+                write_journal: 3,
+                session_events: 2,
+                session_memories: 2,
+                session_images: 2,
+            },
+            "la première et sa sous-session, et rien d'autre : {report:?}"
+        );
+
+        assert_eq!(
+            remaining_session_ids(&db).await,
+            vec!["s-ana-2".to_string(), "s-bob-1".to_string()],
+            "la seconde d'Ana et celle de Bob sont intactes"
+        );
+        assert_eq!(
+            count_all(&db, "miryad_lymaille_script_errors").await,
+            2,
+            "les erreurs de script des sessions conservées restent"
+        );
+        assert_eq!(
+            count_all(&db, "miryad_lymaille_write_journal").await,
+            2,
+            "les entrées de journal des sessions conservées restent"
+        );
+        assert_eq!(
+            count_all(&db, "miryad_lymaille_session_events").await,
+            2,
+            "les événements des sessions conservées restent"
+        );
+        assert_eq!(
+            count_all(&db, "miryad_lymaille_images").await,
+            2,
+            "les images des sessions conservées restent"
+        );
+        assert_eq!(
+            count_all(&db, "miryad_lymaille_memories").await,
+            4,
+            "les mémoires des sessions conservées, la mémoire utilisateur et la mémoire partagée \
+             d'Ana restent"
+        );
+        assert_eq!(
+            count_all(&db, "miryad_lymaille_agents").await,
+            1,
+            "l'agent ancien existe encore"
+        );
+        assert_eq!(
+            count_all(&db, "miryad_lymaille_toolsets").await,
+            1,
+            "le toolset ancien existe encore"
+        );
+
+        let second = delete_sessions(&db, "ana", &["s-ana-1".to_string(), "s-bob-1".to_string()])
+            .await
+            .expect("la suppression est idempotente");
+        assert_eq!(second, empty_report(), "un second appel immédiat rend des zéros");
+    }
+
+    /// `Must` (0.14.0) : « un identifiant inconnu … est ignoré sans erreur » — la session
+    /// d'Ana demandée avec un identifiant inconnu part quand même, l'inconnu ne supprime rien.
+    #[tokio::test]
+    async fn an_unknown_identifier_is_ignored_without_error() {
+        let db = test_db().await;
+        insert_session(&db, "ana", "s-ana-1", &ago(40)).await;
+        insert_memory(&db, "ana", "session", "s-ana-1", "m-ana-1").await;
+
+        let report = delete_sessions(&db, "ana", &["s-inconnu".to_string(), "s-ana-1".to_string()])
+            .await
+            .expect("un identifiant inconnu est ignoré sans erreur");
+        assert_eq!(
+            report,
+            PurgeReport {
+                sessions: 1,
+                script_errors: 0,
+                write_journal: 0,
+                session_events: 0,
+                session_memories: 1,
+                session_images: 0,
+            },
+            "seule la session d'Ana part : {report:?}"
+        );
+        assert!(
+            remaining_session_ids(&db).await.is_empty(),
+            "la session d'Ana est partie"
+        );
     }
 }
