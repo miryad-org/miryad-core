@@ -21,6 +21,7 @@ use crate::auth::AuthPrincipal;
 use crate::auth::PrincipalSource;
 use crate::lymaille::error::LymailleError;
 use crate::lymaille::http::sse;
+use crate::lymaille::interactive::hub::SubscriptionError;
 use crate::lymaille::interactive::manager::SessionManager;
 
 use crate::auth::MiryadAuthState;
@@ -2545,6 +2546,41 @@ async fn corps_refuses() {
     let items = body["items"].as_array().expect("items");
     assert_eq!(items.len(), 1, "rien n'est supprimé : {items:?}");
     assert_eq!(items[0]["id"], json!(session.id.as_str()));
+}
+
+/// `Must` 0.14.0 (`./routes.sdd`) : « la session supprimée est d'abord fermée dans le
+/// gestionnaire ». La fermeture du gestionnaire ferme le canal du hub — un abonné reçoit
+/// `Closed`. L'ordre est preuve par la fermeture elle-même : la suppression efface la ligne et
+/// `close` exige une session lisible — une suppression **avant** la fermeture la rendrait
+/// silencieuse (session absente) et le canal resterait ouvert.
+#[tokio::test(flavor = "multi_thread")]
+async fn la_session_supprimee_est_dabord_fermee() {
+    let (db, hub, manager) = setup().await;
+    let alice = token_for(&db, "alice").await;
+    let session = manager.open("alice", "c1", None).await.expect("session ouverte");
+
+    // Abonné avant la suppression : seul `close` du gestionnaire ferme son canal.
+    let mut abonnement = hub.subscribe("alice", &session.id);
+
+    let (status, body) = serve_json(
+        app(manager.clone(), db.clone()),
+        post_json(
+            "/api/v1/lymaille/conversations/delete",
+            &alice,
+            &json!({ "ids": [session.id.as_str()] }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "la suppression réussit : {body}");
+    assert_eq!(body["deleted"], json!(1), "la session est supprimée");
+
+    let recu = tokio::time::timeout(std::time::Duration::from_secs(2), abonnement.recv()).await;
+    assert!(
+        matches!(recu, Ok(Err(SubscriptionError::Closed))),
+        "la session supprimée a d'abord été fermée dans le gestionnaire — son canal est fermé \
+         (une fermeture après la suppression serait silencieuse et laisserait le canal ouvert) : \
+         {recu:?}"
+    );
 }
 
 /// Persiste un état de fixture chez `subject` (généralise `persister_chez_alice` : les tests

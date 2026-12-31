@@ -20,7 +20,8 @@
 //! Amendement 0.14.0 : `delete_sessions` supprime, pour les seules sessions d'un `subject` parmi
 //! des identifiants donnés — et leurs sous-sessions (`<id>-…` du même `subject`) — les mêmes
 //! lignes que `purge_sessions`, rattachées aux sessions visées plutôt qu'à un âge ; un
-//! identifiant inconnu ou d'autrui est ignoré sans erreur.
+//! identifiant inconnu ou d'autrui est ignoré sans erreur. Les listes d'identifiants passées à la
+//! base sont découpées par lots de 500 (limite de paramètres des moteurs).
 
 use std::collections::BTreeSet;
 
@@ -190,7 +191,9 @@ pub async fn purge_sessions(
 /// lignes de leurs sessions de sous-agent — identifiants `<id>-…` du même `subject`. Un
 /// identifiant inconnu ou d'autrui est ignoré sans erreur ; les agents, toolsets, contextes et
 /// mémoires d'un autre niveau ne sont jamais touchés. Chaque suppression dans sa propre requête,
-/// sans transaction englobante ; idempotente — un second appel immédiat rend des zéros.
+/// sans transaction englobante ; idempotente — un second appel immédiat rend des zéros. Les
+/// listes d'identifiants passées à la base sont découpées par lots de 500 (limite de paramètres
+/// des moteurs).
 ///
 /// # Errors
 ///
@@ -241,66 +244,47 @@ pub(crate) async fn delete_sessions(
         })
         .collect();
     // Les mêmes lignes que [`purge_sessions`], rattachées aux cibles plutôt qu'à un âge ; même
-    // ordre (les traces avant l'état), chaque suppression dans sa propre requête.
-    let session_memories = delete_rows(
+    // ordre (les traces avant l'état), chaque suppression dans sa propre requête, les listes
+    // d'identifiants découpées par lots de 500 (`Must`, limite de paramètres des moteurs).
+    let session_memories = delete_rows_in_batches(
         db,
         MEMORIES_TABLE,
-        vec![
+        &[
             Expr::col(Alias::new("subject")).eq(subject),
             Expr::col(Alias::new("level")).eq(MemoryLevel::Session.as_str()),
-            Expr::col(Alias::new("reference")).is_in(targets.iter().cloned()),
         ],
+        "reference",
+        &targets,
     )
     .await?;
-    let session_images = delete_rows(
-        db,
-        IMAGES_TABLE,
-        vec![Expr::col(Alias::new("session_id")).is_in(targets.iter().cloned())],
-    )
-    .await?;
-    let sessions = delete_rows(
+    let session_images = delete_rows_in_batches(db, IMAGES_TABLE, &[], "session_id", &targets).await?;
+    let sessions = delete_rows_in_batches(
         db,
         SESSIONS_TABLE,
-        vec![
-            Expr::col(Alias::new("subject")).eq(subject),
-            Expr::col(Alias::new("session_id")).is_in(targets.iter().cloned()),
-        ],
+        &[Expr::col(Alias::new("subject")).eq(subject)],
+        "session_id",
+        &targets,
     )
     .await?;
-    let script_errors = delete_rows(
+    let script_errors = delete_rows_in_batches(
         db,
         SCRIPT_ERRORS_TABLE,
-        vec![
-            Expr::col(Alias::new("subject")).eq(subject),
-            Expr::col(Alias::new("session_id")).is_in(targets.iter().cloned()),
-        ],
+        &[Expr::col(Alias::new("subject")).eq(subject)],
+        "session_id",
+        &targets,
     )
     .await?;
     // Le journal d'écritures se range par (`run_key`, `step_key`) : la ligne d'un run délégué
     // porte la session parente en `run_key` et la session du run en `step_key`
     // (`../../workflow/subagent_step.sdd`). Deux requêtes, des ensembles de lignes disjoints : la
     // première retire ses lignes, la seconde ne voit que les autres.
-    let journal_runs = delete_rows(
-        db,
-        WRITE_JOURNAL_TABLE,
-        vec![Expr::col(Alias::new("run_key")).is_in(targets.iter().cloned())],
-    )
-    .await?;
-    let journal_steps = delete_rows(
-        db,
-        WRITE_JOURNAL_TABLE,
-        vec![Expr::col(Alias::new("step_key")).is_in(targets.iter().cloned())],
-    )
-    .await?;
+    let journal_runs = delete_rows_in_batches(db, WRITE_JOURNAL_TABLE, &[], "run_key", &targets).await?;
+    let journal_steps = delete_rows_in_batches(db, WRITE_JOURNAL_TABLE, &[], "step_key", &targets).await?;
     // Somme de deux comptages de lignes disjoints : aucun débordement possible (un `u64` de
     // lignes d'une table).
     let write_journal = journal_runs.saturating_add(journal_steps);
-    let session_events = delete_rows(
-        db,
-        SESSION_EVENTS_TABLE,
-        vec![Expr::col(Alias::new("session_id")).is_in(targets.iter().cloned())],
-    )
-    .await?;
+    let session_events =
+        delete_rows_in_batches(db, SESSION_EVENTS_TABLE, &[], "session_id", &targets).await?;
     Ok(PurgeReport {
         sessions,
         script_errors,
@@ -323,27 +307,44 @@ fn empty_report() -> PurgeReport {
     }
 }
 
-/// Suppression d'une table avec ses conditions — chaque requête de [`delete_sessions`] ; rend le
-/// nombre de lignes supprimées.
+/// Nombre maximal d'identifiants d'un lot dans les requêtes `IN` de [`delete_sessions`]
+/// (`Must` de `./purge.sdd`, 0.14.0) : 500 — la limite de paramètres liée des moteurs.
+const ID_BATCH_MAX: usize = 500;
+
+/// Suppression d'une table par lots d'identifiants — chaque requête de [`delete_sessions`] ;
+/// rend le nombre total de lignes supprimées. Les conditions fixes (hors `IN`) se répètent à
+/// chaque lot ; les identifiants des lots sont disjoints, donc chaque ligne ne satisfait qu'un
+/// lot et la somme des comptages est exacte.
 ///
 /// # Errors
 ///
 /// [`LymailleError::Store`] (`MRD-LYMAILLE-009`) : panne de la base, texte expurgé (règle 5 de
 /// `./mod.sdd`).
-async fn delete_rows(
+async fn delete_rows_in_batches(
     db: &DatabaseConnection,
     table: &str,
-    conditions: Vec<Expr>,
+    fixe: &[Expr],
+    colonne: &str,
+    targets: &[String],
 ) -> Result<u64, LymailleError> {
-    let mut statement = Query::delete();
-    statement.from_table(Alias::new(table));
-    for condition in conditions {
-        statement.and_where(condition);
+    let mut total: u64 = 0;
+    for lot in targets.chunks(ID_BATCH_MAX) {
+        let mut statement = Query::delete();
+        statement.from_table(Alias::new(table));
+        for condition in fixe {
+            statement.and_where(condition.clone());
+        }
+        statement.and_where(Expr::col(Alias::new(colonne)).is_in(lot.iter().cloned()));
+        let supprimees = db
+            .execute(&statement)
+            .await
+            .map_err(|error| LymailleError::Store(db_text(&error)))?
+            .rows_affected();
+        // Somme de comptages de lignes d'une même table : aucun débordement possible (un `u64`
+        // de lignes).
+        total = total.saturating_add(supprimees);
     }
-    db.execute(&statement)
-        .await
-        .map_err(|error| LymailleError::Store(db_text(&error)))
-        .map(|result| result.rows_affected())
+    Ok(total)
 }
 
 #[cfg(test)]
@@ -1006,6 +1007,53 @@ mod tests {
         assert!(
             remaining_session_ids(&db).await.is_empty(),
             "la session d'Ana est partie"
+        );
+    }
+
+    /// `Scenario` « un identifiant voisin n'est pas une sous-session » (0.14.0) : les sessions
+    /// `s-ana-1`, sa sous-session `s-ana-1-run-1` et la session `s-ana-10` d'Ana —
+    /// `delete_sessions` pour Ana avec `s-ana-1` : `s-ana-10` est intacte. Le préfixe d'une
+    /// sous-session se termine par `-` ; un identifiant voisin qui prolonge le dernier chiffre
+    /// (`s-ana-10` plutôt que `s-ana-1-…`) n'est pas une sous-session.
+    #[tokio::test]
+    async fn a_neighbouring_identifier_is_not_a_sub_session() {
+        let db = test_db().await;
+        insert_session(&db, "ana", "s-ana-1", &ago(40)).await;
+        insert_session(&db, "ana", "s-ana-1-run-1", &ago(40)).await;
+        insert_session(&db, "ana", "s-ana-10", &ago(1)).await;
+
+        let report = delete_sessions(&db, "ana", &["s-ana-1".to_string()])
+            .await
+            .expect("la suppression réussit");
+        assert_eq!(
+            report.sessions, 2,
+            "la session et sa sous-session partent : {report:?}"
+        );
+        assert_eq!(
+            remaining_session_ids(&db).await,
+            vec!["s-ana-10".to_string()],
+            "`s-ana-10` est intacte : le voisin d'identifiant n'est pas une sous-session"
+        );
+    }
+
+    /// `Scenario` « supprimer beaucoup de sessions » (0.14.0) : 1200 sessions d'Ana supprimées
+    /// d'un coup — les listes d'identifiants passées à la base sont découpées par lots de 500
+    /// (`Must`, limite de paramètres des moteurs) ; aucune ne reste.
+    #[tokio::test]
+    async fn deleting_many_sessions_at_once() {
+        let db = test_db().await;
+        let ids: Vec<String> = (0..1200).map(|numero| format!("s-ana-{numero}")).collect();
+        for id in &ids {
+            insert_session(&db, "ana", id, &ago(1)).await;
+        }
+
+        let report = delete_sessions(&db, "ana", &ids)
+            .await
+            .expect("la suppression des 1200 sessions réussit");
+        assert_eq!(report.sessions, 1200, "les 1200 sessions partent : {report:?}");
+        assert!(
+            remaining_session_ids(&db).await.is_empty(),
+            "aucune ne reste : les lots de 500 identifiants respectent la limite des moteurs"
         );
     }
 }
