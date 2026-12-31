@@ -33,6 +33,14 @@ Must:
   Un tour ordinaire (`send`, `send_with_images`, reprise ; donc `POST /conversations/{id}/messages`) est refusé sur une session
     externe par `InvalidDefinition("external session does not accept turns")` ; une session non externe est refusée aux fonctions
     `external_*` comme une session inconnue.
+  0.14.0, exclusivité : `external_record` et `external_run_pad` d'une même session sont sérialisés par le gestionnaire (verrou par
+    session, chargement compris) : un enregistrement demandé pendant un pad attend sa fin, et aucune entrée n'est perdue. Chacun
+    tient le permis de session d'un tour ordinaire (porte et `turn_lock`) : la session est vue « en tour » (suppression refusée)
+    et ne peut pas réapparaître après suppression ; permis refusé : `Conflict("turn active")`.
+  0.14.0, `call_id` et nom d'outil d'une entrée sont masqués par le même `redactor` que les textes.
+  0.14.0, l'assemblage externe ne monte aucune surveillance (rien ne pourrait réveiller la session). Une session fermée est refusée
+    aux fonctions `external_*` comme à `send`. `external_record` ne reçoit pas de jeton : il masque la clé du fournisseur quand elle
+    se résout, et les motifs du `redactor`.
 
 Must not:
   Exécuter un script sans le contrôle de propriété de la session ; journaliser un script, un résultat ou un jeton.
@@ -59,5 +67,29 @@ Scenario: pas de tour ordinaire sur une session externe
   When un message est envoyé par la route ordinaire
   Then le refus est à message fixe et aucune requête ne part au modèle
 
+Scenario: un enregistrement pendant un pad n'est pas perdu
+  Given un pad bloqué dans une fonction du contexte
+  When `external_record` est appelé, puis le pad libéré
+  Then l'état final porte les entrées enregistrées et les variables du pad
+
+Scenario: pas de suppression pendant un pad
+  Given un pad bloqué
+  When la suppression de la session est demandée
+  Then elle est refusée comme pour un tour actif, et réussit après la fin du pad
+
+Scenario: les refus des fonctions externes
+  Given une session ordinaire d'Ana, une session externe d'Ana et une session externe fermée
+  When `external_record`, `external_pad` et `external_run_pad` sont appelés sur la session ordinaire, par Bob sur la session
+    externe, puis sur la session fermée ; et `send_with_images` sur la session externe
+  Then chacun est refusé sans rien écrire
+
+Scenario: la clé non résolue et les secrets
+  Given un fournisseur dont la clé est refusée par le résolveur, et un jeton d'appelant
+  When `external_run_pad` rend un texte portant le jeton, puis un tour ordinaire est lancé sur une autre session
+  Then le pad réussit, ni le texte ni l'état ne portent le jeton, la session reste externe avec sa transcription, et le tour
+    ordinaire échoue comme avant
+
 Tasks:
+  [ ] 0.14.0 corrections agent externe (exclusivité, suppression, masquage, surveillances, fermeture) et tests manquants ; le Scenario
+      « la transcription rejoint les conversations » vérifie les trois entrées une à une. Tests d'abord.
   [ ] 0.14.0 agent externe : pad hors tour et transcription ; tests d'abord.
