@@ -86,7 +86,7 @@ Must:
     inconnu ou sans défaut), `provider_unavailable` (provider, secret, client d'inférence), `toolset_failed` (contexte, toolsets, droits, types
     requis), `mcp_failed` (montage d'un serveur MCP), `internal` (le reste). L'étape est portée par le type d'erreur interne de l'assemblage,
     jamais déduite d'un texte.
-    (#114) `pub(crate) async fn list_entries(&self, subject, filter, context: Option<&str>)` rend, pour chaque session, son résumé, son contexte et
+    (#114) `pub(crate) async fn list_entries(&self, subject, filter, context: Option<&str>, q: Option<&str>)` rend, pour chaque session, son résumé, son contexte et
     sa date de dernière activité ; `list` (public) est inchangée.
 
   **Amendement 0.11.0 (`DEC-39`)** : à l'ouverture d'un contexte personnel, un `context_type` de nom `Private` est lu dans les types privés du

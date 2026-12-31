@@ -54,7 +54,8 @@ Must:
   message d'utilisateur ou d'assistant contient `q`, casse ignorée ; le filtre s'applique avec les autres, AVANT la limite ; `q` vide ne filtre pas.
   `POST /conversations/delete`, corps `{ "ids": [..] }` OU `{ "older_than_days": n }` (n ≥ 1), jamais les deux ni aucun (`422`), champ inconnu
   `422`, 500 identifiants au plus → `200 { "deleted": n, "active": [ids] }` par `delete_sessions` (../store/purge.sdd). Une session dont un tour
-  est actif n'est pas supprimée et figure dans `active` ; par ancienneté, sur `updated_at`, seules les sessions de l'appelante. La session
+  est actif dans ce processus n'est pas supprimée et figure dans `active` (limite connue : sous `lymaille-pg`, un tour actif sur
+  une autre réplique n'est pas vu). Par ancienneté, sur `updated_at`, seules les sessions de l'appelante. La session
   supprimée est d'abord fermée dans le gestionnaire. `DELETE /conversations/{id}` reste une fermeture, sans rien effacer.
 
 Must not:
@@ -100,7 +101,7 @@ Scenario: corps refusé
   Then `422` à chaque fois et rien n'est supprimé
 
 Tasks:
-  [ ] 0.14.0 `q` sur la liste et `POST /conversations/delete` ; tests d'abord.
+  [ ] 0.14.0 `q` sur la liste et `POST /conversations/delete` ; tests d'abord, dont « la session supprimée est d'abord fermée ».
   [ ] 0.11.0 images : après manager.sdd ; tests d'abord.
   [x] 0.13.0 message d'images des outils muet et sans tour ; inspection relue en `script` marqué ; tests d'abord.
   [x] #151/#152 (2026-12-24, `lymaille` 0.7.5) : avec `?scripts=true`, le `Script` relu porte `duration_ms` et `error` tirés de `outcome` (absent : `0` et `None`, comme avant) ; un appel `skill` persisté est suivi d'un événement `Skill` reconstruit des arguments de l'appel et de son résultat (`result` pour une liste ou une recherche, rien pour un chargement), masqué et borné comme un script. Sans l'option, rendu inchangé. Tests d'abord.
