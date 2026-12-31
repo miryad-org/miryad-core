@@ -2,7 +2,7 @@ Spec: systemone_step — kind natif `"systemone"`, question à un modèle de dé
 
 Purpose:
   Porter le `impl MiryadWorkflowStep` (./step.sdd) qui pose des questions typées à un modèle de
-    décision (../systemone/client.sdd) et peut **barrer** l'exécution selon les probabilités
+    décision (../systemone/mod.sdd) et peut **barrer** l'exécution selon les probabilités
     répondues. Une réponse System One est une probabilité calibrée, pas un texte : le cas d'usage
     est le routage, le triage, la modération — « continue seulement si P(urgent) ≥ 0.8 ». Le step
     porte donc des seuils (`gates`) : par défaut un seuil non franchi arrête le workflow (échec non
@@ -20,8 +20,8 @@ Owns:
 References:
   ./step.sdd — @MiryadWorkflowStep, @StepError, @RunInfo
   ./template.sdd — rendu de `config` avant `run` (aucun champ brut déclaré par ce kind)
-  ../systemone/client.sdd — @SystemOneClient, @SystemOneRequest, @SystemOneResponse
-  ../systemone/error.sdd — @SystemOneError::retryable
+  ../systemone/mod.sdd — @SystemOneClient, @SystemOneRequest, @SystemOneResponse
+  ../systemone/mod.sdd — @SystemOneError::retryable
   ./rhai_step.sdd — précédent de forme d'un kind natif enregistré par l'application
 
 Must:
@@ -77,7 +77,7 @@ Forbids:
   `restate_sdk::*` dans ./systemone_step.rs (kind ordinaire, ./step.sdd)
 
 Depends on:
-  ./step.rs, ../systemone/client.rs, ../systemone/error.rs, @serde, @serde_json
+  ./step.rs, ../systemone/mod.rs, @serde, @serde_json
 
 Exposes:
   `SystemOneStep` — struct `pub`, `new` ; ré-exporté `miryad_core::workflow::SystemOneStep` sous
@@ -107,7 +107,7 @@ Tasks:
 
 Done when:
   Les `Scenario` ont chacun un test nommé vert sous `all(workflow, systemone)` et `--all-features` ;
-    ./step.sdd, ./template.sdd et ../systemone/client.sdd sont approuvées avant ou avec cette spec ;
+    ./step.sdd, ./template.sdd et ../systemone/mod.sdd sont approuvées avant ou avec cette spec ;
     la spec est relue et approuvée par Sébastien avant ./systemone_step.rs.
 
 Scenario: un gate noul franchi rend passed true

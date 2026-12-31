@@ -35,8 +35,8 @@ Must:
   `UpstreamModules` — struct `pub`, `#[derive(Clone, Default)]`, champs **privés** : un `Option<(QueryClient, HostAccess)>` par module client (`prometheus`, `loki`, sous leur feature) et la politique
     de `feeds` (`HostAccess`, défaut `AdminOnly`, sous `lymaille-feeds`). `Default` ne porte aucun client : une application qui n'en fournit pas ne change en rien. `impl Debug` **manuel** : ne montre que les
     noms des modules présents et leur politique, jamais l'URL ni le jeton d'un client.
-  Constructeurs de construction, chacun `#[must_use]`, par valeur (`self -> Self`) : `with_prometheus(self, client: vynil_core::query_client::QueryClient, access: HostAccess) -> Self`
-    (`#[cfg(feature = "prometheus")]`), `with_loki(self, client: vynil_core::query_client::QueryClient, access: HostAccess) -> Self` (`#[cfg(feature = "loki")]`) et
+  Constructeurs de construction, chacun `#[must_use]`, par valeur (`self -> Self`) : `with_prometheus(self, client: miryad_connectors::query_client::QueryClient, access: HostAccess) -> Self`
+    (`#[cfg(feature = "prometheus")]`), `with_loki(self, client: miryad_connectors::query_client::QueryClient, access: HostAccess) -> Self` (`#[cfg(feature = "loki")]`) et
     `with_feeds_access(self, access: HostAccess) -> Self` (`#[cfg(feature = "lymaille-feeds")]`). La politique est un **paramètre obligatoire** pour `prometheus` et `loki` : aucun défaut implicite pour des
     données d'exploitation. Un second appel du même constructeur **remplace** le premier (comme `lymaille`), sans erreur.
   **Amendement 2026-12-16 (`diag`)** : sous `#[cfg(feature = "diag")]` (ce fichier ne compile que sous `lymaille` : les deux features demandées ensemble), un champ `Option<(vynil_core::diag::DiagClient, HostAccess)>` et le constructeur
@@ -61,7 +61,7 @@ Exposes:
   `UpstreamModules`
 
 Accepts:
-  `with_prometheus`, `with_loki` : tout `QueryClient` déjà construit (la validité de sa configuration est celle de `vynil-core`, hors de ce fichier) et tout `HostAccess`.
+  `with_prometheus`, `with_loki` : tout `QueryClient` déjà construit (la validité de sa configuration est celle de `miryad-connectors`, hors de ce fichier) et tout `HostAccess`.
 
 Returns:
   `apply` : le registre `Capabilities` reçu, augmenté des modules des clients présents. `reserved_names` : une liste sans doublon, dans l'ordre `diag`, `feeds`, `loki`, `prometheus`.
