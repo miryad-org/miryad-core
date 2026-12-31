@@ -137,11 +137,12 @@ Depends on:
   ./tooling.sdd
 
 Tasks:
-  [ ] 0.14.0 connecteurs depuis `miryad-connectors` 0.1 (décision du 2026-12-31) : `vynil-core` passe en 0.11 et `lymaille` en 0.11 ;
+  [x] 0.14.0 connecteurs depuis `miryad-connectors` 0.1 (décision du 2026-12-31) : `vynil-core` passe en 0.11 et `lymaille` en 0.11 ;
     les modules `feeds`, `prometheus`, `loki` et le type `QueryClient` viennent de `miryad-connectors` (`prometheus`, `loki`,
     `lymaille-feeds` en features inchangées de nom) ; `systemone` devient le ré-export de `miryad_connectors::systemone`
     (./src/systemone/mod.sdd). Version 0.14.0 et CHANGELOG (rupture : types `QueryClient` et `SystemOne*`). Tant que `lymaille`
     0.11.0 n'est pas publiée, sa dépendance porte aussi `path = "../lymaille"`, retiré avant toute publication. Tests d'abord.
+    Validé 2026-12-31 (validator Sonnet PASS, batterie ciblée).
   [x] Lots A et B du moteur de workflow (2026-10-30, `dsd/miryad-core/workflow.md` `FR-12` à `FR-18`, `DEC-7` à `DEC-9`) : treize
     tâches, **une à la fois, dans cet ordre exact**, chacune dans sa spec (`Tasks`, case non cochée du même identifiant) ; un
     commit par tâche vérifiée (batterie ciblée verte avant le commit, batterie complète de `./tooling.sdd` à la fin de chaque lot).

@@ -35,4 +35,5 @@ Scenario: les chemins plats existent
   Then le test compile et ces types sont ceux de `miryad_connectors::systemone`
 
 Tasks:
-  [ ] 0.14.0 remplacer le client local par le ré-export ; supprimer `client.rs`, `error.rs` et leurs specs ; test d'abord.
+  [x] 0.14.0 remplacer le client local par le ré-export ; supprimer `client.rs`, `error.rs` et leurs specs ; test d'abord.
+    Validé 2026-12-31 (validator Sonnet PASS, batterie ciblée).

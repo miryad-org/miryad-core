@@ -168,8 +168,9 @@ Scenario: un sous-agent enchaîne plus de huit appels d'outils
   Then le run conclut `Valid` après treize requêtes
 
 Tasks:
-  [ ] Amendements (f) et (g) : budget d'itérations d'un tour à 200, durée d'un run délégué à 3600 s ; test d'abord. Publication avec la prochaine version (décision du 2026-12-31 :
+  [x] Amendements (f) et (g) : budget d'itérations d'un tour à 200, durée d'un run délégué à 3600 s ; test d'abord. Publication avec la prochaine version (décision du 2026-12-31 :
     pas de cycle de publication pour ce seul changement).
+    Validé 2026-12-31 (validator Sonnet PASS, batterie ciblée).
   [x] 0.13.0 images des outils dans un pas d'agent : un `TurnImageCollector` donné au `McpEnv` et à la `TurnConfig` du pas,
     sans port d'images ; le résultat dit alors que les images ne sont pas visibles ; test d'abord.
   [x] 0.11.1 omission des toolsets à dépendance absente sous `run_delegated` seulement (amende `DEC-32` pour le run délégué : un humain lit l'avis, comme en interactif ; le batch des workflows ne change pas) ; test d'abord. Validé 2026-12-28 : validator Sonnet.

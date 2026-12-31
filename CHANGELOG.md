@@ -20,7 +20,7 @@ Connecteurs fournis par `miryad-connectors` 0.1 : System One, Prometheus, Loki e
   `miryad_core::systemone::{SystemOneClient, SystemOneConfig, SystemOneRequest, SystemOneResponse, SystemOneError}`
   ne changent pas, mais les types sont ceux de `miryad-connectors` ; les modules `systemone::client` et
   `systemone::error` sont supprimés.
-- **`lymaille`** 0.11.0 (tant qu'il n'est pas publiée, la dépendance porte aussi `path = "../lymaille"`, retiré avant
+- **`lymaille`** 0.11.0 (tant qu'il n'est pas publiée, la dépendance porte aussi `path = "../lymaille"` et `path = "../miryad-connectors"`, retiré avant
   toute publication).
 
 ### Ajouts

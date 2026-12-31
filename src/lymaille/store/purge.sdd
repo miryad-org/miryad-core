@@ -73,7 +73,8 @@ Scenario: supprimer beaucoup de sessions
   Then aucune ne reste
 
 Tasks:
-  [ ] 0.14.0 @delete_sessions ; test d'abord (dont le voisin d'identifiant et le découpage en lots).
+  [x] 0.14.0 @delete_sessions ; test d'abord (dont le voisin d'identifiant et le découpage en lots).
+    Validé 2026-12-31 (validator Sonnet PASS, batterie ciblée).
   [ ] 0.11.0 images : la purge efface les images des sessions purgées ; test d'abord.
   [x] Tests d'abord (SQLite mémoire), puis ./purge.rs.
   [x] Issue #81 lot 3 — la purge couvre le journal d'événements (./events.sdd, DSD `DEC-31`) : `PurgeReport` gagne `session_events: u64` ; `purge_sessions` appelle `SeaEventLog::purge_before(cutoff)` avec le **même** seuil que les autres traces (chaque suppression dans sa
