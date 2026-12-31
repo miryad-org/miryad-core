@@ -49,6 +49,13 @@ Must:
     (#122) l'historique rend **un seul** `turn_ended` par tour, pour le dernier texte d'assistant non vide du tour (réserve 2026-12-23 : voir Scenario « le turn_ended ferme le tour » quand ce texte porte des appels) ; les textes d'assistant non
     vides qui le précèdent dans le même tour sont rendus en `text_delta { turn, text }`, à leur place et expurgés, comme le flux. Les événements
     `script` relus gardent leur source (./../interactive/event.sdd).
+  0.14.0 (vanyline `app/sessions#FR-19`, `FR-20`) :
+  `GET /conversations` accepte `q` (256 caractères au plus, sinon `422`) : ne sont listées que les sessions de l'appelante dont le titre ou un
+  message d'utilisateur ou d'assistant contient `q`, casse ignorée ; le filtre s'applique avec les autres, AVANT la limite ; `q` vide ne filtre pas.
+  `POST /conversations/delete`, corps `{ "ids": [..] }` OU `{ "older_than_days": n }` (n ≥ 1), jamais les deux ni aucun (`422`), champ inconnu
+  `422`, 500 identifiants au plus → `200 { "deleted": n, "active": [ids] }` par `delete_sessions` (../store/purge.sdd). Une session dont un tour
+  est actif n'est pas supprimée et figure dans `active` ; par ancienneté, sur `updated_at`, seules les sessions de l'appelante. La session
+  supprimée est d'abord fermée dans le gestionnaire. `DELETE /conversations/{id}` reste une fermeture, sans rien effacer.
 
 Must not:
   Attendre la fin d'un tour ; renvoyer le texte d'un message utilisateur dans une erreur ou une trace ; distinguer « absent » et « d'un autre » ;
@@ -78,7 +85,22 @@ Scenario: un appel d'inspection se relit marqué
   Then le `tool_call_summary` est suivi d'un `script` comme pour `rhai_pad` (mêmes masquage et bornes), avec
     `inspection: true` ; sans l'option, aucun `script`
 
+Scenario: chercher dans ses sessions
+  Given deux sessions d'Ana, dont une seule parle de « Ingress », et une de Bob qui en parle aussi
+  When `GET /conversations?q=ingress`
+  Then la seule session d'Ana qui en parle
+
+Scenario: supprimer une sélection ou par âge
+  Given des sessions d'Ana d'âges différents, dont une avec un tour actif, et une session de Bob
+  When `POST /conversations/delete` par identifiants, puis par ancienneté
+  Then seules les sessions d'Ana visées disparaissent, l'active est rendue dans `active`, celle de Bob reste
+
+Scenario: corps refusé
+  Given les corps `{}`, `{ "ids": ["a"], "older_than_days": 3 }` et `{ "older_than_days": 0 }`
+  Then `422` à chaque fois et rien n'est supprimé
+
 Tasks:
+  [ ] 0.14.0 `q` sur la liste et `POST /conversations/delete` ; tests d'abord.
   [ ] 0.11.0 images : après manager.sdd ; tests d'abord.
   [x] 0.13.0 message d'images des outils muet et sans tour ; inspection relue en `script` marqué ; tests d'abord.
   [x] #151/#152 (2026-12-24, `lymaille` 0.7.5) : avec `?scripts=true`, le `Script` relu porte `duration_ms` et `error` tirés de `outcome` (absent : `0` et `None`, comme avant) ; un appel `skill` persisté est suivi d'un événement `Skill` reconstruit des arguments de l'appel et de son résultat (`result` pour une liste ou une recherche, rien pour un chargement), masqué et borné comme un script. Sans l'option, rendu inchangé. Tests d'abord.
