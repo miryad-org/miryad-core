@@ -1353,11 +1353,13 @@ async fn un_sous_agent_sans_schema_de_sortie_n_est_pas_annonce() {
 /// Source du toolset de test qui déclare `todo` (DEC-32 : le pad n'atteint ce module que par un
 /// jeu d'outils qui le déclare). Motif de `toolset_delegation()` sans la dépendance `delegate` :
 /// avec une liste vide de l'hôte, `delegate` n'est pas monté et ce toolset serait omis.
+/// Amendement 0.15.0 (`../interactive/event.sdd`, Scenario « la todo avance en direct ») :
+/// `terminer(id)` passe une tâche à `done` — le second changement que le Scenario déclenche.
 #[cfg(feature = "workflow")]
 fn toolset_todo() -> Toolset {
     toolset_depends(
         "G_todo",
-        "import \"todo\" as t;\nfn todos() { t::list().len() }\nfn ajouter(texte) { t::add(texte) }",
+        "import \"todo\" as t;\nfn todos() { t::list().len() }\nfn ajouter(texte) { t::add(texte) }\nfn terminer(id) { t::set_status(id, \"done\") }",
         &["todo"],
     )
 }
@@ -9906,7 +9908,7 @@ async fn le_module_todo_emet_avec_la_session_reelle() {
     );
     let evenement = attend_evenement(
         &mut abonné,
-        |kind| matches!(kind, SessionEventKind::TodoChanged),
+        |kind| matches!(kind, SessionEventKind::TodoChanged { .. }),
         "un `TodoChanged` arrive sur le flux de la session",
     )
     .await;
@@ -9916,6 +9918,103 @@ async fn le_module_todo_emet_avec_la_session_reelle() {
         "`TodoChanged` porte la session réelle, jamais le parent de registre : {}",
         evenement.session
     );
+}
+
+/// Scenario « la todo avance en direct » (0.15.0, `./event.sdd`) : un abonné et un tour qui
+/// ajoute deux tâches puis en termine une voient **trois** `todo_changed` — un par changement,
+/// sans doublon — et chacun porte la liste COMPLÈTE après son changement, dans l'ordre de la
+/// liste ; le dernier porte les deux tâches, la première `done`. Les événements sont lus en JSON
+/// : le contrat est celui du fil (forme sérialisée), pas celui de la variante Rust.
+#[cfg(feature = "workflow")]
+#[tokio::test(flavor = "multi_thread")]
+async fn la_todo_avance_en_direct() {
+    let db = db_test().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    put_active_toolset(&db, &toolset("G_ping", "1.0.0", None), None).await;
+    put_active_toolset(&db, &toolset_todo(), None).await;
+    inserer_contexte(&db, alice.user_id, "moncontexte", &["G_ping", "G_todo"], &[]).await;
+    put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
+    let mut deps = deps_with(
+        db.clone(),
+        Arc::new(ScriptedProvider::new(Vec::new())),
+        SpyFactory::new(),
+    );
+    deps.delegation = Some(table_pilotes().await);
+    let session = SessionId::new("s-0150-todo-direct").expect("identifiant de session de test");
+    inserer_session(&deps, &alice, &session, "moncontexte", SessionKind::Work).await;
+    // L'abonné est posé avant l'assemblage : tout ce que le hub diffuse pour cette session y
+    // arrive.
+    let mut abonné = deps.hub.subscribe(&alice.subject, &session);
+    let assembled = assemble_session(&deps, &alice, SessionKind::Work, "dev", &session, None, None)
+        .await
+        .expect("la session s'assemble");
+    // Un tour qui ajoute deux tâches puis en termine une — par le toolset qui déclare `todo`
+    // (DEC-32 : le pad n'atteint le module que par lui).
+    for script in [
+        "G_todo::ajouter(\"première\")",
+        "G_todo::ajouter(\"seconde\")",
+        "G_todo::terminer(1)",
+    ] {
+        let rendu = lancer_script(&assembled, script).await;
+        assert!(
+            matches!(rendu.status(), RunStatus::Ok),
+            "le script `{script}` passe par le module `todo` : {}",
+            rendu.text()
+        );
+    }
+    // Trois `todo_changed` arrivent, chacun avec la liste complète après son changement.
+    let mut formes = Vec::new();
+    while formes.len() < 3 {
+        let evenement = tokio::time::timeout(Duration::from_secs(5), abonné.recv())
+            .await
+            .expect("un `todo_changed` arrive sur le flux de la session")
+            .expect("le hub diffuse à la session");
+        let forme = serde_json::to_value(&evenement.kind).expect("l'événement sérialise");
+        if forme["type"] == json!("todo_changed") {
+            assert_eq!(
+                evenement.session,
+                session.as_str(),
+                "`todo_changed` porte la session réelle : {}",
+                evenement.session
+            );
+            formes.push(forme);
+        }
+    }
+    assert_eq!(
+        formes,
+        vec![
+            json!({
+                "type": "todo_changed",
+                "items": [{ "id": 1, "text": "première", "status": "pending" }]
+            }),
+            json!({
+                "type": "todo_changed",
+                "items": [
+                    { "id": 1, "text": "première", "status": "pending" },
+                    { "id": 2, "text": "seconde", "status": "pending" }
+                ]
+            }),
+            json!({
+                "type": "todo_changed",
+                "items": [
+                    { "id": 1, "text": "première", "status": "done" },
+                    { "id": 2, "text": "seconde", "status": "pending" }
+                ]
+            }),
+        ],
+        "trois `todo_changed`, le dernier portant les deux tâches, la première `done`"
+    );
+    // Pas de doublon : aucun quatrième `todo_changed` n'arrive (le hub n'a reçu qu'un seul
+    // événement par changement).
+    if let Ok(Ok(evenement)) = tokio::time::timeout(Duration::from_millis(200), abonné.recv()).await {
+        let forme = serde_json::to_value(&evenement.kind).expect("l'événement sérialise");
+        assert_ne!(
+            forme["type"],
+            json!("todo_changed"),
+            "un seul `todo_changed` par changement, sans doublon : {forme}"
+        );
+    }
 }
 
 /// Requête minimale pour les Scenarios #147 : le provider factice ne lit que le fragment et la réponse.

@@ -91,8 +91,16 @@ pub enum SessionEventKind {
         #[ts(type = "number")]
         completion: u64,
     },
-    /// La liste des tâches a changé.
-    TodoChanged,
+    /// La liste des tâches a changé : la liste COMPLÈTE après le changement, dans l'ordre de
+    /// la liste (amendement 0.15.0, rupture — remplace la variante sans champ). Le texte des
+    /// tâches est masqué comme le reste des événements. L'événement amont
+    /// `EventKind::TodoChanged` n'a pas de champ : la liste est injectée à l'assemblage par le
+    /// sink du module `todo` (../interactive/assemble.rs, `publish_todo` de ./hub.sdd) ; la
+    /// conversion `From<&Event>` ne peut produire qu'une liste vide.
+    TodoChanged {
+        /// La liste complète des tâches après le changement.
+        items: Vec<TodoEntry>,
+    },
     /// Le titre de la session a changé.
     TitleChanged {
         /// Le nouveau titre, normalisé et masqué par l'amont.
@@ -384,6 +392,21 @@ pub enum SessionEventKind {
     },
 }
 
+/// Une tâche de la todo d'une session (`./event.sdd`, amendement 0.15.0) : la liste COMPLÈTE
+/// voyage avec l'événement [`TodoChanged`](SessionEventKind::TodoChanged). Le texte est masqué
+/// comme le reste des événements.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct TodoEntry {
+    /// Identifiant de la tâche : un entier croissant dans la liste, jamais réutilisé.
+    #[ts(type = "number")]
+    pub id: u64,
+    /// Texte de la tâche, déjà masqué.
+    pub text: String,
+    /// État de la tâche : `pending`, `in_progress` ou `done`.
+    #[ts(type = "\"pending\" | \"in_progress\" | \"done\"")]
+    pub status: String,
+}
+
 /// Résultat d'un tour ou d'un run — miroir de `lymaille::Outcome` en `snake_case`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -412,7 +435,8 @@ impl From<&Event> for SessionEvent {
 
 /// Écrit dans `dir` un fichier `.ts` par type exporté et rend les chemins écrits ; `dir` est
 /// créé au besoin. L'ensemble (amendement du 2026-11-13, issue #72) : les événements de session
-/// (`SessionEvent`, `SessionEventKind`, `SessionOutcome`), les types de définition de `lymaille`
+/// (`SessionEvent`, `SessionEventKind`, `SessionOutcome`, `TodoEntry` — amendement 0.15.0), les
+/// types de définition de `lymaille`
 /// (`AgentDefinition`, `ModelProfile`, `Provider`, `Toolset` avec `Skill`/`TypeRequirement`/
 /// `ParamDecl`/`RoleDecl`, `ContextType` avec `RoleSpec`, `ToolsetContext` avec `ContextLevel`)
 /// et les types dont leurs déclarations importent les déclarations (`AgentKind`, `SandboxLimits`,
@@ -442,6 +466,9 @@ pub fn export_typescript(dir: &Path) -> Result<Vec<PathBuf>, LymailleError> {
         export_one::<SessionEvent>(dir, "SessionEvent"),
         export_one::<SessionEventKind>(dir, "SessionEventKind"),
         export_one::<SessionOutcome>(dir, "SessionOutcome"),
+        // Amendement 0.15.0 (`./event.sdd`) : l'entrée de todo que porte l'événement
+        // `TodoChanged` — importée par `SessionEventKind.ts`, donc rendue (fermeture complète).
+        export_one::<TodoEntry>(dir, "TodoEntry"),
         // Le type des champs JSON de la bibliothèque amont, cité par ses imports.
         export_one::<serde_json::Value>(dir, "serde_json/JsonValue"),
         // Les types que les définitions ci-dessous importent, rendus avant elles (ordre stable).
@@ -590,7 +617,9 @@ fn kind_of(kind: &EventKind) -> SessionEventKind {
             prompt: *prompt,
             completion: *completion,
         },
-        EventKind::TodoChanged => SessionEventKind::TodoChanged,
+        // L'événement amont n'a pas de champ : la liste complète est injectée à l'assemblage
+        // (../interactive/assemble.rs, `publish_todo`) — la conversion ne rend qu'une liste vide.
+        EventKind::TodoChanged => SessionEventKind::TodoChanged { items: Vec::new() },
         EventKind::TitleChanged { title } => SessionEventKind::TitleChanged { title: title.clone() },
         EventKind::ReviewRequested { reason } => SessionEventKind::ReviewRequested {
             reason: reason.clone(),
@@ -770,6 +799,7 @@ pub(crate) mod tests {
     use super::SessionEvent;
     use super::SessionEventKind;
     use super::SessionOutcome;
+    use super::TodoEntry;
     use super::export_typescript;
     use ::lymaille::Event;
     use ::lymaille::EventKind;
@@ -1625,10 +1655,11 @@ pub(crate) mod tests {
     /// onze `Model` (fichiers nommés d'après l'entité, comme les `Scenario` de
     /// `../definitions/*.sdd`, case 0.11.0 de ./event.sdd) et les neuf corps de la surface de
     /// session (`../http/routes.sdd`).
-    const EXPECTED_EXPORTS: [&str; 43] = [
+    const EXPECTED_EXPORTS: [&str; 44] = [
         "SessionEvent.ts",
         "SessionEventKind.ts",
         "SessionOutcome.ts",
+        "TodoEntry.ts",
         "serde_json/JsonValue.ts",
         "AgentKind.ts",
         "SandboxLimits.ts",
@@ -2059,7 +2090,12 @@ pub(crate) mod tests {
                     completion: 45,
                 },
             ),
-            (EventKind::TodoChanged, SessionEventKind::TodoChanged),
+            // Amendement 0.15.0 : l'événement amont n'a pas de champ — la conversion ne rend
+            // qu'une liste vide (la liste complète est injectée à l'assemblage).
+            (
+                EventKind::TodoChanged,
+                SessionEventKind::TodoChanged { items: Vec::new() },
+            ),
             (
                 EventKind::TitleChanged {
                     title: "Loki migration".to_owned(),
@@ -2393,6 +2429,37 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&dir).expect("le répertoire de test se nettoie");
     }
 
+    /// Amendement 0.15.0 (`./event.sdd`) : l'entrée de todo `TodoEntry` est **exportée** —
+    /// `TodoEntry.ts` figure dans la liste rendue (un fichier de plus), `id` y est typé
+    /// `number` (jamais `bigint`) et `SessionEventKind.ts` porte `todo_changed` avec sa liste
+    /// (la variante référence `TodoEntry`).
+    #[test]
+    fn lexport_type_couvre_todo_entry() {
+        let dir = scratch_dir("export-todo-entry");
+        let written = export_typescript(&dir).expect("l'export réussit dans un répertoire créé");
+        assert!(
+            written.contains(&dir.join("TodoEntry.ts")),
+            "`TodoEntry.ts` est dans les chemins rendus : {written:?}"
+        );
+        let entry = std::fs::read_to_string(dir.join("TodoEntry.ts")).expect("TodoEntry.ts est écrit");
+        assert!(
+            entry.contains("id: number"),
+            "`id` est typé `number` (jamais bigint) : {entry}"
+        );
+        assert!(!entry.contains("bigint"), "jamais de bigint : {entry}");
+        let kinds =
+            std::fs::read_to_string(dir.join("SessionEventKind.ts")).expect("SessionEventKind.ts est écrit");
+        assert!(
+            kinds.contains("todo_changed"),
+            "la variante `todo_changed` figure dans l'export : {kinds}"
+        );
+        assert!(
+            kinds.contains("TodoEntry"),
+            "`todo_changed` référence l'entrée de todo : {kinds}"
+        );
+        std::fs::remove_dir_all(&dir).expect("le répertoire de test se nettoie");
+    }
+
     /// Tâche #151 (2026-12-24, `lymaille` 0.7.5) : `EventKind::SkillCall` se miroite en la
     /// variante typée `Skill` — `type` vaut `skill`, `agent` une valeur neutre (la variante
     /// amont ne porte pas d'agent), les cinq optionnels absents sont omis du JSON ; jamais
@@ -2498,6 +2565,53 @@ pub(crate) mod tests {
             value["kind"],
             json!({"type": "skill", "agent": "", "form": "list"}),
             "les cinq optionnels absents sont omis du JSON : {value}"
+        );
+    }
+
+    /// Amendement 0.15.0 (`./event.sdd`) : `TodoChanged` porte la liste COMPLÈTE après le
+    /// changement — `type` vaut `todo_changed`, `items` est le tableau des [`TodoEntry`] dans
+    /// l'ordre de la liste (`id` en nombre, jamais `bigint`), et le JSON se relit dans la même
+    /// variante. La conversion amont, elle, ne peut produire qu'une liste vide :
+    /// `EventKind::TodoChanged` n'a pas de champ.
+    #[test]
+    fn todo_changed_porte_sa_liste_complete() {
+        let kind = SessionEventKind::TodoChanged {
+            items: vec![
+                TodoEntry {
+                    id: 1,
+                    text: "première".to_owned(),
+                    status: "pending".to_owned(),
+                },
+                TodoEntry {
+                    id: 2,
+                    text: "seconde".to_owned(),
+                    status: "done".to_owned(),
+                },
+            ],
+        };
+        let value = serde_json::to_value(&kind).expect("la variante sérialise");
+        assert_eq!(
+            value,
+            json!({
+                "type": "todo_changed",
+                "items": [
+                    { "id": 1, "text": "première", "status": "pending" },
+                    { "id": 2, "text": "seconde", "status": "done" }
+                ]
+            }),
+            "le JSON porte la liste complète : {value}"
+        );
+        assert!(
+            value["items"][0]["id"].is_number(),
+            "`id` est un nombre JSON : {value}"
+        );
+        let relu: SessionEventKind = serde_json::from_value(value).expect("la variante se relit");
+        assert_eq!(relu, kind, "l'aller-retour serde rend la même variante");
+        let miroir = SessionEvent::from(&event("s1", EventKind::TodoChanged));
+        assert_eq!(
+            miroir.kind,
+            SessionEventKind::TodoChanged { items: Vec::new() },
+            "la conversion amont ne rend qu'une liste vide"
         );
     }
 

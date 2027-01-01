@@ -32,6 +32,7 @@ use ::lymaille::SessionState;
 use ::lymaille::SessionStore as _;
 use ::lymaille::SessionSummary;
 use ::lymaille::Timestamp;
+use ::lymaille::TodoList;
 use ::lymaille::ToolOutcome;
 
 use crate::auth::AuthPrincipal;
@@ -45,6 +46,7 @@ use crate::lymaille::interactive::activation::discard_draft;
 use crate::lymaille::interactive::event::SessionEvent;
 use crate::lymaille::interactive::event::SessionEventKind;
 use crate::lymaille::interactive::event::SessionOutcome;
+use crate::lymaille::interactive::event::TodoEntry;
 use crate::lymaille::interactive::event::borne_script;
 use crate::lymaille::interactive::manager::ListedConversation;
 use crate::lymaille::interactive::manager::SendImagesError;
@@ -260,6 +262,10 @@ pub(crate) struct HistoryBody {
     /// `TextBody.images`).
     #[ts(type = "Array<{ session: string; agent: string }>")]
     subagents: Vec<SubagentBody>,
+    /// La liste des tâches persistée de la session (`Must` de 0.15.0, `./routes.sdd`) : les
+    /// [`TodoEntry`] de ../interactive/event.sdd, masquées comme le reste de l'historique ;
+    /// liste vide quand il n'y en a pas ou qu'elle est illisible.
+    todo: Vec<TodoEntry>,
 }
 
 /// Carte d'un sous-agent de l'historique (`Must` de 0.14.0, `./routes.sdd`) : l'identifiant de
@@ -518,7 +524,8 @@ fn scripts_flag(query: &HistoryQuery) -> Result<bool, RestError> {
 /// `rhai_prod_inspect` (celui-ci marqué `inspection`, tâche 0.13.0), l'événement `Script` relu
 /// de l'état ; sans elle, le rendu est strictement celui d'avant l'amendement. La réponse porte
 /// en plus `subagents` (`Must` de 0.14.0) : les sessions de sous-agent de la conversation
-/// (identifiants `<id>-…` du même sujet), dans l'ordre de création.
+/// (identifiants `<id>-…` du même sujet), dans l'ordre de création, et `todo` (`Must` de 0.15.0) :
+/// la liste des tâches persistée de la session, masquée, vide sans tâche ou si illisible.
 pub(super) async fn history(
     State(auth): State<MiryadAuthState>,
     principal: AuthPrincipal,
@@ -534,7 +541,36 @@ pub(super) async fn history(
         history_events(&state)
     };
     let subagents = subagent_cards(&auth.db, &principal.subject, &session).await?;
-    Ok(Json(HistoryBody { events, subagents }))
+    let todo = history_todo(&state, &Redactor::new());
+    Ok(Json(HistoryBody {
+        events,
+        subagents,
+        todo,
+    }))
+}
+
+/// La todo persistée d'une session (`Must` de 0.15.0, `./routes.sdd`) : relue par
+/// [`TodoList::from_values`] — le même lecteur que celui de l'assemblage
+/// (`../interactive/assemble.rs`) — donc une forme impossible vaut une **liste vide**, jamais
+/// l'échec de la route. Les textes passent par le `Redactor` du chemin d'affichage ; la route de
+/// lecture n'a pas la liste des secrets de la session, le redactor est donc sans secret déclaré
+/// (même limite que `render_history`). Le redactor est reçu en paramètre pour être testé avec un
+/// secret déclaré (précédent `render_history`).
+fn history_todo(state: &SessionState, redactor: &Redactor) -> Vec<TodoEntry> {
+    let Ok(list) = TodoList::from_values(state.todo()) else {
+        return Vec::new();
+    };
+    let Ok(items) = list.items() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .map(|item| TodoEntry {
+            id: item.id(),
+            text: redactor.redact(item.text()),
+            status: item.status().as_str().to_owned(),
+        })
+        .collect()
 }
 
 /// Cartes de sous-agent d'une conversation (`Must` de 0.14.0, `./routes.sdd`) : sessions du même

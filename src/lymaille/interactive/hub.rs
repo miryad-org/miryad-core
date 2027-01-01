@@ -31,6 +31,7 @@ use ::lymaille::Timestamp;
 use super::event::SessionEvent;
 use super::event::SessionEventKind;
 use super::event::SessionOutcome;
+use super::event::TodoEntry;
 use super::event::timestamp_rfc3339;
 use crate::lymaille::error::LymailleError;
 use crate::lymaille::host_module::HostSession;
@@ -351,6 +352,21 @@ impl EventHub {
                 response: ASSEMBLY_FAILED_TEXT.to_owned(),
                 code: Some(code.to_owned()),
             },
+        });
+        self.inner.route(id.as_str(), &event);
+    }
+
+    /// Diffuse le `TodoChanged` d'une session avec sa liste complète (amendement 0.15.0 de
+    /// ../interactive/event.sdd) : l'événement amont `EventKind::TodoChanged` n'a pas de champ
+    /// — c'est le sink du module `todo` (../interactive/assemble.rs) qui relit la liste
+    /// partagée, masque les textes et publie ici, **par le même chemin que les événements
+    /// amont** (journal, curseur et relais de réplique compris). Les textes sont déjà masqués
+    /// par l'appelant ; sans abonné, l'événement est abandonné comme tout autre.
+    pub(crate) fn publish_todo(&self, id: &SessionId, at: Timestamp, items: Vec<TodoEntry>) {
+        let event = Arc::new(SessionEvent {
+            session: id.as_str().to_owned(),
+            at: timestamp_rfc3339(at),
+            kind: SessionEventKind::TodoChanged { items },
         });
         self.inner.route(id.as_str(), &event);
     }
