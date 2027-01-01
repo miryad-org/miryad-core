@@ -60,6 +60,7 @@ Must:
     relit avec `""` et `false`. L'ancienne règle « ni texte de script » est levée pour le propriétaire de la session ; les arguments MCP restent
     exclus.
   **Amendement lymaille 0.7.3 (issues lymaille#48 et #49)** : quatre variantes de `SessionEventKind` reflètent les quatre nouvelles variantes de `lymaille::EventKind` (jusque-là dans `Other`), sérialisées `type` en `snake_case`, champs `snake_case`, tous les entiers `#[ts(type = "number")]` : `ReasoningDelta { turn, text }` (`reasoning_delta` ; texte déjà masqué et plafonné par l'amont) ; `TurnStats { turn, elapsed_ms, inference_ms, tools_ms, steps, prompt_tokens, completion_tokens, reasoning_tokens: Option<u64>, ttft_ms: Vec<Option<u64>>, mean_ttft_ms: Option<u64>, tokens_per_second_milli: Option<u64> }` (`turn_stats` ; les trois `Option` omis du JSON quand absents, `ttft_ms` rend `null` pour une tentative sans texte) ; `ContextUsage { used, max, estimated: bool }` (`context_usage`) ; `ContextCompacted { before, after }` (`context_compacted`). Le mappage copie les champs sans transformation ni nouveau masquage. `KNOWN_EVENT_TYPES` (../http/routes/fix.rs) gagne les quatre noms, et les types TypeScript exportés suivent (`ts-rs`). Un événement journalisé avant l'amendement se relit inchangé.
+  **La liste des tâches voyage avec l'événement (0.15.0, rupture)** : `TodoChanged { items: Vec<TodoEntry> }`, `TodoEntry { id (number), text, status: "pending"|"in_progress"|"done" }`, la liste COMPLÈTE après le changement, dans l'ordre de la liste ; texte masqué comme le reste des événements ; type exporté en TypeScript. Remplace la variante sans champ.
 
 Must not:
   Reprendre dans un événement les arguments d'un appel MCP, un secret, le corps d'une mémoire ou un contenu de session autre que le texte du tour ; interpréter,
@@ -76,7 +77,13 @@ Scenario: appel de skill
   When il est converti et exporté en TypeScript
   Then `type` vaut `skill`, les champs sont repris tels quels, `agent` est vide
 
+Scenario: la todo avance en direct
+  Given un abonné et un tour qui ajoute deux tâches puis en termine une
+  When les événements arrivent
+  Then trois `todo_changed`, le dernier portant les deux tâches, la première `done`
+
 Tasks:
+  [x] 0.15.0 `todo_changed` porte la liste ; après assemble ; test d'abord.
   [x] 0.13.0 variante `SubagentStarted { run, session, agent }` (export TypeScript) ; tests d'abord.
   [x] 0.13.0 `Script` porte `inspection` (omis quand faux), repris de `lymaille` en direct et dans l'historique ; tests d'abord.
   [x] 0.11.0 : le `Model` de `private_context_type` est exporté (`PrivateContextTypeModel.ts`) comme les autres ; onze `Model` ; test d'abord (liste attendue des exports).

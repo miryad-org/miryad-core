@@ -17,6 +17,10 @@ use crate::lymaille::LymailleError;
 use crate::lymaille::interactive::event::SessionEvent;
 use crate::lymaille::interactive::event::SessionEventKind;
 use crate::lymaille::interactive::event::SessionOutcome;
+// Amendement 0.15.0 (`../interactive/assemble.sdd`, `Must` « todo masquée au stockage ») :
+// `publish_todo` et son test ne compilent que sous `workflow`.
+#[cfg(feature = "workflow")]
+use crate::lymaille::interactive::event::TodoEntry;
 use crate::lymaille::store::audit::AuditWriter;
 use ::lymaille::Event;
 use ::lymaille::EventKind;
@@ -409,6 +413,44 @@ async fn publish_assembly_failure_diffuse_sans_journal() {
             code: Some("profile_missing".to_owned()),
         },
         "le TurnEnded d'échec porte l'étape, le texte fixe et l'issue failed"
+    );
+}
+
+/// Amendement 0.15.0 (../interactive/event.sdd) : `publish_todo` diffuse le `TodoChanged` avec
+/// sa liste complète — l'abonné le reçoit tel que publié, `session` = `s1`, `at` en RFC 3339 de
+/// l'instant fourni (celui de l'événement amont, pas l'heure du hub). Sous `workflow` : la
+/// méthode elle-même n'est compilée que sous cette feature
+/// (`../interactive/assemble.sdd`, `Must` « todo masquée au stockage »).
+#[cfg(feature = "workflow")]
+#[tokio::test(start_paused = true)]
+async fn publish_todo_diffuse_sa_liste_complete() {
+    let hub = EventHub::new(None, 16);
+    hub.register(&session("s1"), "alice");
+    let mut subscriber = hub.subscribe("alice", &session("s1"));
+    let items = vec![
+        TodoEntry {
+            id: 1,
+            text: "première".to_owned(),
+            status: "done".to_owned(),
+        },
+        TodoEntry {
+            id: 2,
+            text: "seconde".to_owned(),
+            status: "pending".to_owned(),
+        },
+    ];
+    hub.publish_todo(
+        &session("s1"),
+        Timestamp::from_millis(1_730_000_000_000),
+        items.clone(),
+    );
+    let received = recv_of(&mut subscriber).await.expect("l'abonné reçoit");
+    assert_eq!(received.session, "s1", "la session est celle de l'abonné");
+    chrono::DateTime::parse_from_rfc3339(&received.at).expect("l'horodatage est en RFC 3339");
+    assert_eq!(
+        received.kind,
+        SessionEventKind::TodoChanged { items },
+        "la liste complète est diffusée telle que publiée"
     );
 }
 

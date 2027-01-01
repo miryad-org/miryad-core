@@ -60,6 +60,8 @@ Must:
   0.14.0, cartes de sous-agent après rechargement : la réponse de `GET /conversations/{id}/history` porte en plus
     `subagents: [{ session, agent }]`, les sessions de sous-agent de la conversation (identifiants `<id>-…` du même sujet), dans
     l'ordre de création ; liste vide sans sous-agent. `GET …/history` d'une de ces sessions rend son historique.
+  **Todo à la relecture (0.15.0)** : le corps d'historique porte `todo`, la liste persistée de la session (`TodoEntry` de ../interactive/event.sdd, masquée), vide quand il n'y en a pas ou qu'elle est illisible.
+  **Durée du raisonnement (0.15.0)** : le `reasoning_delta` rendu par l'historique porte `duration_ms` (facultatif, omis quand inconnu) repris du raisonnement persisté par `lymaille` 0.12.0 ; champ ajouté à `SessionEventKind::ReasoningDelta` et à l'export TypeScript, absent en direct.
 
 Must not:
   Attendre la fin d'un tour ; renvoyer le texte d'un message utilisateur dans une erreur ou une trace ; distinguer « absent » et « d'un autre » ;
@@ -108,7 +110,19 @@ Scenario: les sous-agents restent visibles après rechargement
   When `GET /conversations/{id}/history`
   Then `subagents` porte la session du sous-agent et le nom de son agent, et rien de la voisine ni d'un autre sujet
 
+Scenario: la todo survit au rechargement
+  Given une session dont le tour a créé deux tâches
+  When l'historique est lu, puis celui d'une session sans tâche
+  Then `todo` porte les deux tâches, puis `[]`
+
+Scenario: la durée revient avec l'historique
+  Given un message d'assistant persisté avec un raisonnement de 1500 ms, un autre sans durée
+  When l'historique est lu
+  Then le premier `reasoning_delta` porte `duration_ms: 1500`, le second pas la clé
+
 Tasks:
+  [x] 0.15.0 durée du raisonnement dans l'historique ; avec `lymaille` 0.12.0 par chemin local ; test d'abord.
+  [x] 0.15.0 `todo` dans l'historique ; test d'abord.
   [x] 0.14.0 `subagents` dans l'historique ; test d'abord.
       Validé 2027-01-01 (validator Sonnet PASS).
   [x] 0.14.0 `q` sur la liste et `POST /conversations/delete` ; tests d'abord, dont « la session supprimée est d'abord fermée ».

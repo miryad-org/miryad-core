@@ -483,7 +483,9 @@ fn warn_todo_illisible() {
 /// l'état était illisible à **ce** tour (`todo_illisible`), la todo n'est écrite que si la liste du
 /// tour n'est pas vide — la todo d'origine demeure tant qu'aucune tâche neuve n'y est ajoutée, qui
 /// la remplace alors. `Clone` de [`TodoList`] : un handle partagé, les clones voient les mêmes
-/// tâches.
+/// tâches. Amendement 0.15.0 (`Must` « todo masquée au stockage ») : le texte des tâches est
+/// masqué par le redactor de la session (clé du fournisseur, jeton du tour — même masqueur que
+/// l'événement) **avant** d'être posé dans l'état persisté.
 #[cfg(feature = "workflow")]
 struct TurnExtras {
     driver: Arc<DelegationDriver<SessionSubagentLauncher>>,
@@ -495,6 +497,10 @@ struct TurnExtras {
     /// écrite que si la liste du tour porte une tâche — une liste vide laisse la todo d'origine
     /// intacte.
     todo_illisible: bool,
+    /// Le redactor de la session (amendement 0.15.0) : masque le texte des tâches avant
+    /// l'écriture dans l'état persisté — la relecture de l'historique ne rend jamais un secret
+    /// que le direct masquait.
+    redactor: ::lymaille::Redactor,
 }
 
 #[cfg(feature = "workflow")]
@@ -510,6 +516,13 @@ impl StateExtras for TurnExtras {
                 // vide, la todo d'origine demeure ; la première tâche neuve la remplace. Une todo
                 // saine reste écrite à chaque sauvegarde, même vide (une liste vidée par l'agent
                 // serait persistée vide — `lymaille` 0.6.0 n'offre pourtant aucune suppression).
+                // Amendement 0.15.0 (`Must` « todo masquée au stockage ») : le texte des tâches
+                // est masqué par le redactor de la session — même masqueur que l'événement —
+                // AVANT d'être posé dans l'état persisté.
+                let values: Vec<serde_json::Value> = values
+                    .iter()
+                    .map(|value| self.redactor.redact_json(value))
+                    .collect();
                 if !self.todo_illisible || !values.is_empty() {
                     state.set_todo(values);
                 }
@@ -1048,6 +1061,10 @@ async fn assemble_with(
                 // réécrit ; une todo illisible à ce tour n'est pas écrasée.
                 preserve_state: entry.preserve_state,
                 todo_illisible,
+                // Amendement 0.15.0 (`Must` « todo masquée au stockage ») : le même masqueur que
+                // l'événement (clé du fournisseur, jeton du tour) masque le texte des tâches
+                // avant leur écriture dans l'état persisté.
+                redactor: configured_redactor(resolved.api_key.as_ref(), token.as_ref()),
             })),
             _ => SharedExtras::none(),
         };
@@ -2868,12 +2885,13 @@ fn ecarter_runs_orphelins(state: &SessionState, declares: &BTreeSet<String>) -> 
 const TODO_LIST_IGNORED: &str = "todo list ignored";
 
 /// Doublon de l'`EventSink` pour la source `workspace` (lot 9, run W3, `Must` (c2) (iii), DSD
-/// `miryad-core/delegation-sessions` `FR-10`) : donné au module `todo` et aux modules de Memory
-/// d'une session qui a un pilote. Il émet **d'abord** vers le hub miryad, puis, pour
-/// `TodoChanged` et `MemoryChanged`, notifie le concentrateur du pilote par
-/// `lymaille::workspace_notification`. Un échec de notification ne perd jamais l'événement (le
-/// hub l'a déjà reçu) : trace `warn` à message fixe, sans contenu. Sans pilote, le sink des
-/// modules reste exactement celui d'avant — ce doublon n'est pas monté.
+/// `miryad-core/delegation-sessions` `FR-10`) : donné aux modules de Memory d'une session qui a
+/// un pilote (le module `todo` a son propre doublon, [`TodoSink`], qui enrichit le
+/// `TodoChanged`). Il émet **d'abord** vers le hub miryad, puis, pour `TodoChanged` et
+/// `MemoryChanged`, notifie le concentrateur du pilote par `lymaille::workspace_notification`.
+/// Un échec de notification ne perd jamais l'événement (le hub l'a déjà reçu) : trace `warn` à
+/// message fixe, sans contenu. Sans pilote, le sink des modules reste exactement celui d'avant —
+/// ce doublon n'est pas monté.
 #[cfg(feature = "workflow")]
 struct WorkspaceSink {
     /// Le hub miryad de la session — reçoit tout événement, avant le concentrateur.
@@ -2889,6 +2907,74 @@ impl EventSink for WorkspaceSink {
         // l'ordre observable reste le hub miryad d'abord, le concentrateur ensuite.
         let change = ::lymaille::workspace_notification(&event);
         self.hub.emit(event);
+        if let Some(change) = change
+            && self
+                .concentrator
+                .notify(change.source(), change.name(), change.data().clone(), change.at())
+                .is_err()
+        {
+            // Message fixe, sans contenu : ni l'événement ni la cause de l'échec ne sont tracés.
+            tracing::warn!("lymaille assemble: workspace notification refused");
+        }
+    }
+}
+
+/// Doublon de la source `workspace` du module `todo` (amendement 0.15.0 de ./event.sdd) : même
+/// doublon que [`WorkspaceSink`] — hub miryad d'abord, puis concentrateur du pilote pour
+/// `TodoChanged` — avec une différence : l'événement amont `EventKind::TodoChanged` n'a pas de
+/// champ, alors que le fil porte la liste COMPLÈTE après le changement. Ce sink tient donc un
+/// handle de la liste partagée (le même que le module) et le `Redactor` de la session : sur un
+/// `TodoChanged`, il relit la liste, masque les textes et publie l'événement enrichi par
+/// [`EventHub::publish_todo`] (hub miryad) — l'événement amont nu n'est jamais relayé, un seul
+/// `todo_changed` par changement. Les autres événements passent tels quels.
+#[cfg(feature = "workflow")]
+struct TodoSink {
+    /// Le hub miryad de la session — publie le `TodoChanged` enrichi.
+    hub: Arc<EventHub>,
+    /// Le concentrateur de la session du pilote — reçoit les notifications `workspace`.
+    concentrator: Arc<::lymaille::EventHub>,
+    /// La liste partagée de la session — le même handle que le module `todo`.
+    todo: TodoList,
+    /// Le redactor de la session — masque le texte des tâches, comme le reste des événements.
+    redactor: ::lymaille::Redactor,
+}
+
+#[cfg(feature = "workflow")]
+impl TodoSink {
+    /// La liste complète, masquée, dans l'ordre de la liste. Une liste illisible (verrou empoisonné —
+    /// jamais un chemin de session) vaut une liste vide et **une** trace à message fixe, jamais
+    /// la cause ni le contenu.
+    fn entries(&self) -> Vec<super::event::TodoEntry> {
+        match self.todo.items() {
+            Ok(items) => items
+                .iter()
+                .map(|item| super::event::TodoEntry {
+                    id: item.id(),
+                    text: self.redactor.redact(item.text()),
+                    status: item.status().as_str().to_owned(),
+                })
+                .collect(),
+            Err(_poisoned) => {
+                // Message fixe, sans contenu : ni la liste ni la cause ne sont tracées.
+                tracing::warn!("lymaille assemble: todo list unreadable at emit");
+                Vec::new()
+            }
+        }
+    }
+}
+
+#[cfg(feature = "workflow")]
+impl EventSink for TodoSink {
+    fn emit(&self, event: Event) {
+        // La notification est calculée avant l'émission : `workspace_notification` est pure,
+        // l'ordre observable reste le hub miryad d'abord, le concentrateur ensuite.
+        let change = ::lymaille::workspace_notification(&event);
+        if matches!(event.kind, ::lymaille::EventKind::TodoChanged) {
+            let items = self.entries();
+            self.hub.publish_todo(&event.session, event.at, items);
+        } else {
+            self.hub.emit(event);
+        }
         if let Some(change) = change
             && self
                 .concentrator
@@ -2926,8 +3012,9 @@ fn declares_registre(entry: &SessionDelegation) -> Result<BTreeSet<String>, Lyma
 /// Les modules `delegate`, `todo` et `watch` de la session (lot 9, run G-b case G3 et run W case
 /// W2, `Must` (c) et (c2)) : sous pilote, `delegate` (le principal, le registre et le limiteur du
 /// pilote, l'annulation racine du tour, le redactor de session), `todo` (la liste relue de l'état
-/// persisté, la session, le doublon de la source `workspace` en `EventSink` — hub miryad d'abord
-/// puis concentrateur du pilote, `Must` (c2) (iii) —, l'horloge — `FR-8`) et `watch` (les
+/// persisté, la session, le doublon enrichi de la source `workspace` en `EventSink` — [`TodoSink`] :
+/// hub miryad d'abord avec la liste complète, puis concentrateur du pilote, `Must` (c2) (iii) et
+/// amendement 0.15.0 de ./event.sdd —, l'horloge — `FR-8`) et `watch` (les
 /// collections du pilote, l'horloge de la session, les réglages de la table — `DEC-9`). Une liste
 /// relue illisible vaut une liste neuve et **un** avis fixe, jamais l'échec de la session — et le
 /// booléen rendu le signale : les extras de ce tour n'écriront la todo que si la liste du tour
@@ -2997,10 +3084,14 @@ async fn modules_delegation(
     };
     // Doublon de la source `workspace` (`Must` (c2) (iii), lot 9 run W3) : le module `todo` émet
     // d'abord vers le hub miryad, puis notifie le concentrateur du pilote pour `TodoChanged`.
-    // Sous pilote uniquement — cette fonction ne monte aucun module sans pilote.
-    let todo_sink: Arc<dyn EventSink> = Arc::new(WorkspaceSink {
-        hub: Arc::clone(&deps.hub) as Arc<dyn EventSink>,
+    // Amendement 0.15.0 (./event.sdd) : ce doublon est un [`TodoSink`] — il tient la liste
+    // partagée et le redactor de la session et publie le `TodoChanged` enrichi de la liste
+    // complète. Sous pilote uniquement — cette fonction ne monte aucun module sans pilote.
+    let todo_sink: Arc<dyn EventSink> = Arc::new(TodoSink {
+        hub: Arc::clone(&deps.hub),
         concentrator: entry.driver.hub(),
+        todo: list.clone(),
+        redactor: configured_redactor(resolved.api_key.as_ref(), token),
     });
     let todo = ::lymaille::todo_module(list.clone(), session.clone(), todo_sink, Arc::clone(&deps.clock));
     // Module `watch` (`Must` (c2), amendement du 2026-12-08, DSD `delegation-sessions` `DEC-9`) :

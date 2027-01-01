@@ -55,6 +55,7 @@ Must:
     la session qui assemble (pour un sous-agent, celui de sa sous-session, préfixé `<conversation>-` ; les scripts envoient
     `lymaille-script`, commun à tous les sujets : un hôte ne l'indexe jamais sans le sujet). Rupture de structure publique assumée (version mineure, CHANGELOG). `resolve_mcp` est rappelé à
     chaque assemblage de tour : un rôle pourvu en cours de session est utilisable au tour suivant, sans la rouvrir.
+  @McpGrant porte `request_timeout: Option<Duration>` : le délai de requête voulu par l'hôte pour ce serveur ; `None` garde le défaut de 30 s. Ce champ n'est pas secret.
 
 Must not:
   Mettre en cache, persister ou tracer le jeton ou l'URL d'un `McpGrant`, ni le jeton rendu par `forward_token` ; faire porter à `HostError` un texte venu de l'hôte ; passer une connexion
@@ -76,7 +77,13 @@ Scenario: l'hôte sait quelle session demande un rôle
   When la session joue deux tours
   Then les requêtes portent l'identifiant de la session et le rôle est utilisable au second tour sans rouvrir la session
 
+Scenario: le délai de l'hôte est facultatif
+  Given un McpGrant sans `request_timeout`
+  When le rôle est monté
+  Then le connecteur reçoit le délai de requête par défaut
+
 Tasks:
+  [x] Délai de requête fourni par l'hôte (2027-01-01).
   [x] 0.14.0 `session_instructions` et `McpRequest.session` ; tests d'abord.
       Validé 2027-01-01 (validator Sonnet PASS).
   [ ] 0.11.0 : `delegation_subagents` et `delegation_targets` ; tests des défauts d'abord.

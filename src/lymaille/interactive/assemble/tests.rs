@@ -11,6 +11,12 @@ use crate::lymaille::interactive::event::SessionEventKind;
 use crate::lymaille::interactive::event::SessionOutcome;
 #[cfg(feature = "workflow")]
 use crate::lymaille::interactive::hub::Subscription;
+#[cfg(feature = "workflow")]
+use crate::lymaille::interactive::manager::Limits;
+#[cfg(feature = "workflow")]
+use crate::lymaille::interactive::manager::ManagerDeps;
+#[cfg(feature = "workflow")]
+use crate::lymaille::interactive::manager::SessionManager;
 use crate::lymaille::mcp_mount::{DynMcpAuth, DynMcpConnector, McpConnectorFactory};
 use crate::lymaille::store::test_support::test_db;
 use crate::users::group;
@@ -1353,11 +1359,13 @@ async fn un_sous_agent_sans_schema_de_sortie_n_est_pas_annonce() {
 /// Source du toolset de test qui déclare `todo` (DEC-32 : le pad n'atteint ce module que par un
 /// jeu d'outils qui le déclare). Motif de `toolset_delegation()` sans la dépendance `delegate` :
 /// avec une liste vide de l'hôte, `delegate` n'est pas monté et ce toolset serait omis.
+/// Amendement 0.15.0 (`../interactive/event.sdd`, Scenario « la todo avance en direct ») :
+/// `terminer(id)` passe une tâche à `done` — le second changement que le Scenario déclenche.
 #[cfg(feature = "workflow")]
 fn toolset_todo() -> Toolset {
     toolset_depends(
         "G_todo",
-        "import \"todo\" as t;\nfn todos() { t::list().len() }\nfn ajouter(texte) { t::add(texte) }",
+        "import \"todo\" as t;\nfn todos() { t::list().len() }\nfn ajouter(texte) { t::add(texte) }\nfn terminer(id) { t::set_status(id, \"done\") }",
         &["todo"],
     )
 }
@@ -8228,6 +8236,120 @@ async fn la_todo_survit_d_un_tour_a_l_autre() {
         .await
         .expect("le second tour se joue");
 }
+
+/// Scenario « un secret dans une tâche ne ressort pas » (0.15.0, `./assemble.sdd`) : un **vrai
+/// tour** ajoute une tâche contenant le jeton du tour — l'état persisté porte le texte masqué
+/// (même masqueur que l'événement : clé du fournisseur et jeton du tour) et la route
+/// d'historique le rend masqué aussi. La relecture ne rend jamais un secret que le direct
+/// masquait.
+#[cfg(feature = "workflow")]
+#[tokio::test(flavor = "multi_thread")]
+async fn un_secret_dans_une_tache_ne_ressort_pas() {
+    use tower::ServiceExt as _;
+    let db = db_test().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    put_active_toolset(&db, &toolset("G_ping", "1.0.0", None), None).await;
+    put_active_toolset(&db, &toolset_todo(), None).await;
+    inserer_contexte(&db, alice.user_id, "moncontexte", &["G_ping", "G_todo"], &[]).await;
+    put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        Ok(pad_call("G_todo::ajouter(\"tâche avec s3cr3t-token\")")),
+        Ok(final_text("fait")),
+    ]));
+    let mut deps = deps_with(db.clone(), Arc::clone(&provider), SpyFactory::new());
+    deps.delegation = Some(table_pilotes().await);
+    let session = SessionId::new("s-0150-todo-masquee").expect("identifiant de session de test");
+    inserer_session(&deps, &alice, &session, "moncontexte", SessionKind::Work).await;
+
+    // Un vrai tour : le provider scripte l'appel `rhai_pad` qui ajoute la tâche portant le
+    // jeton du tour ; c'est le store décoré qui écrit la todo à chaque `save`.
+    let mut assembled = assemble_session(
+        &deps,
+        &alice,
+        SessionKind::Work,
+        "dev",
+        &session,
+        Some(Zeroizing::new(JETON_TEST.to_owned())),
+        None,
+    )
+    .await
+    .expect("la session Work s'assemble avec le jeton");
+    assembled
+        .run_turn("ajoute une tâche")
+        .await
+        .expect("le tour se joue");
+    drop(assembled);
+
+    // L'état persisté porte la tâche masquée — jamais le jeton.
+    let etat = LymailleStores::new(db.clone(), alice.subject.clone())
+        .sessions()
+        .load(&session)
+        .await
+        .expect("l'état se relit")
+        .expect("l'état est persisté");
+    let todo = etat.todo();
+    assert_eq!(todo.len(), 1, "l'état relu porte la tâche ajoutée : {todo:?}");
+    assert!(
+        !todo[0]["text"]
+            .as_str()
+            .is_some_and(|texte| texte.contains(JETON_TEST)),
+        "l'état persisté ne porte jamais le jeton : {todo:?}"
+    );
+    assert_eq!(
+        todo[0]["text"],
+        json!("tâche avec *redacted secret*"),
+        "le texte de la tâche est masqué au stockage : {todo:?}"
+    );
+
+    // La route d'historique rend la même todo masquée : elle relit l'état persisté (son
+    // redactor de chemin est vide — le masquage vient du stockage, pas de la route).
+    let gestionnaire = SessionManager::new(ManagerDeps {
+        assemble: deps_with(
+            db.clone(),
+            Arc::new(ScriptedProvider::new(Vec::new())),
+            SpyFactory::new(),
+        ),
+        gate: ::lymaille::TurnGate::new(),
+        turn_lock: None,
+        limits: Limits::default(),
+    });
+    let app = crate::lymaille::http::conversations_router(gestionnaire)
+        .with_state(crate::lymaille::http::routes::fix::test_state(db.clone()));
+    let jeton_http = crate::lymaille::http::routes::fix::token_for(&db, "alice").await;
+    let requete = axum::http::Request::builder()
+        .method(axum::http::Method::GET)
+        .uri(format!(
+            "/api/v1/lymaille/conversations/{}/history",
+            session.as_str()
+        ))
+        .header(axum::http::header::AUTHORIZATION, format!("Bearer {jeton_http}"))
+        .body(axum::body::Body::empty())
+        .expect("la requête d'historique est valide");
+    let reponse = app.oneshot(requete).await.expect("la route d'historique répond");
+    assert_eq!(
+        reponse.status(),
+        axum::http::StatusCode::OK,
+        "la route d'historique répond 200"
+    );
+    let octets = axum::body::to_bytes(reponse.into_body(), usize::MAX)
+        .await
+        .expect("le corps de l'historique se lit");
+    let corps: serde_json::Value = serde_json::from_slice(&octets).expect("l'historique est du JSON");
+    let todo_http = corps["todo"].as_array().expect("la réponse porte la todo");
+    assert_eq!(todo_http.len(), 1, "la route rend la tâche persistée : {corps}");
+    assert!(
+        !todo_http[0]["text"]
+            .as_str()
+            .is_some_and(|texte| texte.contains(JETON_TEST)),
+        "la route d'historique ne rend jamais le jeton : {corps}"
+    );
+    assert_eq!(
+        todo_http[0]["text"],
+        json!("tâche avec *redacted secret*"),
+        "la route d'historique rend le texte masqué : {corps}"
+    );
+}
 // ── Lot 9, run G-c, case G6 (`Must` (g)) : tour automatique ──────────────────────────────
 
 /// Scenario « un tour automatique retire un rôle forward sans jeton » (lot 9, G6) : un rôle
@@ -9906,7 +10028,7 @@ async fn le_module_todo_emet_avec_la_session_reelle() {
     );
     let evenement = attend_evenement(
         &mut abonné,
-        |kind| matches!(kind, SessionEventKind::TodoChanged),
+        |kind| matches!(kind, SessionEventKind::TodoChanged { .. }),
         "un `TodoChanged` arrive sur le flux de la session",
     )
     .await;
@@ -9916,6 +10038,103 @@ async fn le_module_todo_emet_avec_la_session_reelle() {
         "`TodoChanged` porte la session réelle, jamais le parent de registre : {}",
         evenement.session
     );
+}
+
+/// Scenario « la todo avance en direct » (0.15.0, `./event.sdd`) : un abonné et un tour qui
+/// ajoute deux tâches puis en termine une voient **trois** `todo_changed` — un par changement,
+/// sans doublon — et chacun porte la liste COMPLÈTE après son changement, dans l'ordre de la
+/// liste ; le dernier porte les deux tâches, la première `done`. Les événements sont lus en JSON
+/// : le contrat est celui du fil (forme sérialisée), pas celui de la variante Rust.
+#[cfg(feature = "workflow")]
+#[tokio::test(flavor = "multi_thread")]
+async fn la_todo_avance_en_direct() {
+    let db = db_test().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    put_active_toolset(&db, &toolset("G_ping", "1.0.0", None), None).await;
+    put_active_toolset(&db, &toolset_todo(), None).await;
+    inserer_contexte(&db, alice.user_id, "moncontexte", &["G_ping", "G_todo"], &[]).await;
+    put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
+    let mut deps = deps_with(
+        db.clone(),
+        Arc::new(ScriptedProvider::new(Vec::new())),
+        SpyFactory::new(),
+    );
+    deps.delegation = Some(table_pilotes().await);
+    let session = SessionId::new("s-0150-todo-direct").expect("identifiant de session de test");
+    inserer_session(&deps, &alice, &session, "moncontexte", SessionKind::Work).await;
+    // L'abonné est posé avant l'assemblage : tout ce que le hub diffuse pour cette session y
+    // arrive.
+    let mut abonné = deps.hub.subscribe(&alice.subject, &session);
+    let assembled = assemble_session(&deps, &alice, SessionKind::Work, "dev", &session, None, None)
+        .await
+        .expect("la session s'assemble");
+    // Un tour qui ajoute deux tâches puis en termine une — par le toolset qui déclare `todo`
+    // (DEC-32 : le pad n'atteint le module que par lui).
+    for script in [
+        "G_todo::ajouter(\"première\")",
+        "G_todo::ajouter(\"seconde\")",
+        "G_todo::terminer(1)",
+    ] {
+        let rendu = lancer_script(&assembled, script).await;
+        assert!(
+            matches!(rendu.status(), RunStatus::Ok),
+            "le script `{script}` passe par le module `todo` : {}",
+            rendu.text()
+        );
+    }
+    // Trois `todo_changed` arrivent, chacun avec la liste complète après son changement.
+    let mut formes = Vec::new();
+    while formes.len() < 3 {
+        let evenement = tokio::time::timeout(Duration::from_secs(5), abonné.recv())
+            .await
+            .expect("un `todo_changed` arrive sur le flux de la session")
+            .expect("le hub diffuse à la session");
+        let forme = serde_json::to_value(&evenement.kind).expect("l'événement sérialise");
+        if forme["type"] == json!("todo_changed") {
+            assert_eq!(
+                evenement.session,
+                session.as_str(),
+                "`todo_changed` porte la session réelle : {}",
+                evenement.session
+            );
+            formes.push(forme);
+        }
+    }
+    assert_eq!(
+        formes,
+        vec![
+            json!({
+                "type": "todo_changed",
+                "items": [{ "id": 1, "text": "première", "status": "pending" }]
+            }),
+            json!({
+                "type": "todo_changed",
+                "items": [
+                    { "id": 1, "text": "première", "status": "pending" },
+                    { "id": 2, "text": "seconde", "status": "pending" }
+                ]
+            }),
+            json!({
+                "type": "todo_changed",
+                "items": [
+                    { "id": 1, "text": "première", "status": "done" },
+                    { "id": 2, "text": "seconde", "status": "pending" }
+                ]
+            }),
+        ],
+        "trois `todo_changed`, le dernier portant les deux tâches, la première `done`"
+    );
+    // Pas de doublon : aucun quatrième `todo_changed` n'arrive (le hub n'a reçu qu'un seul
+    // événement par changement).
+    if let Ok(Ok(evenement)) = tokio::time::timeout(Duration::from_millis(200), abonné.recv()).await {
+        let forme = serde_json::to_value(&evenement.kind).expect("l'événement sérialise");
+        assert_ne!(
+            forme["type"],
+            json!("todo_changed"),
+            "un seul `todo_changed` par changement, sans doublon : {forme}"
+        );
+    }
 }
 
 /// Requête minimale pour les Scenarios #147 : le provider factice ne lit que le fragment et la réponse.
@@ -11130,6 +11349,7 @@ impl crate::lymaille::host::LymailleHost for HoteMemoire {
                     url: "http://hote.invalid/mcp".to_owned(),
                     token: Zeroizing::new("jeton-hote".to_owned()),
                     expires_at: None,
+                    request_timeout: None,
                 },
             ))
         }

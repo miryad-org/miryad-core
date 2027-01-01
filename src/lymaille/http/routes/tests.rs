@@ -1822,6 +1822,85 @@ async fn l_historique_rend_le_raisonnement_avant_la_reponse() {
     );
 }
 
+/// Scenario « la durée revient avec l'historique » (tâche « 0.15.0 durée du raisonnement dans
+/// l'historique », `./routes.sdd`, `lymaille` 0.12.0) : le `reasoning_delta` relu porte la durée
+/// persistée du raisonnement (`duration_ms`) ; un raisonnement sans durée portée ne rend pas la
+/// clé. Au niveau HTTP, la même session persistée sert les mêmes événements.
+#[tokio::test(flavor = "multi_thread")]
+async fn la_duree_du_raisonnement_revient_avec_l_historique() {
+    let state = state_history_fixture(
+        "s-duree-raisonnement",
+        json!([
+            { "role": "user", "content": "bonjour" },
+            {
+                "role": "assistant",
+                "content": "un",
+                "reasoning": { "emitter": "m1", "text": "longtemps", "duration_ms": 1500 },
+                "tool_calls": []
+            },
+            {
+                "role": "assistant",
+                "content": "deux",
+                "reasoning": { "emitter": "m1", "text": "encore" },
+                "tool_calls": []
+            }
+        ]),
+    );
+    let json = serde_json::to_value(history_events(&state)).expect("le rendu sérialise");
+    let deltas: Vec<&serde_json::Value> = json
+        .as_array()
+        .expect("le rendu est un tableau")
+        .iter()
+        .filter(|event| event["kind"]["type"] == json!("reasoning_delta"))
+        .collect();
+    assert_eq!(deltas.len(), 2, "les deux raisonnements sont rendus : {json}");
+    assert_eq!(
+        deltas[0]["kind"]["duration_ms"],
+        json!(1500),
+        "le premier reasoning_delta porte la durée persistée : {}",
+        deltas[0]
+    );
+    assert!(
+        deltas[1]["kind"].get("duration_ms").is_none(),
+        "le second, dont le raisonnement ne porte pas de durée, n'a pas la clé : {}",
+        deltas[1]
+    );
+
+    let (db, _hub, manager) = setup().await;
+    persister_chez_alice(&db, &state).await;
+    let alice = token_for(&db, "alice").await;
+    let (status, body) = serve_json(
+        app(manager, db),
+        get_json(
+            "/api/v1/lymaille/conversations/s-duree-raisonnement/history",
+            &alice,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "l'historique se relit : {body}");
+    let events = body["events"].as_array().expect("evenements en tableau");
+    let rendus: Vec<&serde_json::Value> = events
+        .iter()
+        .filter(|event| event["kind"]["type"] == json!("reasoning_delta"))
+        .collect();
+    assert_eq!(
+        rendus.len(),
+        2,
+        "la route sert les deux raisonnements : {events:?}"
+    );
+    assert_eq!(
+        rendus[0]["kind"]["duration_ms"],
+        json!(1500),
+        "la route sert la durée persistée du premier raisonnement : {}",
+        rendus[0]
+    );
+    assert!(
+        rendus[1]["kind"].get("duration_ms").is_none(),
+        "la route ne sert pas la clé du second : {}",
+        rendus[1]
+    );
+}
+
 /// Fixture du Scenario « le `turn_ended` ferme le tour, après ses appels » (tâche « Fin de
 /// tour », 2026-12-23) : un tour dont le dernier texte non vide est porté par un message qui a
 /// aussi un appel d'outil, suivi de son résultat et d'une réponse vide.
@@ -2745,6 +2824,128 @@ async fn les_cartes_de_sous_agents_sont_dans_l_ordre_de_creation() {
             { "session": "conv-2-a", "agent": "deux" }
         ]),
         "l'ordre de creation, pas l'ordre des lignes ni celui des identifiants : {body}"
+    );
+}
+
+/// État de session dont la todo persistée vaut `todo` (fixture du Scenario « la todo survit au
+/// rechargement », 0.15.0) : l'état amont n'a pas de pousseur de todo public — le JSON de
+/// l'état est complété de la todo et relu par `from_json` (même couture que
+/// `state_history_fixture`, qui porte l'historique).
+fn state_avec_todo(id: &str, todo: serde_json::Value) -> ::lymaille::SessionState {
+    let state = state_history_fixture(id, json!([]));
+    let mut value: serde_json::Value =
+        serde_json::from_str(&state.to_json().expect("l'etat se serialise")).expect("JSON d'etat");
+    value["todo"] = todo;
+    ::lymaille::SessionState::from_json(&value.to_string()).expect("l'etat a todo se relit")
+}
+
+/// Scenario « la todo survit au rechargement » (0.15.0, `./routes.sdd`) : le corps d'historique
+/// porte `todo`, la liste persistée de la session — une session dont le tour a créé deux tâches
+/// les rend toutes les deux ; une session sans tâche rend `[]`. Et le `Must` : une todo
+/// **illisible** (une entrée qui n'est pas une tâche reconnue) rend aussi `[]`, jamais l'échec
+/// de la route.
+#[tokio::test(flavor = "multi_thread")]
+async fn la_todo_survit_au_rechargement() {
+    let (db, _hub, manager) = setup().await;
+    let alice = token_for(&db, "alice").await;
+
+    // La conversation dont le tour a créé deux tâches.
+    persister_chez(
+        &db,
+        "alice",
+        &state_avec_todo(
+            "conv-todo",
+            json!([
+                { "id": 1, "text": "première", "status": "pending" },
+                { "id": 2, "text": "seconde", "status": "done" }
+            ]),
+        ),
+    )
+    .await;
+    // Une conversation sans tâche (todo vide — l'état neuf porte une todo vide).
+    persister_chez(&db, "alice", &state_history_fixture("conv-sans-todo", json!([]))).await;
+    // Une conversation dont la todo persistée est illisible : une entrée sans identifiant.
+    persister_chez(
+        &db,
+        "alice",
+        &state_avec_todo("conv-cassee", json!([{ "id": "x" }])),
+    )
+    .await;
+
+    let (status, body) = serve_json(
+        app(manager.clone(), db.clone()),
+        get_json("/api/v1/lymaille/conversations/conv-todo/history", &alice),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "l'historique se lit : {body}");
+    assert_eq!(
+        body["todo"],
+        json!([
+            { "id": 1, "text": "première", "status": "pending" },
+            { "id": 2, "text": "seconde", "status": "done" }
+        ]),
+        "la todo porte les deux tâches du tour, masquée comme le reste : {body}"
+    );
+
+    let (status, body) = serve_json(
+        app(manager.clone(), db.clone()),
+        get_json("/api/v1/lymaille/conversations/conv-sans-todo/history", &alice),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "l'historique de la session sans tâche se lit : {body}"
+    );
+    assert_eq!(body["todo"], json!([]), "une session sans tâche rend `[]`");
+
+    let (status, body) = serve_json(
+        app(manager, db),
+        get_json("/api/v1/lymaille/conversations/conv-cassee/history", &alice),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "une todo illisible ne fait pas échouer la route : {body}"
+    );
+    assert_eq!(body["todo"], json!([]), "une todo illisible rend `[]`");
+}
+
+/// `Must` de 0.15.0 (`./routes.sdd`) : le texte de la todo passe au `Redactor` du chemin
+/// d'affichage — au niveau du mapping, un redactor portant un secret déclaré le masque dans
+/// `todo` comme dans le reste de l'historique. La route de lecture passe un redactor sans secret
+/// déclaré (elle n'a pas la liste des secrets de la session — même limite que `render_history`) ;
+/// le test de mapping porte donc le secret, que la route ne peut pas avoir.
+#[test]
+fn la_todo_de_l_historique_passe_au_redactor() {
+    let state = state_avec_todo(
+        "conv-todo-redactee",
+        json!([
+            { "id": 1, "text": "porter SECRET-TODO vers la prod", "status": "pending" },
+            { "id": 2, "text": "rien de sensible", "status": "done" }
+        ]),
+    );
+    let mut redactor = ::lymaille::Redactor::new();
+    redactor
+        .add_secret("SECRET-TODO")
+        .expect("le secret du test s'ajoute au redactor");
+    let todo = super::history_todo(&state, &redactor);
+    assert_eq!(
+        todo,
+        vec![
+            super::TodoEntry {
+                id: 1,
+                text: "porter *redacted secret* vers la prod".to_owned(),
+                status: "pending".to_owned(),
+            },
+            super::TodoEntry {
+                id: 2,
+                text: "rien de sensible".to_owned(),
+                status: "done".to_owned(),
+            },
+        ],
+        "le secret du texte est masqué à sa place, le reste est repris tel quel"
     );
 }
 
@@ -3837,6 +4038,7 @@ fn les_corps_de_la_surface_de_session_sont_types_pour_typescript() {
             serde_json::to_value(super::HistoryBody {
                 events: vec![],
                 subagents: vec![],
+                todo: vec![],
             })
             .expect("l'historique serialise"),
         ),

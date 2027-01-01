@@ -1176,6 +1176,7 @@ impl LymailleHost for HoteParSujet {
                 url: "https://sbx.example/mcp".to_owned(),
                 token: Zeroizing::new("JETON-HOTE".to_owned()),
                 expires_at: None,
+                request_timeout: None,
             }))
         } else {
             Ok(McpDecision::Denied)
@@ -1449,6 +1450,7 @@ impl LymailleHost for HoteRotatif {
                 url: "https://sbx.example/mcp".to_owned(),
                 token: Zeroizing::new(format!("JETON-FICTIF-{rang}")),
                 expires_at: None,
+                request_timeout: None,
             }))
         } else {
             Ok(McpDecision::Denied)

@@ -115,6 +115,7 @@ Must:
     définition, sous un titre fixe `## Instructions du projet`, masqué par le même `redactor` et borné à 32 Kio (coupe sur une
     frontière de caractère, marquée). Il n'est pas interprété comme gabarit. Une erreur de l'hôte fait échouer le tour comme
     pour `context_toolsets`. Le champ `session` de `McpRequest` est l'identifiant de la session.
+  **Todo masquée au stockage (0.15.0)** : le texte des tâches est masqué (même masqueur que l'événement, clé du fournisseur et jeton du tour) AVANT d'être posé dans l'état persisté : la relecture de l'historique ne rend jamais un secret que le direct masquait. Tout ce qui ne sert qu'avec la feature `workflow` (dont la publication de la todo par le hub) est compilé sous elle.
 
 Must not:
   Ne pas grouper les fragments ni ajouter de fragment de synthèse dans @DynProvider ; ne pas modifier @complete.
@@ -144,7 +145,13 @@ Scenario: les instructions de l'hôte entrent dans le prompt
   Then le prompt système porte le titre et le texte non interprété, le secret masqué ; sans instructions, le prompt est
     inchangé
 
+Scenario: un secret dans une tâche ne ressort pas
+  Given un vrai tour qui ajoute une tâche contenant le jeton du tour
+  When l'état persisté puis la route d'historique sont lus
+  Then le texte est masqué aux deux endroits
+
 Tasks:
+  [x] 0.15.0 todo masquée au stockage ; test d'abord par un vrai tour.
   [x] 0.14.0 instructions de l'hôte dans le prompt ; test d'abord.
       Validé 2027-01-01 (validator Sonnet PASS).
   [x] 0.13.0 images des outils : un `lymaille::TurnImageCollector` par session assemblée, donné à la `TurnConfig` et au

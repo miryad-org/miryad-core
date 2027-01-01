@@ -1,6 +1,6 @@
 [package]
 name = "miryad-core"
-version = "0.14.0"
+version = "0.15.0"
 edition = "2024"
 description = "Moteur générique (auth OIDC, RBAC, REST/MCP, workflow) derrière le template d'application miryad — une ligne de trait par entité, tout le reste est fourni"
 license = "BSD-3-Clause AND Apache-2.0"
@@ -98,7 +98,10 @@ zeroize = { version = "1.9.1", optional = true }
 # définition ; elle ne tire `ts-rs` dans le graphe que sous notre feature `lymaille`.
 # 0.14.0 : `lymaille` passe en 0.11 — ses connecteurs `feeds`, `prometheus`, `loki` viennent de
 # `miryad-connectors`. Les deux viennent de crates.io.
-lymaille = { version = "0.11.0", optional = true, features = ["ts-rs"] }
+# 0.15.0 : `lymaille` passe en 0.12.0 — durée du raisonnement persistée (`Reasoning::duration_ms`,
+# relue par l'historique, tâche « durée du raisonnement dans l'historique » de
+# src/lymaille/http/routes.sdd).
+lymaille = { version = "0.12.0", optional = true, features = ["ts-rs"] }
 # Connecteurs System One, Prometheus, Loki et flux (0.14.0, décision 2026-12-31) : les features
 # `systemone`, `prometheus`, `loki` et `lymaille-feeds` passent par cette crate au lieu de
 # `vynil-core` ; les noms de features de miryad-core ne changent pas. `default-features = false` ;
