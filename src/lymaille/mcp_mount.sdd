@@ -44,6 +44,7 @@ Must:
     `DynMcpConnector` gagne `fn try_next_notification_dyn(&self) -> Option<McpNotification>` (suffixe `_dyn` comme `list_dyn`, `call_dyn` ; corps par défaut `None` comme celui de l'amont ; l'impl générique délègue à `McpConnector::try_next_notification` de `lymaille` 0.6.0, **synchrone, sans attente**) et `ConnectorSource(Arc<dyn DynMcpConnector>)` — `pub(crate)`, `impl NotificationSource` (../lymaille/driver/pump.sdd) — la lit. La source ne porte ni le jeton, ni l'URL, ni le sujet ; son `Debug` n'en montre rien.
     **Ouverture** : quand `mount_role_watched` rend `Ok`, le connecteur est **déjà ouvert** (la liste d'outils a été lue par `mcp_module`) : une notification émise ensuite par le serveur est reçue sans autre appel. Aucune connexion n'est ouverte pour un rôle refusé (inchangé).
     Un rôle `forward` n'est monté que si `interactive_token` ou le jeton fourni par l'hôte existe (inchangé) : l'appelant d'un tour sans humain (`DEC-5` (e)) obtient donc le refus habituel pour ces rôles et décide de la politique (../interactive/assemble.sdd).
+  Liaison hôte : le délai de requête du connecteur est `McpGrant::request_timeout` s'il est posé, sinon le défaut.
 
 Must not:
   Décider la politique d'un rôle refusé (fatal ou avis) ; mettre en cache le droit, l'URL ou le jeton ; distinguer « absent » et « non autorisé » ;
@@ -56,7 +57,13 @@ Exposes:
   `McpConnectorFactory`, `MountDeps`, `mount_role` (tous `pub(crate)`), plus les items de la couture déplacée et nécessaires aux tests et aux appelants : `MountedRole`, `mount_role_watched`, `ConnectorSource` (amendement du 2026-12-07, lot 9), `DynMcpAuth`, `DynMcpConnector`, `DynConnector`,
     `RmcpConnectorFactory`, `timeout`, `DEFAULT_REQUEST_TIMEOUT`, `DEFAULT_CONNECT_TIMEOUT` (`pub(crate)`, sans autre contrat que celui d'avoir été déplacés tels quels)
 
+Scenario: l'hôte allonge le délai de son serveur
+  Given une liaison hôte dont le grant porte `request_timeout` de 3600 s
+  When le rôle est monté avec la fabrique espion
+  Then la fabrique reçoit 3600 s
+
 Tasks:
+  [ ] Transmettre `McpGrant::request_timeout` à la fabrique (2027-01-01).
   [x] 0.13.0 `DynConnector` transmet `call_tool_with_images` (sans quoi aucune image ne passe) et la taille d'une réponse MCP
     est portée à 6 Mio (images de 4 Mio en base64) sur la configuration des connecteurs montés ; tests d'abord.
   [x] Tests d'abord depuis les `Scenario` (SQLite mémoire, hôte factice de ./host.sdd, connecteur espion), puis ./mcp_mount.rs : déplacement de la couture
