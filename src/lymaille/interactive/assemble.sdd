@@ -151,7 +151,7 @@ Scenario: un secret dans une tâche ne ressort pas
   Then le texte est masqué aux deux endroits
 
 Tasks:
-  [ ] 0.15.0 todo masquée au stockage ; test d'abord par un vrai tour.
+  [x] 0.15.0 todo masquée au stockage ; test d'abord par un vrai tour.
   [x] 0.14.0 instructions de l'hôte dans le prompt ; test d'abord.
       Validé 2027-01-01 (validator Sonnet PASS).
   [x] 0.13.0 images des outils : un `lymaille::TurnImageCollector` par session assemblée, donné à la `TurnConfig` et au

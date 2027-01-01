@@ -20,8 +20,9 @@ durée du raisonnement à la relecture.
   il est absent ; un `match` exhaustif ou une construction littérale est à compléter). Seule la
   relecture de l'historique le porte, repris du raisonnement persisté par `lymaille` 0.12.0 ; le
   flux direct ne l'a jamais.
-- **`lymaille`** 0.12.0 (tant qu'il n'est pas publiée, la dépendance porte aussi
-  `path = "../lymaille"`, retiré avant toute publication).
+- **`lymaille`** 0.12.0.
+- **Journal** : les événements `todo_changed` enregistrés par une version antérieure, sans `items`, ne se relisent
+  plus (comptés dans `missed`).
 - **`McpGrant`** (hôte applicatif, `LymailleHost`) gagne le champ optionnel `request_timeout`
   (`Option<Duration>`) — le délai de requête voulu par l'hôte pour ce serveur MCP ; toute
   construction littérale du type est à compléter. Le délai de requête du connecteur monté est la

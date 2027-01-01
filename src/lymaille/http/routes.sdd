@@ -121,8 +121,8 @@ Scenario: la durée revient avec l'historique
   Then le premier `reasoning_delta` porte `duration_ms: 1500`, le second pas la clé
 
 Tasks:
-  [ ] 0.15.0 durée du raisonnement dans l'historique ; avec `lymaille` 0.12.0 par chemin local ; test d'abord.
-  [ ] 0.15.0 `todo` dans l'historique ; test d'abord.
+  [x] 0.15.0 durée du raisonnement dans l'historique ; avec `lymaille` 0.12.0 par chemin local ; test d'abord.
+  [x] 0.15.0 `todo` dans l'historique ; test d'abord.
   [x] 0.14.0 `subagents` dans l'historique ; test d'abord.
       Validé 2027-01-01 (validator Sonnet PASS).
   [x] 0.14.0 `q` sur la liste et `POST /conversations/delete` ; tests d'abord, dont « la session supprimée est d'abord fermée ».

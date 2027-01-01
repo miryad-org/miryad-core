@@ -83,7 +83,7 @@ Scenario: le délai de l'hôte est facultatif
   Then le connecteur reçoit le délai de requête par défaut
 
 Tasks:
-  [ ] Délai de requête fourni par l'hôte (2027-01-01).
+  [x] Délai de requête fourni par l'hôte (2027-01-01).
   [x] 0.14.0 `session_instructions` et `McpRequest.session` ; tests d'abord.
       Validé 2027-01-01 (validator Sonnet PASS).
   [ ] 0.11.0 : `delegation_subagents` et `delegation_targets` ; tests des défauts d'abord.

@@ -100,9 +100,8 @@ zeroize = { version = "1.9.1", optional = true }
 # `miryad-connectors`. Les deux viennent de crates.io.
 # 0.15.0 : `lymaille` passe en 0.12.0 — durée du raisonnement persistée (`Reasoning::duration_ms`,
 # relue par l'historique, tâche « durée du raisonnement dans l'historique » de
-# src/lymaille/http/routes.sdd). Tant qu'il n'est pas publiée, la dépendance porte aussi
-# `path = "../lymaille"`, retiré avant toute publication (précédent 0.14.0, CHANGELOG).
-lymaille = { version = "0.12.0", path = "../lymaille", optional = true, features = ["ts-rs"] }
+# src/lymaille/http/routes.sdd).
+lymaille = { version = "0.12.0", optional = true, features = ["ts-rs"] }
 # Connecteurs System One, Prometheus, Loki et flux (0.14.0, décision 2026-12-31) : les features
 # `systemone`, `prometheus`, `loki` et `lymaille-feeds` passent par cette crate au lieu de
 # `vynil-core` ; les noms de features de miryad-core ne changent pas. `default-features = false` ;

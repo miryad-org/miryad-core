@@ -83,7 +83,7 @@ Scenario: la todo avance en direct
   Then trois `todo_changed`, le dernier portant les deux tâches, la première `done`
 
 Tasks:
-  [ ] 0.15.0 `todo_changed` porte la liste ; après assemble ; test d'abord.
+  [x] 0.15.0 `todo_changed` porte la liste ; après assemble ; test d'abord.
   [x] 0.13.0 variante `SubagentStarted { run, session, agent }` (export TypeScript) ; tests d'abord.
   [x] 0.13.0 `Script` porte `inspection` (omis quand faux), repris de `lymaille` en direct et dans l'historique ; tests d'abord.
   [x] 0.11.0 : le `Model` de `private_context_type` est exporté (`PrivateContextTypeModel.ts`) comme les autres ; onze `Model` ; test d'abord (liste attendue des exports).

@@ -63,7 +63,7 @@ Scenario: l'hôte allonge le délai de son serveur
   Then la fabrique reçoit 3600 s
 
 Tasks:
-  [ ] Transmettre `McpGrant::request_timeout` à la fabrique (2027-01-01).
+  [x] Transmettre `McpGrant::request_timeout` à la fabrique (2027-01-01).
   [x] 0.13.0 `DynConnector` transmet `call_tool_with_images` (sans quoi aucune image ne passe) et la taille d'une réponse MCP
     est portée à 6 Mio (images de 4 Mio en base64) sur la configuration des connecteurs montés ; tests d'abord.
   [x] Tests d'abord depuis les `Scenario` (SQLite mémoire, hôte factice de ./host.sdd, connecteur espion), puis ./mcp_mount.rs : déplacement de la couture
