@@ -661,8 +661,9 @@ pub async fn assemble_session(
 /// L'origine d'un tour (`./assemble.sdd`, amendement du 2026-12-07 (g), DSD `DEC-5` (e)) :
 /// privée à ce fichier — la seule différence de politique est le retrait d'un rôle `forward`
 /// sans jeton en tour automatique. L'origine externe (`./external.sdd`) n'a aucune politique de
-/// rôle propre (`is_automatic` faux comme `Human`) ; sa seule différence est la clé non résolue
-/// tolérée à l'étape 3 ([`TurnOrigin::tolere_cle_absente`]).
+/// rôle propre (`is_automatic` faux comme `Human`) ; ses deux différences sont la clé non résolue
+/// tolérée à l'étape 3 ([`TurnOrigin::tolere_cle_absente`]) et l'absence de surveillance
+/// (`TurnOrigin::is_external`, Must 0.14.0).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TurnOrigin {
     /// `assemble_session` : l'appelant fournit (ou non) le jeton interactif.
@@ -687,6 +688,16 @@ impl TurnOrigin {
     /// `api_key` absente, masquage sur le jeton seul.
     #[must_use]
     const fn tolere_cle_absente(self) -> bool {
+        matches!(self, Self::External)
+    }
+
+    /// L'assemblage est-il celui d'un agent externe (`./external.sdd`) ? Must 0.14.0 : sur ce
+    /// chemin aucune surveillance n'est montée — aucun pilote de délégation, donc ni pompe, ni
+    /// inbox, ni modules `delegate`/`todo`/`watch` : rien ne pourrait réveiller la session.
+    // La seule consommation est le saut de `session_delegation`, lui-même derrière `workflow`.
+    #[cfg(feature = "workflow")]
+    #[must_use]
+    const fn is_external(self) -> bool {
         matches!(self, Self::External)
     }
 }
@@ -839,9 +850,16 @@ async fn assemble_with(
     // la session — créé au premier tour, retrouvé ensuite (`delegation.get`). Sans table
     // (`deps.delegation` = `None`), session `Config` ou sous-agent : rien, le comportement reste
     // celui de l'avant-lot. Les avis du pilote rejoignent ceux de l'assemblage.
+    // Origine externe (`./external.sdd`, Must 0.14.0) : aucune surveillance n'est montée — aucun
+    // pilote, donc ni pompe, ni inbox, ni modules `delegate`/`todo`/`watch`
+    // (`modules_delegation` rend vide sans pilote) : rien ne pourrait réveiller la session.
     #[cfg(feature = "workflow")]
     let (delegation_entry, delegation_notices, delegation_cibles, delegation_candidats) =
-        session_delegation(deps, caller, kind, session, &resolved, &scope).await?;
+        if origin.is_external() {
+            (None, Vec::new(), BTreeMap::new(), Vec::new())
+        } else {
+            session_delegation(deps, caller, kind, session, &resolved, &scope).await?
+        };
     // Lot 9, run G-b (case G3, `Must` (c)) et run W (case W2, `Must` (c2)) : les modules
     // `delegate`, `todo` et `watch` entrent dans le registre brut avant `assemble(...)`, leurs
     // noms rejoignent la garde `taken` avant tout montage MCP. Sans pilote, aucun module — le

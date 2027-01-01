@@ -35,9 +35,10 @@ pub enum ExternalEntry {
     /// Un appel d'outil avec son résultat (`SessionState::record_tool_call`) : l'appel est rangé
     /// comme message d'assistant portant l'appel, puis le résultat.
     ToolCall {
-        /// Identifiant de l'appel, corrélation avec le résultat.
+        /// Identifiant de l'appel, corrélation avec le résultat — masqué par le `Redactor`
+        /// (Must 0.14.0 de `./external.sdd`).
         call_id: String,
-        /// Nom de l'outil appelé.
+        /// Nom de l'outil appelé — masqué par le `Redactor` (Must 0.14.0 de `./external.sdd`).
         name: String,
         /// Arguments de l'appel, masqués clé par clé par le `Redactor`.
         arguments: serde_json::Value,
@@ -72,9 +73,11 @@ pub(crate) fn appliquer_transcription(
                 result,
                 is_error,
             } => {
+                // 0.14.0 (`./external.sdd`) : le `call_id` et le nom d'outil sont masqués par le
+                // même `redactor` que les textes.
                 state.record_tool_call(
-                    call_id.clone(),
-                    name.clone(),
+                    redactor.redact(call_id),
+                    redactor.redact(name),
                     redactor.redact_json(arguments),
                     redactor.redact(result),
                     *is_error,
@@ -90,7 +93,8 @@ mod tests {
     use std::future::Future;
     use std::pin::Pin;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+    use std::time::Duration;
 
     use sea_orm::ConnectionTrait as _;
     use sea_orm::DatabaseConnection;
@@ -126,14 +130,25 @@ mod tests {
     use ::lymaille::TurnGate;
 
     use super::ExternalEntry;
+    #[cfg(feature = "workflow")]
+    use crate::lymaille::DelegationLimits;
+    #[cfg(feature = "workflow")]
+    use crate::lymaille::DelegationSessions;
     use crate::lymaille::error::LymailleError;
+    use crate::lymaille::host_module::HostAccess;
+    use crate::lymaille::host_module::HostCall;
+    use crate::lymaille::host_module::HostFunction;
+    use crate::lymaille::host_module::HostModule;
     use crate::lymaille::host_module::HostModules;
     use crate::lymaille::identity::CallerPrincipal;
     use crate::lymaille::identity::Identity;
     use crate::lymaille::interactive::assemble::AssembleDeps;
     use crate::lymaille::interactive::assemble::DynInference;
     use crate::lymaille::interactive::assemble::InferenceFactory;
+    use crate::lymaille::interactive::event::SessionEventKind;
+    use crate::lymaille::interactive::event::SessionOutcome;
     use crate::lymaille::interactive::hub::EventHub;
+    use crate::lymaille::interactive::hub::Subscription;
     use crate::lymaille::interactive::manager::Limits;
     use crate::lymaille::interactive::manager::ManagerDeps;
     use crate::lymaille::interactive::manager::SessionManager;
@@ -146,6 +161,10 @@ mod tests {
     use crate::users::group;
     use crate::users::membership::sync_group_memberships;
     use crate::users::resolve_user;
+    #[cfg(feature = "workflow")]
+    use crate::workflow::subagent_step::SubagentDeps;
+    #[cfg(feature = "workflow")]
+    use crate::workflow::subagent_step::SubagentStep;
     use vynil_core::Semver;
 
     // ── Fixtures ────────────────────────────────────────────────────────────
@@ -531,6 +550,362 @@ mod tests {
             .expect("la session se relit")
     }
 
+    // ── Fixtures du pad bloqué ──────────────────────────────────────────────
+    //
+    // Les Scenarios « un enregistrement pendant un pad n'est pas perdu » et « pas de
+    // suppression pendant un pad » bloquent un pad dans une fonction du contexte : un module
+    // d'hôte fixture (précédent : `Temoignage` de ./assemble/tests.rs) dont la fonction signale
+    // son entrée puis bloque le thread du script — le script court sur un thread dédié
+    // (`evaluate_on_thread` de `lymaille`), donc le blocage n'emprisonne pas la boucle tokio.
+
+    /// Le module d'hôte fixture `gate` : `attendre()` pose `entre` puis bloque sur la barrière —
+    /// le test (deuxième parti) la lève pour libérer le pad.
+    struct Bloqueur {
+        entre: Arc<AtomicBool>,
+        barriere: Arc<std::sync::Barrier>,
+    }
+
+    impl Bloqueur {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                entre: Arc::new(AtomicBool::new(false)),
+                barriere: Arc::new(std::sync::Barrier::new(2)),
+            })
+        }
+    }
+
+    impl HostModule for Bloqueur {
+        fn name(&self) -> &'static str {
+            "gate"
+        }
+        fn access(&self) -> HostAccess {
+            HostAccess::Authenticated
+        }
+        fn functions(&self, _call: &HostCall) -> Vec<HostFunction> {
+            let entre = Arc::clone(&self.entre);
+            let barriere = Arc::clone(&self.barriere);
+            vec![HostFunction {
+                name: "attendre",
+                params: 0,
+                call: Arc::new(move |_args: &mut [rhai::Dynamic]| {
+                    entre.store(true, AtomicOrdering::SeqCst);
+                    barriere.wait();
+                    Ok(rhai::Dynamic::from("bloque puis libere"))
+                }),
+            }]
+        }
+    }
+
+    /// Toolset privé qui relais le module d'hôte `gate` : la dépendance déclarée est ce qui rend
+    /// le module appelable (DEC-32 — motif de `toolset_important` de ./assemble/tests.rs).
+    fn toolset_bloquant() -> Toolset {
+        Toolset::new(
+            "ext".to_owned(),
+            "le toolset externe".to_owned(),
+            Semver::parse("1.0.0").expect("la version de fixture se parse"),
+            "import \"gate\" as g;\nfn bloquer() { g::attendre() }".to_owned(),
+        )
+        .expect("le toolset de fixture se construit")
+        .with_dependency("gate".to_owned())
+        .expect("la dépendance du module d'hôte est acceptée")
+    }
+
+    /// Le décor d'un pad bloqué : comme `setup_externe`, mais le toolset `ext` relais le module
+    /// d'hôte fixture `gate` (dépendance déclarée). Rend le principal d'alice et le bloqueur —
+    /// `wait_pad_bloque` attend son entrée, la barrière le libère.
+    async fn setup_bloquant(db: &DatabaseConnection) -> (CallerPrincipal, Arc<Bloqueur>) {
+        wire_catalog(db).await;
+        let alice = compte(db, "alice", false).await;
+        put_agent(db, &alice, &agent("dev", AgentKind::Work)).await;
+        put_type_prive(
+            db,
+            alice.user_id,
+            "t",
+            Some(SessionKind::Work),
+            Some("dev"),
+            &["dev"],
+        )
+        .await;
+        inserer_contexte_prive(db, alice.user_id, "c1", "t", &["ext"]).await;
+        let ext = toolset_bloquant();
+        put_toolset_prive_actif(db, alice.user_id, &ext).await;
+        (alice, Bloqueur::new())
+    }
+
+    /// Attend (5 s max) que la fonction bloquante ait été appelée — le pad est lancé et tient ses
+    /// verrous et permis (motif de `wait_entered` de ./manager/tests.rs).
+    async fn wait_pad_bloque(bloqueur: &Bloqueur) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !bloqueur.entre.load(AtomicOrdering::SeqCst) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "le pad n'a jamais atteint la fonction bloquante"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Draine les événements jusqu'à `TurnEnded` (ou 5 s) ; la liste des kinds reçus
+    /// (dupliqué de ./manager/tests.rs — ce fichier n'y est pas dans le `Can modify`).
+    async fn drain(sub: &mut Subscription) -> Vec<SessionEventKind> {
+        let mut kinds = Vec::new();
+        loop {
+            let rendu = tokio::time::timeout(Duration::from_secs(5), sub.recv())
+                .await
+                .expect("un evenement arrive avant 5 s");
+            let kind = rendu.expect("le canal est ouvert").kind;
+            let termine = matches!(kind, SessionEventKind::TurnEnded { .. });
+            kinds.push(kind);
+            if termine {
+                return kinds;
+            }
+        }
+    }
+
+    /// Le refus d'une fonction externe : le même `NotFound` indiscernable, quelle que soit la
+    /// session (inconnue, d'un autre sujet, non externe, fermée).
+    async fn refuse_not_found<T, F>(future: F, motif: &str)
+    where
+        F: Future<Output = Result<T, LymailleError>>,
+        T: std::fmt::Debug,
+    {
+        let err = future.await.expect_err(motif);
+        assert!(matches!(err, LymailleError::NotFound(_)), "{motif} : {err}");
+    }
+
+    /// L'entrée de refus : un message utilisateur qui ne doit jamais être écrit.
+    fn entree_rien() -> ExternalEntry {
+        ExternalEntry::User {
+            content: "rien".to_owned(),
+        }
+    }
+
+    /// Vérifie les trois entrées de la transcription une à une dans l'historique : message
+    /// utilisateur masqué, appel (`call_id`, nom, arguments) et son résultat masqués, réponse
+    /// masquée — plus aucune occurrence du secret.
+    fn verifier_transcription_masquee(messages: &[Message]) {
+        assert_eq!(
+            messages.len(),
+            4,
+            "trois entrées, l'appel en fait porter deux : {messages:?}"
+        );
+        // 1. Le message de l'utilisateur, masqué.
+        match messages.first() {
+            Some(Message::User { content, .. }) => {
+                assert_eq!(
+                    content, "bonjour *redacted secret*",
+                    "le message est masqué : {content}"
+                );
+            }
+            autre => panic!("un message utilisateur attendu : {autre:?}"),
+        }
+        // 2. L'appel d'outil : `call_id` et nom masqués par le même redactor, arguments masqués
+        // clé par clé — puis le résultat, masqué, portant le même `call_id` et le même nom.
+        match messages.get(1) {
+            Some(Message::Assistant { tool_calls, .. }) => {
+                let appel = tool_calls
+                    .first()
+                    .expect("l'appel est porté par le message d'assistant");
+                assert_eq!(
+                    appel.id(),
+                    "c-*redacted secret*",
+                    "le call_id est masqué par le redactor"
+                );
+                assert_eq!(
+                    appel.name(),
+                    "ping-*redacted secret*",
+                    "le nom d'outil est masqué par le redactor"
+                );
+                assert_eq!(
+                    appel.arguments(),
+                    &json!({ "jeton": "*redacted secret*" }),
+                    "les arguments sont masqués clé par clé"
+                );
+            }
+            autre => panic!("un message d'assistant portant l'appel attendu : {autre:?}"),
+        }
+        match messages.get(2) {
+            Some(Message::ToolResult {
+                call_id,
+                tool,
+                content,
+                ..
+            }) => {
+                assert_eq!(
+                    call_id, "c-*redacted secret*",
+                    "le call_id du résultat est masqué"
+                );
+                assert_eq!(tool, "ping-*redacted secret*", "le nom du résultat est masqué");
+                assert_eq!(
+                    content, "valeur *redacted secret*",
+                    "le résultat est masqué : {content}"
+                );
+            }
+            autre => panic!("le résultat de l'appel est attendu : {autre:?}"),
+        }
+        // 3. La réponse de l'assistant, masquée.
+        match messages.get(3) {
+            Some(Message::Assistant { content, .. }) => {
+                assert_eq!(
+                    content, "réponse *redacted secret*",
+                    "la réponse est masquée : {content}"
+                );
+            }
+            autre => panic!("une réponse d'assistant attendue : {autre:?}"),
+        }
+        // Plus une occurrence de `cle-fixe` dans tout l'historique : la substitution du
+        // redactor à la place.
+        let brut = serde_json::to_string(messages).expect("l'historique se sérialise");
+        assert!(
+            !brut.contains("cle-fixe"),
+            "aucun secret en clair dans l'historique : {brut}"
+        );
+        assert!(
+            brut.contains("*redacted secret*"),
+            "les secrets sont masqués par la substitution du redactor : {brut}"
+        );
+    }
+
+    /// Le provider du profil `qwen` passe en auth refusée : la référence `AUTRE_CLE` est
+    /// refusée par le résolveur de test (`FixedSecret` ne résout que `FIXED_KEY`).
+    async fn provider_refuse(db: &DatabaseConnection) {
+        LymailleStores::new(db.clone(), "root".to_owned())
+            .providers()
+            .put_provider(
+                &Provider::new(
+                    "local".to_owned(),
+                    "openai".to_owned(),
+                    "http://inference.invalid/v1".to_owned(),
+                    Some("AUTRE_CLE".to_owned()),
+                    ProviderLevel::User,
+                )
+                .expect("des references simples font un provider"),
+            )
+            .await
+            .expect("l'admin réécrit le provider");
+    }
+
+    /// Un tour ordinaire sur une autre session échoue comme avant : l'assemblage nomme son
+    /// étape, la réponse est le texte fixe, le fournisseur n'est jamais appelé.
+    async fn verifier_tour_ordinaire_echoue(manager: &SessionManager, compteur: &CompteurModele) {
+        let ordinaire = manager
+            .open("alice", "c1", None)
+            .await
+            .expect("une session ordinaire s'ouvre");
+        let mut sub = manager
+            .subscribe("alice", &ordinaire.id)
+            .await
+            .expect("l'abonnement de la propriétaire réussit");
+        manager
+            .send("alice", &ordinaire.id, "bonjour".to_owned(), None)
+            .await
+            .expect("le tour est lancé");
+        let kinds = drain(&mut sub).await;
+        match kinds.last() {
+            Some(SessionEventKind::TurnEnded {
+                outcome: SessionOutcome::Failed,
+                response,
+                code,
+                ..
+            }) => {
+                assert_eq!(
+                    response, "session assembly failed",
+                    "la réponse est le texte fixe, sans détail d'erreur"
+                );
+                assert_eq!(
+                    code.as_deref(),
+                    Some("provider_unavailable"),
+                    "la clé refusée nomme son étape : {kinds:?}"
+                );
+            }
+            autre => panic!("TurnEnded failed attendu en dernier : {autre:?} ({kinds:?})"),
+        }
+        assert!(
+            compteur.requetes.load(AtomicOrdering::SeqCst) == 0,
+            "le fournisseur n'est jamais appelé : l'assemblage a échoué à la clé"
+        );
+    }
+
+    // ── Fixtures de la table des pilotes (Must 0.14.0 « surveillance ») ─────
+    //
+    // Dupliqués de ./manager/tests.rs (ce fichier n'y est pas dans le `Can modify`) : une table
+    // dont le step ne lance aucun run — l'assemblage n'en crée qu'un pilote, jamais un run.
+
+    /// Inférence qui ne revient jamais : le step de la table ne lance aucun run dans ce
+    /// `Scenario`. Le trait de `../../workflow/subagent_step.rs` se nomme par son chemin complet
+    /// (motif de `./manager/tests.rs`).
+    #[cfg(feature = "workflow")]
+    struct JamaisInference;
+
+    #[cfg(feature = "workflow")]
+    impl crate::workflow::subagent_step::DynInference for JamaisInference {
+        fn complete_dyn(
+            &self,
+            _request: InferenceRequest,
+        ) -> std::pin::Pin<
+            Box<dyn Future<Output = Result<InferenceResponse, ::lymaille::InferenceError>> + Send + '_>,
+        > {
+            Box::pin(std::future::pending())
+        }
+
+        fn stream_dyn<'a>(
+            &'a self,
+            request: InferenceRequest,
+            _fragments: &'a mut (dyn FnMut(&str) + Send + 'a),
+        ) -> std::pin::Pin<
+            Box<dyn Future<Output = Result<InferenceResponse, ::lymaille::InferenceError>> + Send + 'a>,
+        > {
+            self.complete_dyn(request)
+        }
+
+        fn stream_events_dyn<'a>(
+            &'a self,
+            request: InferenceRequest,
+            _fragments: &'a mut (dyn FnMut(InferenceFragment) + Send + 'a),
+        ) -> std::pin::Pin<
+            Box<dyn Future<Output = Result<InferenceResponse, ::lymaille::InferenceError>> + Send + 'a>,
+        > {
+            self.complete_dyn(request)
+        }
+    }
+
+    /// Fabrique d'inférence du step de la table : une inférence qui ne revient jamais.
+    #[cfg(feature = "workflow")]
+    struct JamaisFabrique;
+
+    #[cfg(feature = "workflow")]
+    impl crate::workflow::subagent_step::InferenceFactory for JamaisFabrique {
+        fn make(
+            &self,
+            _address: String,
+            _api_key: Option<String>,
+        ) -> Arc<dyn crate::workflow::subagent_step::DynInference> {
+            Arc::new(JamaisInference)
+        }
+    }
+
+    /// La table des pilotes de test : bornes par défaut, step sans run (motif de
+    /// `table_pilotes_avec` de ./manager/tests.rs).
+    #[cfg(feature = "workflow")]
+    fn table_pilotes(db: DatabaseConnection) -> Arc<DelegationSessions> {
+        let step = SubagentStep::with_inference(
+            SubagentDeps {
+                db,
+                secrets: Arc::new(FixedSecret("cle-fixe")),
+                registry: Arc::new(ResourceRegistry::new()),
+                host: None,
+                upstream: Arc::default(),
+                #[cfg(feature = "embedding")]
+                embedding: None,
+            },
+            Arc::new(JamaisFabrique),
+        );
+        Arc::new(
+            DelegationSessions::new(DelegationLimits::default(), Arc::new(step))
+                .expect("la table de test se construit"),
+        )
+    }
+
     // ── Scenario: le pad d'un agent externe a les droits de l'utilisateur ───
 
     #[tokio::test(flavor = "multi_thread")]
@@ -603,7 +978,8 @@ mod tests {
             .expect("une session externe s'ouvre");
 
         // Un message, un appel d'outil avec son résultat, une réponse — chacun portant le secret
-        // `cle-fixe` (résolu par le résolveur de test pour le provider du profil).
+        // `cle-fixe` (résolu par le résolveur de test pour le provider du profil). Le `call_id` et
+        // le nom portent aussi le secret : le Must 0.14.0 les masque par le même redactor.
         manager
             .external_record(
                 "alice",
@@ -613,8 +989,8 @@ mod tests {
                         content: "bonjour cle-fixe".to_owned(),
                     },
                     ExternalEntry::ToolCall {
-                        call_id: "c1".to_owned(),
-                        name: "ping".to_owned(),
+                        call_id: "c-cle-fixe".to_owned(),
+                        name: "ping-cle-fixe".to_owned(),
                         arguments: json!({ "jeton": "cle-fixe" }),
                         result: "valeur cle-fixe".to_owned(),
                         is_error: false,
@@ -637,20 +1013,10 @@ mod tests {
             "la session externe figure dans la liste des conversations"
         );
 
-        // L'historique porte les trois entrées, secrets masqués : plus une occurrence de `cle-fixe`,
-        // la substitution du redactor à la place.
+        // L'historique porte les trois entrées, une à une, secrets masqués — l'appel en fait
+        // porter deux (l'appel porté par un message d'assistant, puis son résultat).
         let state = etat(&db, "alice", &id).await.expect("la session est persistée");
-        let messages = state.history().messages();
-        assert!(!messages.is_empty(), "l'historique porte la transcription rangée");
-        let brut = serde_json::to_string(messages).expect("l'historique se sérialise");
-        assert!(
-            !brut.contains("cle-fixe"),
-            "aucun secret en clair dans l'historique : {brut}"
-        );
-        assert!(
-            brut.contains("*redacted secret*"),
-            "les secrets sont masqués par la substitution du redactor : {brut}"
-        );
+        verifier_transcription_masquee(state.history().messages());
 
         // Supprimée, elle n'a plus aucune ligne.
         delete_sessions(&db, "alice", &[id.as_str().to_owned()])
@@ -721,6 +1087,466 @@ mod tests {
             compteur.requetes.load(AtomicOrdering::SeqCst),
             0,
             "aucune requête ne part au modèle"
+        );
+    }
+
+    // ── Scenario: un enregistrement pendant un pad n'est pas perdu ──────────
+
+    /// Must 0.14.0 (exclusivité) : `external_record` et `external_run_pad` d'une même session
+    /// sont sérialisés par le gestionnaire (verrou par session, chargement compris) — un
+    /// enregistrement demandé pendant un pad attend sa fin, et l'état final porte les entrées
+    /// enregistrées et les variables du pad.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn un_enregistrement_pendant_un_pad_n_est_pas_perdu() {
+        let db = test_db().await;
+        let (_alice, bloqueur) = setup_bloquant(&db).await;
+        let compteur = Arc::new(CompteurModele::default());
+        let mut deps = deps_ext(db.clone(), Arc::new(FabriqueComptee(Arc::clone(&compteur))));
+        let mut host_modules = HostModules::new();
+        let module: Arc<dyn HostModule> = bloqueur.clone();
+        host_modules
+            .register(module)
+            .expect("le module gate s'enregistre");
+        deps.assemble.host_modules = Arc::new(host_modules);
+        let manager = SessionManager::new(deps);
+        let id = manager
+            .open_external("alice", "c1", "dev")
+            .await
+            .expect("une session externe s'ouvre");
+
+        // Le pad bloque dans la fonction du contexte : il tient le verrou de session et les
+        // permis de tour.
+        let session = id.clone();
+        let cancel = CancelHandle::new();
+        let gestionnaire = manager.clone();
+        let pad = tokio::spawn(async move {
+            gestionnaire
+                .external_run_pad(
+                    "alice",
+                    &session,
+                    None,
+                    "let note = ext::bloquer(); note",
+                    &cancel,
+                )
+                .await
+        });
+        wait_pad_bloque(&bloqueur).await;
+
+        // L'enregistrement demandé pendant le pad attend sa fin — il n'est ni perdu, ni exécuté
+        // par-dessus le pad.
+        let session = id.clone();
+        let gestionnaire = manager.clone();
+        let record = tokio::spawn(async move {
+            gestionnaire
+                .external_record(
+                    "alice",
+                    &session,
+                    &[ExternalEntry::User {
+                        content: "pendant le pad".to_owned(),
+                    }],
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !record.is_finished(),
+            "l'enregistrement attend la fin du pad (verrou par session)"
+        );
+
+        // Libération du pad : il se termine, l'enregistrement suit.
+        bloqueur.barriere.wait();
+        let (texte, echoue) = pad
+            .await
+            .expect("la tâche du pad se rejoint")
+            .expect("le pad court");
+        assert!(!echoue, "le script n'a pas échoué : {texte}");
+        assert!(
+            texte.contains("bloque puis libere"),
+            "le pad se termine après la libération : {texte}"
+        );
+        record
+            .await
+            .expect("la tâche d'enregistrement se rejoint")
+            .expect("l'enregistrement est rangé");
+
+        // L'état final porte les entrées enregistrées et les variables du pad.
+        let state = etat(&db, "alice", &id).await.expect("la session se relit");
+        assert!(state.is_external(), "la session reste externe");
+        let messages = state.history().messages();
+        assert_eq!(
+            messages.len(),
+            1,
+            "seule l'entrée de l'enregistrement est rangée : {messages:?}"
+        );
+        match messages.first() {
+            Some(Message::User { content, .. }) => {
+                assert_eq!(
+                    content, "pendant le pad",
+                    "l'entrée enregistrée est portée : {content}"
+                );
+            }
+            autre => panic!("le message de l'enregistrement est attendu : {autre:?}"),
+        }
+        assert!(
+            state.variables().contains_key("note"),
+            "les variables du pad sont portées : {:?}",
+            state.variables()
+        );
+    }
+
+    // ── Scenario: pas de suppression pendant un pad ─────────────────────────
+
+    /// Must 0.14.0 (exclusivité) : `external_run_pad` tient le permis de session d'un tour
+    /// ordinaire — pendant un pad la session est vue « en tour » : c'est le verrou que lit la
+    /// route `POST /conversations/delete` (`../http/routes.rs`, hors `Can modify` — le test
+    /// prouve le verrou lui-même), elle la refuse comme pour un tour actif ; la suppression
+    /// réussit après la fin du pad.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pas_de_suppression_pendant_un_pad() {
+        let db = test_db().await;
+        let (_alice, bloqueur) = setup_bloquant(&db).await;
+        let compteur = Arc::new(CompteurModele::default());
+        let mut deps = deps_ext(db.clone(), Arc::new(FabriqueComptee(Arc::clone(&compteur))));
+        let mut host_modules = HostModules::new();
+        let module: Arc<dyn HostModule> = bloqueur.clone();
+        host_modules
+            .register(module)
+            .expect("le module gate s'enregistre");
+        deps.assemble.host_modules = Arc::new(host_modules);
+        let manager = SessionManager::new(deps);
+        let id = manager
+            .open_external("alice", "c1", "dev")
+            .await
+            .expect("une session externe s'ouvre");
+
+        let session = id.clone();
+        let cancel = CancelHandle::new();
+        let gestionnaire = manager.clone();
+        let pad = tokio::spawn(async move {
+            gestionnaire
+                .external_run_pad("alice", &session, None, "ext::bloquer()", &cancel)
+                .await
+        });
+        wait_pad_bloque(&bloqueur).await;
+
+        // Pendant le pad, la session est vue « en tour » : la suppression demandée est refusée
+        // comme pour un tour actif.
+        assert!(
+            manager.turn_active(&id),
+            "la session est vue « en tour » pendant le pad"
+        );
+
+        // Libération : le pad se termine, le permis de tour est rendu.
+        bloqueur.barriere.wait();
+        let (_texte, echoue) = pad
+            .await
+            .expect("la tâche du pad se rejoint")
+            .expect("le pad court");
+        assert!(!echoue, "le script n'a pas échoué");
+        assert!(
+            !manager.turn_active(&id),
+            "le permis de tour est rendu à la fin du pad"
+        );
+
+        // La suppression réussit après la fin du pad : plus aucune ligne.
+        delete_sessions(&db, "alice", &[id.as_str().to_owned()])
+            .await
+            .expect("la session se supprime");
+        assert!(
+            etat(&db, "alice", &id).await.is_none(),
+            "plus aucune ligne après suppression"
+        );
+    }
+
+    // ── Scenario: les refus des fonctions externes ──────────────────────────
+
+    /// Must : toute fonction refuse, comme une session inconnue, la session d'un autre sujet, la
+    /// session non externe et — 0.14.0 — la session fermée ; `send_with_images` est refusé sur
+    /// une session externe à message fixe. Chacun est refusé sans rien écrire : historiques
+    /// vides, aucune fabrication de client d'inférence.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn les_refus_des_fonctions_externes() {
+        let db = test_db().await;
+        let _alice = setup_externe(&db, false).await;
+        let _bob = compte(&db, "bob", false).await;
+        let compteur = Arc::new(CompteurModele::default());
+        let manager = SessionManager::new(deps_ext(
+            db.clone(),
+            Arc::new(FabriqueComptee(Arc::clone(&compteur))),
+        ));
+        // Une session ordinaire d'Ana, une session externe d'Ana, une session externe fermée.
+        let ordinaire = manager
+            .open("alice", "c1", None)
+            .await
+            .expect("une session ordinaire s'ouvre");
+        let externe = manager
+            .open_external("alice", "c1", "dev")
+            .await
+            .expect("une session externe s'ouvre");
+        let fermee = manager
+            .open_external("alice", "c1", "dev")
+            .await
+            .expect("une session externe s'ouvre");
+        manager.close("alice", &fermee).await;
+
+        // Les trois fonctions rendent le même NotFound indiscernable, pour la session ordinaire,
+        // pour Bob sur la session externe d'Ana (cloisonnement) et pour la session fermée
+        // (0.14.0 — comme `send`).
+        for (sujet, session, motif) in [
+            (
+                "alice",
+                &ordinaire.id,
+                "une session non externe est refusée aux fonctions externes",
+            ),
+            ("bob", &externe, "la session d'un autre sujet est refusée"),
+            (
+                "alice",
+                &fermee,
+                "une session fermée est refusée aux fonctions externes",
+            ),
+        ] {
+            refuse_not_found(manager.external_record(sujet, session, &[entree_rien()]), motif).await;
+            refuse_not_found(manager.external_pad(sujet, session), motif).await;
+            refuse_not_found(
+                manager.external_run_pad(sujet, session, None, "ext::ping()", &CancelHandle::new()),
+                motif,
+            )
+            .await;
+        }
+
+        // `send_with_images` sur la session externe : refus à message fixe.
+        let refusal = manager
+            .send_with_images("alice", &externe, "bonjour".to_owned(), None, Vec::new())
+            .await
+            .expect_err("un tour ordinaire est refusé sur une session externe");
+        assert!(
+            matches!(
+                &refusal,
+                LymailleError::InvalidDefinition(message) if message == "external session does not accept turns"
+            ),
+            "le refus est à message fixe : {refusal}"
+        );
+
+        // Sans rien écrire : historiques vides, aucune fabrication de client d'inférence.
+        for session in [&ordinaire.id, &externe, &fermee] {
+            let state = etat(&db, "alice", session).await.expect("la session se relit");
+            assert!(
+                state.history().messages().is_empty(),
+                "aucune entrée n'a été écrite : {session:?}"
+            );
+        }
+        assert_eq!(
+            compteur.fabrications.load(AtomicOrdering::SeqCst),
+            0,
+            "aucun assemblage n'est parti au modèle"
+        );
+        assert_eq!(
+            compteur.requetes.load(AtomicOrdering::SeqCst),
+            0,
+            "aucune requête n'est partie au modèle"
+        );
+    }
+
+    // ── Scenario: la clé non résolue et les secrets ─────────────────────────
+
+    /// Must 0.14.0 : sur le chemin externe seul, une référence de clé refusée par le résolveur
+    /// n'interrompt ni l'assemblage du pad ni `external_record` (clé absente, masquage sur le
+    /// jeton seul) ; un tour ordinaire continue d'échouer comme avant (`provider_unavailable`).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn la_cle_non_resolue_et_les_secrets() {
+        let db = test_db().await;
+        let _alice = setup_externe(&db, false).await;
+        // Le provider du profil `qwen` passe en auth refusée : la référence `AUTRE_CLE` est
+        // refusée par le résolveur de test (`FixedSecret` ne résout que `FIXED_KEY`).
+        provider_refuse(&db).await;
+        let compteur = Arc::new(CompteurModele::default());
+        let manager = SessionManager::new(deps_ext(
+            db.clone(),
+            Arc::new(FabriqueComptee(Arc::clone(&compteur))),
+        ));
+        let id = manager
+            .open_external("alice", "c1", "dev")
+            .await
+            .expect("une session externe s'ouvre");
+
+        // Le pad réussit malgré la clé refusée ; le texte rendu porte le jeton de l'appelant —
+        // masqué par le redactor (jeton seul, la clé est absente). Le script pose aussi le jeton
+        // dans une variable : une variable portant un secret est écartée de l'état persisté, pas
+        // masquée — l'état ne porte donc ni le texte ni la variable.
+        let jeton = "jeton-de-test-externe";
+        let (texte, echoue) = manager
+            .external_run_pad(
+                "alice",
+                &id,
+                Some(Zeroizing::new(jeton.to_owned())),
+                "let j = \"jeton-de-test-externe\"; j",
+                &CancelHandle::new(),
+            )
+            .await
+            .expect("le pad réussit malgré la clé refusée");
+        assert!(!echoue, "le script n'a pas échoué : {texte}");
+        assert!(
+            texte.contains("*redacted secret*"),
+            "le jeton est masqué dans le texte rendu : {texte}"
+        );
+        assert!(
+            !texte.contains(jeton),
+            "le texte rendu ne porte plus le jeton : {texte}"
+        );
+
+        // L'état ne porte pas le jeton ; la session reste externe.
+        let state = etat(&db, "alice", &id).await.expect("la session se relit");
+        assert!(state.is_external(), "la session reste externe");
+        let brut = state.to_json().expect("l'état se sérialise");
+        assert!(!brut.contains(jeton), "l'état ne porte pas le jeton : {brut}");
+
+        // `external_record` suit la même règle : la clé refusée n'interrompt pas la
+        // transcription.
+        manager
+            .external_record(
+                "alice",
+                &id,
+                &[ExternalEntry::User {
+                    content: "transcription".to_owned(),
+                }],
+            )
+            .await
+            .expect("la transcription est rangée malgré la clé refusée");
+        let state = etat(&db, "alice", &id).await.expect("la session se relit");
+        assert!(
+            state.is_external(),
+            "la session reste externe avec sa transcription"
+        );
+        assert!(
+            !state.history().messages().is_empty(),
+            "la transcription est rangée"
+        );
+
+        // Un tour ordinaire sur une autre session échoue comme avant.
+        verifier_tour_ordinaire_echoue(&manager, &compteur).await;
+    }
+
+    // ── Must 0.14.0 : permis refusé → Conflict("turn active") ───────────────
+
+    /// Must 0.14.0 (exclusivité) : `external_record` et `external_run_pad` tiennent chacun le
+    /// permis de session d'un tour ordinaire ; un permis refusé répond `Conflict("turn active")`
+    /// — sans exécution ni écriture. La porte est clonée avant la construction du gestionnaire
+    /// (les clones partagent son état) pour activer un tour sur la session.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn un_tour_actif_refuse_les_fonctions_externes() {
+        let db = test_db().await;
+        let _alice = setup_externe(&db, true).await;
+        let compteur = Arc::new(CompteurModele::default());
+        let deps = deps_ext(db.clone(), Arc::new(FabriqueComptee(Arc::clone(&compteur))));
+        let porte = deps.gate.clone();
+        let manager = SessionManager::new(deps);
+        let id = manager
+            .open_external("alice", "c1", "dev")
+            .await
+            .expect("une session externe s'ouvre");
+
+        let tour = porte
+            .try_begin(id.clone())
+            .expect("le test active un tour sur la session");
+        // `external_record` : le permis est refusé — Conflict à message fixe.
+        let refusee = manager
+            .external_record(
+                "alice",
+                &id,
+                &[ExternalEntry::User {
+                    content: "pendant".to_owned(),
+                }],
+            )
+            .await
+            .expect_err("un permis refusé répond Conflict");
+        assert!(
+            matches!(&refusee, LymailleError::Conflict(message) if message == "turn active"),
+            "le refus est Conflict(\"turn active\") : {refusee}"
+        );
+        // `external_run_pad` : même refus, sans exécution du script.
+        let refusee = manager
+            .external_run_pad("alice", &id, None, "ext::ping()", &CancelHandle::new())
+            .await
+            .expect_err("un permis refusé répond Conflict");
+        assert!(
+            matches!(refusee, LymailleError::Conflict(_)),
+            "le refus est Conflict : {refusee}"
+        );
+        // Sans rien écrire : historique vide, aucune fabrication de client.
+        let state = etat(&db, "alice", &id).await.expect("la session se relit");
+        assert!(state.history().messages().is_empty(), "rien n'a été écrit");
+        assert_eq!(
+            compteur.fabrications.load(AtomicOrdering::SeqCst),
+            0,
+            "aucun assemblage n'est parti au modèle"
+        );
+
+        // Relâchement : l'enregistrement passe.
+        drop(tour);
+        manager
+            .external_record(
+                "alice",
+                &id,
+                &[ExternalEntry::User {
+                    content: "apres".to_owned(),
+                }],
+            )
+            .await
+            .expect("l'enregistrement passe une fois le permis rendu");
+    }
+
+    // ── Must 0.14.0 : l'assemblage externe ne monte aucune surveillance ─────
+
+    /// Must 0.14.0 : l'assemblage externe ne monte aucune surveillance — rien ne pourrait
+    /// réveiller la session. Avec une table des pilotes, un pad externe ne crée aucun pilote
+    /// (ni pompe, ni inbox, ni modules `delegate`/`todo`/`watch`) ; un tour ordinaire, lui,
+    /// crée bien son pilote.
+    #[cfg(feature = "workflow")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn l_assemblage_externe_ne_monte_aucune_surveillance() {
+        let db = test_db().await;
+        let _alice = setup_externe(&db, false).await;
+        let compteur = Arc::new(CompteurModele::default());
+        let table = table_pilotes(db.clone());
+        let mut deps = deps_ext(db.clone(), Arc::new(FabriqueComptee(Arc::clone(&compteur))));
+        deps.assemble.delegation = Some(Arc::clone(&table));
+        let manager = SessionManager::new(deps);
+
+        // Le pad externe : aucun pilote ne naît de son assemblage.
+        let externe = manager
+            .open_external("alice", "c1", "dev")
+            .await
+            .expect("une session externe s'ouvre");
+        let (texte, echoue) = manager
+            .external_run_pad("alice", &externe, None, "1 + 1", &CancelHandle::new())
+            .await
+            .expect("le pad court");
+        assert!(!echoue, "le script n'a pas échoué : {texte}");
+        assert!(
+            table.get(&externe).is_none(),
+            "l'assemblage externe ne monte aucune surveillance : aucun pilote"
+        );
+
+        // Contraste : un tour ordinaire crée bien son pilote (la table le retrouve).
+        let ordinaire = manager
+            .open("alice", "c1", None)
+            .await
+            .expect("une session ordinaire s'ouvre");
+        manager
+            .send("alice", &ordinaire.id, "bonjour".to_owned(), None)
+            .await
+            .expect("le tour est lancé");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while table.get(&ordinaire.id).is_none() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "le tour ordinaire n'a jamais monté son pilote"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            table.get(&externe).is_none(),
+            "le pilote du tour ordinaire ne regarde pas la session externe"
         );
     }
 }
