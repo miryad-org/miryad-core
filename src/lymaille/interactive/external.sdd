@@ -41,6 +41,10 @@ Must:
   0.14.0, l'assemblage externe ne monte aucune surveillance (rien ne pourrait réveiller la session). Une session fermée est refusée
     aux fonctions `external_*` comme à `send`. `external_record` ne reçoit pas de jeton : il masque la clé du fournisseur quand elle
     se résout, et les motifs du `redactor`.
+  0.14.0, ordre des contrôles : propriété et marque externe sont vérifiées **avant** tout verrou ; puis verrou de session, permis,
+    et seulement alors l'état est (re)chargé et modifié. Un identifiant inconnu, non externe ou d'un autre sujet ne crée aucune
+    entrée et n'attend jamais. La table des verrous ne garde que les verrous tenus ou attendus (références faibles ou retrait).
+    Le signal de bail perdu du permis partagé est transmis à l'assemblage : bail perdu pendant un pad, rien n'est sauvegardé.
 
 Must not:
   Exécuter un script sans le contrôle de propriété de la session ; journaliser un script, un résultat ou un jeton.
@@ -89,7 +93,23 @@ Scenario: la clé non résolue et les secrets
   Then le pad réussit, ni le texte ni l'état ne portent le jeton, la session reste externe avec sa transcription, et le tour
     ordinaire échoue comme avant
 
+Scenario: la table des verrous ne grossit pas
+  Given un pad d'Ana bloqué sur sa session externe
+  When Bob appelle `external_record` sur cet identifiant, Ana sur des identifiants inconnus, puis le pad se termine
+  Then Bob est refusé sans attendre, et la table des verrous est vide à la fin
+
+Scenario: bail partagé perdu pendant un pad
+  Given un gestionnaire avec un `turn_lock` dont le bail est perdu pendant le pad
+  When le pad se termine
+  Then l'état enregistré est celui d'avant le pad
+
+Scenario: le verrou partagé et la suppression
+  Given un gestionnaire avec un `turn_lock` et une session externe portant une transcription
+  When un pad est bloqué, la suppression demandée par la route, puis le pad libéré
+  Then le verrou partagé a été pris, la suppression est refusée pendant le pad, et la transcription est intacte après
+
 Tasks:
+  [ ] 0.14.0 verrous des sessions externes (contrôles d'abord, table bornée, bail perdu, rechargement) ; tests d'abord.
   [ ] 0.14.0 corrections agent externe (exclusivité, suppression, masquage, surveillances, fermeture) et tests manquants ; le Scenario
       « la transcription rejoint les conversations » vérifie les trois entrées une à une. Tests d'abord.
   [ ] 0.14.0 agent externe : pad hors tour et transcription ; tests d'abord.
