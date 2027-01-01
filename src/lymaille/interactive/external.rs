@@ -120,6 +120,7 @@ mod tests {
     use ::lymaille::Provider;
     use ::lymaille::ProviderLevel;
     use ::lymaille::ProviderStore as _;
+    use ::lymaille::SessionError;
     use ::lymaille::SessionFilter;
     use ::lymaille::SessionId;
     use ::lymaille::SessionKind;
@@ -128,6 +129,7 @@ mod tests {
     use ::lymaille::Toolset;
     use ::lymaille::ToolsetContext;
     use ::lymaille::TurnGate;
+    use ::lymaille::TurnPermit;
 
     use super::ExternalEntry;
     #[cfg(feature = "workflow")]
@@ -593,6 +595,61 @@ mod tests {
                     Ok(rhai::Dynamic::from("bloque puis libere"))
                 }),
             }]
+        }
+    }
+
+    /// Porte de tour partagée de test : l'ensemble des sessions tenues est observable et le
+    /// signal de perte de bail peut être déclenché pendant un pad.
+    struct PorteDeTest {
+        active: Arc<std::sync::Mutex<std::collections::HashSet<SessionId>>>,
+        lost: CancelHandle,
+    }
+
+    impl PorteDeTest {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                active: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+                lost: CancelHandle::new(),
+            })
+        }
+
+        fn est_pris(&self, id: &SessionId) -> bool {
+            self.active
+                .lock()
+                .expect("verrou de la table active")
+                .contains(id)
+        }
+
+        fn signal_perte(&self) {
+            self.lost.cancel();
+        }
+    }
+
+    impl ::lymaille::TurnLock for PorteDeTest {
+        fn try_begin(
+            &self,
+            session: SessionId,
+        ) -> Pin<Box<dyn Future<Output = Result<TurnPermit, SessionError>> + Send>> {
+            let active = Arc::clone(&self.active);
+            let lost = self.lost.clone();
+            Box::pin(async move {
+                let inserted = active
+                    .lock()
+                    .expect("verrou de la table active")
+                    .insert(session.clone());
+                if !inserted {
+                    return Err(SessionError::TurnActive(session));
+                }
+                let table = Arc::clone(&active);
+                let relache = session.clone();
+                Ok(TurnPermit::new(
+                    session,
+                    move || {
+                        let _retire = table.lock().expect("verrou de la table active").remove(&relache);
+                    },
+                    lost,
+                ))
+            })
         }
     }
 
@@ -1548,5 +1605,258 @@ mod tests {
             table.get(&externe).is_none(),
             "le pilote du tour ordinaire ne regarde pas la session externe"
         );
+    }
+
+    /// Suppression réellement servie par la route des conversations, avec le même montage
+    /// d'authentification que les tests de `./http/routes.rs`.
+    async fn suppression_route(
+        app: axum::Router,
+        jeton: &str,
+        id: &SessionId,
+    ) -> (axum::http::StatusCode, serde_json::Value) {
+        use tower::ServiceExt as _;
+
+        let corps = serde_json::to_vec(&json!({ "ids": [id.as_str()] }))
+            .expect("le corps de suppression se sérialise");
+        let request = axum::http::Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/api/v1/lymaille/conversations/delete")
+            .header(axum::http::header::AUTHORIZATION, format!("Bearer {jeton}"))
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(corps))
+            .expect("la requête de suppression est valide");
+        let response = app.oneshot(request).await.expect("la route répond");
+        let statut = response.status();
+        let octets = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("le corps de suppression se lit");
+        let rapport = serde_json::from_slice(&octets).expect("le rapport est du JSON");
+        (statut, rapport)
+    }
+
+    // ── Scenario: la table des verrous ne grossit pas ───────────────────────
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn la_table_des_verrous_ne_grossit_pas() {
+        let db = test_db().await;
+        let (_alice, bloqueur) = setup_bloquant(&db).await;
+        let _bob = compte(&db, "bob", false).await;
+        let compteur = Arc::new(CompteurModele::default());
+        let mut deps = deps_ext(db.clone(), Arc::new(FabriqueComptee(Arc::clone(&compteur))));
+        let mut host_modules = HostModules::new();
+        let module: Arc<dyn HostModule> = bloqueur.clone();
+        host_modules
+            .register(module)
+            .expect("le module gate s'enregistre");
+        deps.assemble.host_modules = Arc::new(host_modules);
+        let manager = SessionManager::new(deps);
+        let id = manager
+            .open_external("alice", "c1", "dev")
+            .await
+            .expect("une session externe s'ouvre");
+
+        let session = id.clone();
+        let cancel = CancelHandle::new();
+        let gestionnaire = manager.clone();
+        let pad = tokio::spawn(async move {
+            gestionnaire
+                .external_run_pad("alice", &session, None, "ext::bloquer()", &cancel)
+                .await
+        });
+        wait_pad_bloque(&bloqueur).await;
+
+        // Bob ne doit pas attendre le verrou d'Ana : sa propriété est refusée avant tout verrou.
+        let (fini_tx, fini_rx) = tokio::sync::oneshot::channel();
+        let session = id.clone();
+        let gestionnaire = manager.clone();
+        let bob = tokio::spawn(async move {
+            let resultat = gestionnaire
+                .external_record("bob", &session, &[entree_rien()])
+                .await;
+            let _ = fini_tx.send(());
+            resultat
+        });
+        let bob_sans_attente = tokio::time::timeout(Duration::from_millis(50), fini_rx)
+            .await
+            .is_ok();
+
+        // Les identifiants inconnus ne doivent pas laisser de verrou derrière eux non plus.
+        for inconnu in ["inconnu-table-1", "inconnu-table-2"] {
+            let inconnu = SessionId::new(inconnu.to_owned()).expect("identifiant de test valide");
+            refuse_not_found(
+                manager.external_record("alice", &inconnu, &[entree_rien()]),
+                "un identifiant inconnu est refusé",
+            )
+            .await;
+        }
+
+        bloqueur.barriere.wait();
+        pad.await
+            .expect("la tâche du pad se rejoint")
+            .expect("le pad se termine");
+        let bob_resultat = bob.await.expect("la tâche de Bob se rejoint");
+        assert!(
+            matches!(bob_resultat, Err(LymailleError::NotFound(_))),
+            "Bob est refusé comme une session inconnue : {bob_resultat:?}"
+        );
+        assert_eq!(
+            (bob_sans_attente, manager.external_lock_count()),
+            (true, 0),
+            "Bob n'attend pas et la table des verrous est vide à la fin"
+        );
+    }
+
+    // ── Scenario: bail partagé perdu pendant un pad ─────────────────────────
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bail_partage_perdu_pendant_un_pad() {
+        let db = test_db().await;
+        let (_alice, bloqueur) = setup_bloquant(&db).await;
+        let compteur = Arc::new(CompteurModele::default());
+        let porte = PorteDeTest::new();
+        let mut deps = deps_ext(db.clone(), Arc::new(FabriqueComptee(Arc::clone(&compteur))));
+        let mut host_modules = HostModules::new();
+        let module: Arc<dyn HostModule> = bloqueur.clone();
+        host_modules
+            .register(module)
+            .expect("le module gate s'enregistre");
+        deps.assemble.host_modules = Arc::new(host_modules);
+        deps.turn_lock = Some(porte.clone());
+        let manager = SessionManager::new(deps);
+        let id = manager
+            .open_external("alice", "c1", "dev")
+            .await
+            .expect("une session externe s'ouvre");
+        let avant = etat(&db, "alice", &id)
+            .await
+            .expect("la session est persistée")
+            .to_json()
+            .expect("l'état initial se sérialise");
+
+        let session = id.clone();
+        let cancel = CancelHandle::new();
+        let gestionnaire = manager.clone();
+        let pad = tokio::spawn(async move {
+            gestionnaire
+                .external_run_pad(
+                    "alice",
+                    &session,
+                    None,
+                    "let note = ext::bloquer(); note",
+                    &cancel,
+                )
+                .await
+        });
+        wait_pad_bloque(&bloqueur).await;
+        let partage_pris = porte.est_pris(&id);
+
+        porte.signal_perte();
+        bloqueur.barriere.wait();
+        let resultat = pad.await.expect("la tâche du pad se rejoint");
+        assert!(partage_pris, "le permis partagé est bien tenu");
+        let apres = etat(&db, "alice", &id)
+            .await
+            .expect("la session est persistée")
+            .to_json()
+            .expect("l'état final se sérialise");
+        assert!(
+            resultat.is_err(),
+            "la perte du bail interrompt le pad : {resultat:?}"
+        );
+        assert_eq!(
+            apres, avant,
+            "la perte du bail pendant le pad n'a rien sauvegardé"
+        );
+    }
+
+    // ── Scenario: le verrou partagé et la suppression ───────────────────────
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn le_verrou_partage_et_la_suppression() {
+        let db = test_db().await;
+        let (_alice, bloqueur) = setup_bloquant(&db).await;
+        let compteur = Arc::new(CompteurModele::default());
+        let porte = PorteDeTest::new();
+        let mut deps = deps_ext(db.clone(), Arc::new(FabriqueComptee(Arc::clone(&compteur))));
+        let mut host_modules = HostModules::new();
+        let module: Arc<dyn HostModule> = bloqueur.clone();
+        host_modules
+            .register(module)
+            .expect("le module gate s'enregistre");
+        deps.assemble.host_modules = Arc::new(host_modules);
+        deps.turn_lock = Some(porte.clone());
+        let manager = SessionManager::new(deps);
+        let id = manager
+            .open_external("alice", "c1", "dev")
+            .await
+            .expect("une session externe s'ouvre");
+        manager
+            .external_record(
+                "alice",
+                &id,
+                &[ExternalEntry::User {
+                    content: "transcription".to_owned(),
+                }],
+            )
+            .await
+            .expect("la transcription est rangée");
+
+        let session = id.clone();
+        let cancel = CancelHandle::new();
+        let gestionnaire = manager.clone();
+        let pad = tokio::spawn(async move {
+            gestionnaire
+                .external_run_pad(
+                    "alice",
+                    &session,
+                    None,
+                    "let note = ext::bloquer(); note",
+                    &cancel,
+                )
+                .await
+        });
+        wait_pad_bloque(&bloqueur).await;
+        let partage_pris = porte.est_pris(&id);
+        let session_active = manager.turn_active(&id);
+
+        let app = crate::lymaille::http::conversations_router(manager.clone())
+            .with_state(crate::lymaille::http::routes::fix::test_state(db.clone()));
+        let jeton_http = crate::lymaille::http::routes::fix::token_for(&db, "alice").await;
+        let (statut, rapport) = suppression_route(app.clone(), &jeton_http, &id).await;
+
+        // Libérer toujours le pad avant les assertions : un refus de la route ne laisse pas une
+        // tâche bloquée derrière un test en échec.
+        bloqueur.barriere.wait();
+        let resultat_pad = pad.await.expect("la tâche du pad se rejoint");
+        assert!(partage_pris, "le verrou partagé a été pris");
+        assert!(session_active, "la session est vue en tour");
+        assert_eq!(statut, axum::http::StatusCode::OK);
+        assert_eq!(rapport["deleted"], json!(0), "aucune suppression pendant le pad");
+        assert_eq!(
+            rapport["active"],
+            json!([id.as_str()]),
+            "la route rend la session active"
+        );
+        let (_texte, echoue) = resultat_pad.expect("le pad se termine");
+        assert!(!echoue, "le pad se termine après la libération");
+        let state = etat(&db, "alice", &id).await.expect("la session se relit");
+        assert_eq!(state.history().messages().len(), 1);
+        match state.history().messages().first() {
+            Some(Message::User { content, .. }) => {
+                assert_eq!(content, "transcription", "la transcription est intacte");
+            }
+            autre => panic!("le message de transcription est attendu : {autre:?}"),
+        }
+        assert!(
+            state.variables().contains_key("note"),
+            "les variables du pad sont conservées"
+        );
+
+        // Après la fin du pad, la même route peut supprimer la session.
+        let (statut, rapport) = suppression_route(app, &jeton_http, &id).await;
+        assert_eq!(statut, axum::http::StatusCode::OK);
+        assert_eq!(rapport["deleted"], json!(1));
+        assert_eq!(rapport["active"], json!([]));
+        assert!(etat(&db, "alice", &id).await.is_none());
     }
 }

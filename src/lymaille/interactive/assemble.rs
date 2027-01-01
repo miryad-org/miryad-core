@@ -759,10 +759,9 @@ pub(crate) async fn assemble_turn(
 }
 
 /// Assemblage du chemin externe (`./external.sdd`, `SessionManager::external_run_pad`) : même
-/// configuration qu'un tour ordinaire (origine humaine, jeton fourni par l'appelant, bail
-/// **absent** — le pad hors tour prend son propre permis dans sa `TurnConfig`), mais une
-/// référence de clé que le résolveur refuse n'interrompt pas l'assemblage : `api_key` absente,
-/// masquage sur le jeton seul.
+/// configuration qu'un tour ordinaire (origine humaine, jeton fourni par l'appelant), avec le
+/// signal de perte du bail partagé transmis au runner. Une référence de clé que le résolveur
+/// refuse n'interrompt pas l'assemblage : `api_key` absente, masquage sur le jeton seul.
 ///
 /// # Errors
 ///
@@ -774,6 +773,7 @@ pub(crate) async fn assemble_external(
     agent_id: &str,
     session: &SessionId,
     token: Option<Zeroizing<String>>,
+    lease: Option<CancelHandle>,
 ) -> Result<AssembledSession, LymailleError> {
     assemble_with(
         deps,
@@ -782,7 +782,7 @@ pub(crate) async fn assemble_external(
         agent_id,
         session,
         token,
-        None,
+        lease,
         &[],
         TurnOrigin::External,
     )

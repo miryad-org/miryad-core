@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use sea_orm::ConnectionTrait;
@@ -247,9 +247,8 @@ struct Inner {
     /// sérialisation de `external_record` et `external_run_pad` d'une même session — un
     /// enregistrement demandé pendant un pad attend sa fin, aucune entrée n'est perdue. Le
     /// verrou est async : il est tenu à travers le chargement, le masquage et la sauvegarde.
-    /// Jamais purgés : l'accumulation est bornée au nombre de sessions externes du processus
-    /// (précédent des marques `closed` de la table).
-    externals: Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>,
+    /// Les références sont faibles : une entrée ne survit pas au dernier verrou tenu ou attendu.
+    externals: Mutex<HashMap<SessionId, Weak<tokio::sync::Mutex<()>>>>,
     /// Sérialisation de [`SessionManager::tick_once`] (`Must` (c) de ./manager.sdd, amendement du
     /// 2026-12-07) : une session épinglée n'est jamais avancée deux fois en parallèle.
     #[cfg(feature = "workflow")]
@@ -539,20 +538,13 @@ impl SessionManager {
         entries: &[ExternalEntry],
     ) -> Result<(), LymailleError> {
         let caller = self.principal(subject).await?;
+        // Propriété, marque externe et fermeture sont contrôlées avant tout verrou : un identifiant
+        // inconnu, non externe ou d'un autre sujet ne crée donc aucune entrée et n'attend jamais.
+        drop(self.external_state(subject, id).await?);
         // Exclusivité (`./external.sdd`, Must 0.14.0) : verrou par session, chargement compris —
         // sérialisé avec `external_run_pad`, qui attend la fin d'un pad en cours.
         let verrou = verrou_externe(&self.inner, id);
         let _garde = verrou.lock().await;
-        let mut state = self.readable(subject, id).await?;
-        // Une session non externe est refusée comme une session inconnue (`./external.sdd`).
-        if !state.is_external() {
-            return Err(LymailleError::NotFound(SESSION_NOT_FOUND.to_string()));
-        }
-        // Session fermée par `close` et non encore reprise : le même `NotFound` indiscernable
-        // qu'une session absente, comme `send` (`./external.sdd`, Must 0.14.0).
-        if lock(&self.inner.turns).is_closed(id) {
-            return Err(LymailleError::NotFound(SESSION_NOT_FOUND.to_string()));
-        }
         // Permis de session d'un tour ordinaire (`./external.sdd`, Must 0.14.0) : la session est
         // vue « en tour » (suppression refusée) et ne peut pas réapparaître après suppression ;
         // un permis refusé répond `Conflict("turn active")` — ordre local puis partagé, comme
@@ -578,6 +570,9 @@ impl SessionManager {
                 }
             },
         };
+        // L'état est rechargé seulement après le verrou et les permis : aucune version lue avant
+        // une attente ne peut être modifiée ou sauvegardée.
+        let mut state = self.external_state(subject, id).await?;
         let redactor = redactor_externe(&self.inner.deps.assemble, &caller, state.agent().name()).await?;
         appliquer_transcription(
             &mut state,
@@ -611,16 +606,7 @@ impl SessionManager {
         id: &SessionId,
     ) -> Result<serde_json::Value, LymailleError> {
         self.principal(subject).await?;
-        let state = self.readable(subject, id).await?;
-        // Une session non externe est refusée comme une session inconnue (`./external.sdd`).
-        if !state.is_external() {
-            return Err(LymailleError::NotFound(SESSION_NOT_FOUND.to_string()));
-        }
-        // Session fermée et non encore reprise : le même `NotFound` indiscernable qu'une session
-        // absente, comme `send` (`./external.sdd`, Must 0.14.0).
-        if lock(&self.inner.turns).is_closed(id) {
-            return Err(LymailleError::NotFound(SESSION_NOT_FOUND.to_string()));
-        }
+        drop(self.external_state(subject, id).await?);
         Ok(::lymaille::rhai_pad_definition())
     }
 
@@ -652,20 +638,13 @@ impl SessionManager {
         cancel: &CancelHandle,
     ) -> Result<(String, bool), LymailleError> {
         let caller = self.principal(subject).await?;
+        // Propriété, marque externe et fermeture sont contrôlées avant tout verrou : un identifiant
+        // inconnu, non externe ou d'un autre sujet ne crée donc aucune entrée et n'attend jamais.
+        drop(self.external_state(subject, id).await?);
         // Exclusivité (`./external.sdd`, Must 0.14.0) : verrou par session, chargement compris —
         // sérialisé avec `external_record`, qui attend la fin de ce pad.
         let verrou = verrou_externe(&self.inner, id);
         let _garde = verrou.lock().await;
-        let state = self.readable(subject, id).await?;
-        // Une session non externe est refusée comme une session inconnue (`./external.sdd`).
-        if !state.is_external() {
-            return Err(LymailleError::NotFound(SESSION_NOT_FOUND.to_string()));
-        }
-        // Session fermée par `close` et non encore reprise : le même `NotFound` indiscernable
-        // qu'une session absente, comme `send` (`./external.sdd`, Must 0.14.0).
-        if lock(&self.inner.turns).is_closed(id) {
-            return Err(LymailleError::NotFound(SESSION_NOT_FOUND.to_string()));
-        }
         // Permis de session d'un tour ordinaire (`./external.sdd`, Must 0.14.0) : la session est
         // vue « en tour » pendant tout le pad ; un permis refusé répond `Conflict("turn active")`
         // — ordre local puis partagé, comme `start_turn`.
@@ -690,10 +669,22 @@ impl SessionManager {
                 }
             },
         };
+        // L'état est rechargé seulement après le verrou et les permis : aucune version lue avant
+        // une attente ne peut être modifiée ou sauvegardée.
+        let state = self.external_state(subject, id).await?;
         let kind = state.kind();
         let agent_id = state.agent().name().to_owned();
-        let mut assembled =
-            assemble_external(&self.inner.deps.assemble, &caller, kind, &agent_id, id, token).await?;
+        let lease = shared.as_ref().map(::lymaille::TurnPermit::lost);
+        let mut assembled = assemble_external(
+            &self.inner.deps.assemble,
+            &caller,
+            kind,
+            &agent_id,
+            id,
+            token,
+            lease,
+        )
+        .await?;
         let sortie = assembled.run_pad(script, cancel).await?;
         // Fin de pad (`./external.sdd`, parité avec la fin de tour) : la portée de tour du
         // pilote est effacée puis l'épinglage rafraîchi, quelle qu'ait été l'issue.
@@ -1288,6 +1279,15 @@ impl SessionManager {
         self.inner.deps.gate.is_active(id)
     }
 
+    /// Nombre de verrous externes encore vivants, pour le Scenario de la table bornée.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn external_lock_count(&self) -> usize {
+        let mut verrous = lock(&self.inner.externals);
+        verrous.retain(|_, verrou| verrou.upgrade().is_some());
+        verrous.len()
+    }
+
     /// Une avance de la délégation (`Must` (c) de ./manager.sdd, amendement du 2026-12-07) :
     /// (1) `maintenant` de l'horloge du gestionnaire ; (2) `expire` — les épinglages atteints de
     /// `max_pin_duration` sont désépinglés, leur pilote reste jusqu'au déchargement ; (3) chaque
@@ -1381,6 +1381,16 @@ impl SessionManager {
             .await
             .map_err(from_session)?
             .ok_or_else(|| LymailleError::NotFound(SESSION_NOT_FOUND.to_string()))
+    }
+
+    /// État d'une session externe après les contrôles de propriété, de marque et de fermeture.
+    /// Ces contrôles précèdent tout verrou de session (`./external.sdd`, Must 0.14.0).
+    async fn external_state(&self, subject: &str, id: &SessionId) -> Result<SessionState, LymailleError> {
+        let state = self.readable(subject, id).await?;
+        if !state.is_external() || lock(&self.inner.turns).is_closed(id) {
+            return Err(LymailleError::NotFound(SESSION_NOT_FOUND.to_string()));
+        }
+        Ok(state)
     }
 
     /// Contexte d'un identifiant `H_…` : rendu par l'hôte pour ce principal ; absent comme
@@ -1932,13 +1942,20 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Verrou par session de la session externe `id` (`./external.sdd`, Must 0.14.0) : créé au premier
-/// usage, jamais purgé — l'accumulation est bornée au nombre de sessions externes du processus
-/// (précédent des marques `closed` de la table). Le verrou est async : `external_record` et
-/// `external_run_pad` le tiennent à travers le chargement, le masquage et la sauvegarde — un
-/// enregistrement demandé pendant un pad attend sa fin.
+/// Verrou par session de la session externe `id` (`./external.sdd`, Must 0.14.0). La table ne
+/// garde que des références faibles : le verrou vit tant qu'un appel le tient ou l'attend, puis
+/// les entrées expirées sont retirées à la prochaine utilisation. Le verrou est async :
+/// `external_record` et `external_run_pad` le tiennent à travers le chargement, le masquage et la
+/// sauvegarde — un enregistrement demandé pendant un pad attend sa fin.
 fn verrou_externe(inner: &Inner, id: &SessionId) -> Arc<tokio::sync::Mutex<()>> {
-    Arc::clone(lock(&inner.externals).entry(id.clone()).or_default())
+    let mut verrous = lock(&inner.externals);
+    verrous.retain(|_, verrou| verrou.upgrade().is_some());
+    if let Some(verrou) = verrous.get(id).and_then(Weak::upgrade) {
+        return verrou;
+    }
+    let verrou = Arc::new(tokio::sync::Mutex::new(()));
+    verrous.insert(id.clone(), Arc::downgrade(&verrou));
+    verrou
 }
 
 /// Erreur de session (`SessionError`) d'un store de sessions : panne de stockage → `Store`,
