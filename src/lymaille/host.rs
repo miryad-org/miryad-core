@@ -6,6 +6,8 @@
 //! (`H_…`, jamais stockés). Le trait est optionnel : sans lui, le comportement est celui de
 //! `DEC-20` seul. L'emploi de ces types est dans ./mcp_access.sdd et ./store/toolset.sdd.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use zeroize::Zeroizing;
@@ -271,6 +273,10 @@ pub struct McpGrant {
     pub token: Zeroizing<String>,
     /// Instant d'expiration, si l'hôte en pose un.
     pub expires_at: Option<DateTime<Utc>>,
+    /// Délai de requête voulu par l'hôte pour ce serveur ; `None` garde le défaut de 30 s
+    /// (`DEFAULT_REQUEST_TIMEOUT` de `./mcp_mount.rs`). Champ non secret (amendement de
+    /// `./host.sdd`), mais le `Debug` reste opaque.
+    pub request_timeout: Option<Duration>,
 }
 
 impl std::fmt::Debug for McpGrant {
@@ -559,6 +565,7 @@ mod tests {
             url: "https://sbx.example/mcp".to_owned(),
             token: Zeroizing::new(SENTINELLE.to_owned()),
             expires_at: None,
+            request_timeout: None,
         };
         let rendu_grant = format!("{grant:?}");
         assert!(
@@ -757,6 +764,7 @@ mod tests {
             url: "https://sbx.example/mcp".to_string(),
             token: Zeroizing::new("s3cret".to_string()),
             expires_at: Some(t),
+            request_timeout: None,
         };
         assert!(
             !grant.is_expired(t - chrono::Duration::seconds(1)),
@@ -771,6 +779,7 @@ mod tests {
             url: "https://sbx.example/mcp".to_string(),
             token: Zeroizing::new("s3cret".to_string()),
             expires_at: None,
+            request_timeout: None,
         };
         assert!(
             !sans_expiration.is_expired(t - chrono::Duration::seconds(1)),
@@ -793,6 +802,7 @@ mod tests {
             url: "https://sbx.example/mcp".to_string(),
             token: Zeroizing::new("s3cret".to_string()),
             expires_at: None,
+            request_timeout: None,
         };
         let rendu = format!("{grant:?}");
         assert!(

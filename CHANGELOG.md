@@ -22,6 +22,11 @@ durée du raisonnement à la relecture.
   flux direct ne l'a jamais.
 - **`lymaille`** 0.12.0 (tant qu'il n'est pas publiée, la dépendance porte aussi
   `path = "../lymaille"`, retiré avant toute publication).
+- **`McpGrant`** (hôte applicatif, `LymailleHost`) gagne le champ optionnel `request_timeout`
+  (`Option<Duration>`) — le délai de requête voulu par l'hôte pour ce serveur MCP ; toute
+  construction littérale du type est à compléter. Le délai de requête du connecteur monté est la
+  valeur du grant si elle est posée, sinon le défaut de 30 s ; le champ n'est ni secret ni tracé
+  (`Debug` du grant toujours opaque).
 
 ### Ajouts
 

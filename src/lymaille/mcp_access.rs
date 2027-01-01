@@ -601,6 +601,7 @@ mod tests {
             url: url.to_string(),
             token: Zeroizing::new(token.to_string()),
             expires_at: None,
+            request_timeout: None,
         }
     }
 
@@ -609,6 +610,7 @@ mod tests {
             url: url.to_string(),
             token: Zeroizing::new(token.to_string()),
             expires_at: Some(expires_at),
+            request_timeout: None,
         }
     }
 

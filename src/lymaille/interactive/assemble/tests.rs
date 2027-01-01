@@ -11349,6 +11349,7 @@ impl crate::lymaille::host::LymailleHost for HoteMemoire {
                     url: "http://hote.invalid/mcp".to_owned(),
                     token: Zeroizing::new("jeton-hote".to_owned()),
                     expires_at: None,
+                    request_timeout: None,
                 },
             ))
         }

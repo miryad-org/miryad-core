@@ -290,7 +290,8 @@ pub(crate) struct MountDeps<'a> {
 /// de la table en mode `forward` montée avec un jeton interactif : `forward_token` rend le jeton
 /// interactif prioritaire, donc ce cas est exactement celui où le connecteur porte le jeton de
 /// l'utilisateur (aucune logique de résolution n'est dupliquée ici — le mode et la présence du
-/// jeton suffisent).
+/// jeton suffisent). Liaison hôte : le délai de requête du connecteur est
+/// `McpGrant::request_timeout` s'il est posé, sinon le défaut (`Must` de `./mcp_mount.sdd`).
 async fn connector_for(
     deps: &MountDeps<'_>,
     caller: &CallerPrincipal,
@@ -316,7 +317,7 @@ async fn connector_for(
             Ok((
                 deps.mcp.make(
                     &grant.url,
-                    DEFAULT_REQUEST_TIMEOUT,
+                    grant.request_timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT),
                     DEFAULT_CONNECT_TIMEOUT,
                     Some(auth),
                 ),
@@ -579,10 +580,12 @@ mod tests {
             url: url.to_string(),
             token: Zeroizing::new(token.to_string()),
             expires_at,
+            request_timeout: None,
         }
     }
 
-    /// Fabrique espionne : chaque connecteur rendu est noté (URL) ; à chaque relevé d'en-têtes
+    /// Fabrique espionne : chaque connecteur rendu est noté (URL) **et le délai de requête reçu**
+    /// (amendement 2027-01-01, `McpGrant::request_timeout`) ; à chaque relevé d'en-têtes
     /// fait par le connecteur (listage au montage, appel d'outil), la présence d'un porteur est
     /// notée. `McpHeaders` ne montre que la présence du jeton, pas sa valeur.
     ///
@@ -593,6 +596,7 @@ mod tests {
     #[derive(Default)]
     struct SpyFactory {
         montes: Mutex<Vec<String>>,
+        delais: Mutex<Vec<Duration>>,
         releves: Arc<Mutex<Vec<(String, bool)>>>,
         file: Arc<Mutex<VecDeque<McpNotification>>>,
         listages: Arc<AtomicUsize>,
@@ -601,6 +605,11 @@ mod tests {
     impl SpyFactory {
         fn montes(&self) -> Vec<String> {
             self.montes.lock().expect("verrou de lespion").clone()
+        }
+
+        /// Délais de requête reçus par la fabrique, dans l'ordre des montages.
+        fn delais(&self) -> Vec<Duration> {
+            self.delais.lock().expect("verrou de lespion").clone()
         }
 
         fn releves(&self) -> Vec<(String, bool)> {
@@ -625,7 +634,7 @@ mod tests {
         fn make(
             &self,
             url: &str,
-            _request_timeout: Duration,
+            request_timeout: Duration,
             _connect_timeout: Duration,
             auth: Option<Arc<dyn DynMcpAuth>>,
         ) -> Arc<dyn DynMcpConnector> {
@@ -633,6 +642,10 @@ mod tests {
                 .lock()
                 .expect("verrou de lespion")
                 .push(url.to_owned());
+            self.delais
+                .lock()
+                .expect("verrou de lespion")
+                .push(request_timeout);
             Arc::new(SpyConnector {
                 url: url.to_owned(),
                 auth,
@@ -774,6 +787,68 @@ mod tests {
         );
         // Une décision au montage, puis une par relevé : aucun jeton gardé entre deux relevés.
         assert_eq!(host.appels(), 4);
+    }
+
+    /// Scenario « le délai de l'hôte est facultatif » (`./host.sdd`) : un `Grant` sans
+    /// `request_timeout` monte le connecteur avec le délai de requête par défaut.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn le_delai_de_lhote_est_facultatif() {
+        let db = db_migre().await;
+        let alice = compte(&db, "alice").await;
+        let shared: SharedHost =
+            ScriptedHost::new(|_| Ok(McpDecision::Granted(grant("https://sbx/mcp", "jeton", None))));
+        let spy = SpyFactory::default();
+        let secrets: Arc<dyn SecretResolver> = Arc::new(FixedSecret);
+        let deps = MountDeps {
+            db: &db,
+            secrets: &secrets,
+            host: Some(&shared),
+            mcp: &spy,
+            session: "s-mount",
+        };
+
+        let _module = mount_role(&deps, &alice, "G_prod", "sandbox", None, None, &[], env())
+            .await
+            .expect("le rôle pourvu par l'hôte est monté");
+
+        assert_eq!(
+            spy.delais(),
+            vec![DEFAULT_REQUEST_TIMEOUT],
+            "sans `request_timeout`, le connecteur reçoit le délai par défaut"
+        );
+    }
+
+    /// Scenario « l'hôte allonge le délai de son serveur » (`./mcp_mount.sdd`) : le `Grant` porte
+    /// `request_timeout` de 3600 s ; la fabrique reçoit cette valeur, non le défaut.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lhote_allonge_le_delai_de_son_serveur() {
+        let db = db_migre().await;
+        let alice = compte(&db, "alice").await;
+        let shared: SharedHost = ScriptedHost::new(|_| {
+            Ok(McpDecision::Granted(McpGrant {
+                request_timeout: Some(Duration::from_secs(3600)),
+                ..grant("https://sbx/mcp", "jeton", None)
+            }))
+        });
+        let spy = SpyFactory::default();
+        let secrets: Arc<dyn SecretResolver> = Arc::new(FixedSecret);
+        let deps = MountDeps {
+            db: &db,
+            secrets: &secrets,
+            host: Some(&shared),
+            mcp: &spy,
+            session: "s-mount",
+        };
+
+        let _module = mount_role(&deps, &alice, "G_prod", "sandbox", None, None, &[], env())
+            .await
+            .expect("le rôle pourvu par l'hôte est monté");
+
+        assert_eq!(
+            spy.delais(),
+            vec![Duration::from_secs(3600)],
+            "le délai du `Grant` prime sur le défaut"
+        );
     }
 
     /// Scenario « un rôle refusé par l'hôte n'est pas monté » : `Forbidden` fixe, aucun
