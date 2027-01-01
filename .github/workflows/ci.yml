@@ -213,11 +213,12 @@ jobs:
       - name: prometheus, loki et diag n'entrent que par leurs features, sans activer lymaille
         shell: bash
         run: |
-          base=$(cargo tree --no-default-features --features lymaille -e features -i vynil-core)
           for f in prometheus loki diag; do
-            if echo "$base" | grep -q "feature \"$f\""; then echo "vynil-core/$f est résolu sous lymaille seule (il n'entre que par la feature $f)" ; exit 1 ; fi
-            with=$(cargo tree --no-default-features --features "lymaille,$f" -e features -i vynil-core)
-            if ! echo "$with" | grep -q "feature \"$f\""; then echo "la feature $f ne résout pas vynil-core/$f" ; exit 1 ; fi
+            if [ "$f" = diag ]; then crate=vynil-core; else crate=miryad-connectors; fi
+            base=$(cargo tree --no-default-features --features lymaille -e features -i "$crate" 2>/dev/null) || true
+            if echo "$base" | grep -q "feature \"$f\""; then echo "$crate/$f est résolu sous lymaille seule (il n'entre que par la feature $f)" ; exit 1 ; fi
+            with=$(cargo tree --no-default-features --features "lymaille,$f" -e features -i "$crate")
+            if ! echo "$with" | grep -q "feature \"$f\""; then echo "la feature $f ne résout pas $crate/$f" ; exit 1 ; fi
             alone=$(cargo tree --no-default-features --features "$f" -e normal -i lymaille 2>/dev/null) || true
             if [ -n "$alone" ]; then echo "la feature $f active lymaille :" ; echo "$alone" ; exit 1 ; fi
           done

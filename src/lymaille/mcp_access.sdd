@@ -33,19 +33,19 @@ Must:
     `subagent` (traduite en `StepError` non retryable par ../workflow/subagent_step.sdd).
     Gardes de ligne jamais produite par les hooks (`mcp_server.sdd` les refuse à l'écriture) : `static` sans `auth_ref` → `Config` (fail-closed) ;
     mode hors des trois valeurs connu → traité `None` (aucune auth inventée). Non testables depuis une ligne valide, verrouillées par lecture.
-  **Amendement du 2026-11-13 (issue #82) — jeton `forward` hors session interactive :** `pub async fn forward_token(host: Option<&dyn LymailleHost>, caller: &CallerPrincipal, context: &str, role: &str, interactive: Option<&Zeroizing<String>>) -> Option<Zeroizing<String>>` :
-    un jeton interactif présent est rendu tel quel (prioritaire, l'hôte n'est pas consulté) ; sinon, avec un hôte, `forward_token(McpRequest { context, role }, caller)` : `Ok(Some(jeton))` → ce jeton ; `Ok(None)` ou
+  **Amendement du 2026-11-13 (issue #82) — jeton `forward` hors session interactive :** `pub async fn forward_token(host: Option<&dyn LymailleHost>, caller: &CallerPrincipal, session: &str, context: &str, role: &str, interactive: Option<&Zeroizing<String>>) -> Option<Zeroizing<String>>` :
+    un jeton interactif présent est rendu tel quel (prioritaire, l'hôte n'est pas consulté) ; sinon, avec un hôte, `forward_token(McpRequest { context, role, session }, caller)` : `Ok(Some(jeton))` → ce jeton ; `Ok(None)` ou
     `Err(HostError)` → `None` (la panne de l'hôte est tracée par une phrase fixe, sans texte de l'hôte) ; sans hôte → `None`. Le résultat n'est consulté que pour un serveur en mode `Forward` ; `build_auth` est inchangée :
     un `None` y donne le refus actuel `Forbidden("forward auth needs an interactive session")` (non retryable côté `subagent`), donc un hôte sans fournisseur garde exactement le comportement d'avant. Le jeton n'est ni persisté, ni mis en
     cache, ni tracé, et n'atteint que le serveur `forward` demandé.
   **Amendement DEC-27 (2026-11-03) — serveur fourni par l'hôte :**
   `pub enum RoleBinding { Host(McpGrant), Table(mcp_server::Model) }`.
-  `pub async fn resolve_role(host: Option<&dyn LymailleHost>, db, caller: &CallerPrincipal, context: &str, role: &str, bound_server: Option<&str>) -> Result<RoleBinding, LymailleError>` :
+  `pub async fn resolve_role(host: Option<&dyn LymailleHost>, db, caller: &CallerPrincipal, session: &str, context: &str, role: &str, bound_server: Option<&str>) -> Result<RoleBinding, LymailleError>` :
     avec un hôte, `resolve_mcp(McpRequest { context, role }, caller)` : `Granted(g)` non expiré → `Host(g)` ; `Denied`, jeton expiré ou `Err(HostError)` →
     `Forbidden("mcp server unavailable")` (même texte que `server_for`, **échec fermé**, sans repli ; la panne de l'hôte est tracée par une phrase
     fixe, sans texte de l'hôte) ; `Unprovided` → repli sur la liaison classique ci-dessous. Liaison classique : `bound_server` est `Some(nom)` →
     `Table(server_for(db, caller, nom)?)` ; `None` → `Forbidden("mcp server unavailable")`. Sans hôte : liaison classique seule.
-  `pub struct SeaHostMcpAuth` — implémente `McpAuth` : `new(host: SharedHost, identity: Identity, subject: String, context: String, role: String)`.
+  `pub struct SeaHostMcpAuth` — implémente `McpAuth` : `new(host: SharedHost, identity: Identity, subject: String, session: String, context: String, role: String)`.
     À **chaque appel de `headers()`** : `Identity::resolve(subject)` (principal relu, `FR-4`), puis `resolve_mcp` ; `Granted` non expiré → `Authorization:
     Bearer <jeton>` ; tout autre résultat (`Unprovided` compris : le rôle n'est plus pourvu), expiration ou erreur → `McpError` fixe (« mcp host denied »),
     sans texte de l'hôte. Aucun jeton n'est gardé entre deux appels. `Debug` opaque. L'URL du client vient de `Host(g).url` lue à l'assemblage.

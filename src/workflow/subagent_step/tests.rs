@@ -28,7 +28,7 @@ use sea_orm::sea_query::ExprTrait as _;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 // ── fixtures ------------------------------------------------------------------------------
 
@@ -2915,13 +2915,13 @@ async fn un_toolset_du_catalogue_dependant_dun_module_brut_passe_au_step_pour_un
 
 // ── Scenario: un toolset à dépendance amont AdminOnly échoue sans exécution pour un non-admin ──
 
-/// Un `vynil_core::query_client::QueryClient` de style hôte : URL et jeton porteur, rien de
+/// Un `miryad_connectors::query_client::QueryClient` de style hôte : URL et jeton porteur, rien de
 /// lu du processus, aucune connexion (le client ne fait que valider sa configuration) — même
 /// construction que les tests de `../lymaille/upstream.rs` et de
 /// `../lymaille/interactive/assemble.rs`.
 #[cfg(feature = "prometheus")]
-fn query_client(base_url: &str, token: &str) -> vynil_core::query_client::QueryClient {
-    use vynil_core::query_client::{QueryAuth, QueryClient, QueryClientConfig};
+fn query_client(base_url: &str, token: &str) -> miryad_connectors::query_client::QueryClient {
+    use miryad_connectors::query_client::{QueryAuth, QueryClient, QueryClientConfig};
     let config = QueryClientConfig {
         base_url: base_url.to_owned(),
         auth: QueryAuth::Bearer(token.to_owned()),
@@ -4251,6 +4251,181 @@ async fn l_annulation_de_la_requete_interrompt_un_run_delegue() {
     );
 }
 
+// ── 0.14.0 : sauvegarde à chaque étape des sous-agents délégués ──────────────────────────────
+
+/// Fixture du `Scenario` « la sous-conversation se lit pendant le tour » (0.14.0) : répond à la
+/// première requête par un appel d'outil puis se bloque à la suivante — le run « travaille
+/// encore ». L'arrivée de la deuxième requête est le signal que la première itération est
+/// terminée : l'appel d'outil et son résultat sont dans l'état, et la sauvegarde d'étape (quand
+/// le runner est configuré avec `TurnConfig::with_step_save`) a été faite avant la requête
+/// suivante.
+struct PremierPuisBlocage {
+    /// Script du premier appel d'outil — exécuté par le pad, ne soumet jamais.
+    script: String,
+    /// La première requête a déjà reçu sa réponse.
+    deja: AtomicBool,
+    /// Canal qui signale l'arrivée de la deuxième requête (émis une seule fois).
+    arrivee: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+}
+
+impl PremierPuisBlocage {
+    /// La fixture et son signal d'arrivée : le récepteur se conclut quand la deuxième requête
+    /// arrive.
+    fn new(script: &str) -> (Arc<Self>, tokio::sync::oneshot::Receiver<()>) {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let fixture = Arc::new(Self {
+            script: script.to_owned(),
+            deja: AtomicBool::new(false),
+            arrivee: Mutex::new(Some(sender)),
+        });
+        (fixture, receiver)
+    }
+}
+
+impl DynInference for PremierPuisBlocage {
+    fn complete_dyn(
+        &self,
+        _request: InferenceRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<InferenceResponse, InferenceError>> + Send + '_>> {
+        if self.deja.swap(true, Ordering::SeqCst) {
+            // La première itération est terminée : l'appel d'outil et son résultat sont dans
+            // l'état, la sauvegarde d'étape a eu lieu avant cette requête.
+            if let Some(sender) = self
+                .arrivee
+                .lock()
+                .expect("le verrou du signal n'est pas empoisonné")
+                .take()
+            {
+                let _ = sender.send(());
+            }
+            // Le run « travaille encore » : seul l'annulation du tour l'interrompt (même forme
+            // que `HangInference`, du `Scenario` du plafond et de la case 4/4).
+            Box::pin(std::future::pending::<Result<InferenceResponse, InferenceError>>())
+        } else {
+            Box::pin(std::future::ready(Ok(pad_call(&self.script))))
+        }
+    }
+
+    fn stream_dyn<'a>(
+        &'a self,
+        request: InferenceRequest,
+        _fragments: &'a mut (dyn FnMut(&str) + Send + 'a),
+    ) -> Pin<Box<dyn Future<Output = Result<InferenceResponse, InferenceError>> + Send + 'a>> {
+        self.complete_dyn(request)
+    }
+
+    fn stream_events_dyn<'a>(
+        &'a self,
+        request: InferenceRequest,
+        _fragments: &'a mut (dyn FnMut(InferenceFragment) + Send + 'a),
+    ) -> Pin<Box<dyn Future<Output = Result<InferenceResponse, InferenceError>> + Send + 'a>> {
+        self.complete_dyn(request)
+    }
+}
+
+/// Fabrique de la fixture : le même provider à chaque run du step (même forme que `ScriptFactory`).
+struct FabriquePremierPuisBlocage(Arc<PremierPuisBlocage>);
+
+impl InferenceFactory for FabriquePremierPuisBlocage {
+    fn make(&self, _address: String, _api_key: Option<String>) -> Arc<dyn DynInference> {
+        let provider: Arc<dyn DynInference> = self.0.clone();
+        provider
+    }
+}
+
+/// `Scenario` « la sous-conversation se lit pendant le tour » (0.14.0) : le sous-agent délégué a
+/// exécuté un premier appel d'outil et travaille encore — l'historique de sa session, relu dans
+/// le magasin **pendant** le tour, porte déjà la tâche et cet appel avec son résultat : le runner
+/// est configuré avec `TurnConfig::with_step_save` (`lymaille` 0.11.0). Le step de workflow ne
+/// change pas : la sauvegarde d'étape est une entrée propre à `AgentRun`, fausse pour lui.
+#[tokio::test(flavor = "multi_thread")]
+async fn la_sous_conversation_se_lit_pendant_le_tour() {
+    let db = test_db().await;
+    user(&db, "alice", false).await;
+    user(&db, "root", true).await;
+    wire_catalog(&db).await;
+    put_catalog_agent(&db, &sub_agent("G_sub", "tu rends un verdict")).await;
+    // La première requête reçoit un appel d'outil qui ne soumet jamais ; la suivante se bloque :
+    // le run « travaille encore » quand le magasin est relu.
+    let (fournisseur, signal) =
+        PremierPuisBlocage::new("memory_session::create(\"notes\", \"titre\", \"corps-session\")");
+    let step = step_with(
+        db.clone(),
+        Arc::new(FabriquePremierPuisBlocage(Arc::clone(&fournisseur))),
+    );
+    let collector = Arc::new(
+        ResultCollector::new("G_sub", &verdict_schema(), DEFAULT_CORRECTIONS)
+            .expect("le schéma de test se compile"),
+    );
+    let session_id = SessionId::new("delegue-lit").expect("un identifiant non vide est valide");
+    let cancel = CancelHandle::new();
+    let cancel_observation = cancel.clone();
+    let db_observation = db.clone();
+    let session_observation = session_id.clone();
+    let observation = async move {
+        // L'arrivée de la deuxième requête prouve que la première itération est terminée :
+        // l'appel d'outil et son résultat sont dans l'état, la sauvegarde d'étape a eu lieu avant.
+        tokio::time::timeout(Duration::from_secs(30), signal)
+            .await
+            .expect("la deuxième requête d'inférence arrive")
+            .expect("le signal d'arrivée est envoyé");
+        // Le run travaille encore : le magasin est relu pendant le tour.
+        let lue = LymailleStores::new(db_observation, "alice")
+            .sessions()
+            .load(&session_observation)
+            .await
+            .expect("la session se lit");
+        let sauvee =
+            lue.expect("la session est lisible dans le magasin pendant le tour (sauvegarde à chaque étape)");
+        let messages = sauvee.history().messages();
+        assert!(
+            messages.iter().any(|message| matches!(
+                message,
+                Message::User { content, .. } if content.contains("TACHE-LUE-PENDANT-LE-TOUR")
+            )),
+            "l'historique porte la tâche : {messages:?}"
+        );
+        assert!(
+            messages.iter().any(|message| matches!(
+                message,
+                Message::Assistant { tool_calls, .. }
+                    if tool_calls.iter().any(|call| call.name() == RHAI_PAD_TOOL)
+            )),
+            "l'historique porte le premier appel d'outil : {messages:?}"
+        );
+        assert!(
+            messages.iter().any(|message| matches!(
+                message,
+                Message::ToolResult { tool, .. } if tool == RHAI_PAD_TOOL
+            )),
+            "l'historique porte le résultat de l'appel : {messages:?}"
+        );
+        // L'observation est faite : le run est annulé pour qu'il puisse se mener à son terme.
+        cancel_observation.cancel();
+    };
+    let req = DelegatedRun {
+        agent: "G_sub".to_owned(),
+        task: "TACHE-LUE-PENDANT-LE-TOUR".to_owned(),
+        subject: "alice".to_owned(),
+        session_id: session_id.clone(),
+        parent: SessionId::new("session-parente").expect("un identifiant non vide est valide"),
+        context: Some(
+            ToolsetContext::new("session_deleguee".to_owned(), ContextLevel::Session)
+                .expect("le contexte de test se construit"),
+        ),
+        token: None,
+        cancel,
+        collector,
+    };
+    let outcome = tokio::join!(step.run_delegated(req), observation)
+        .0
+        .expect("le run délégué se mène à son terme");
+    assert!(
+        matches!(outcome.status(), SubagentStatus::Cancelled),
+        "le run annulé après l'observation se mène à son terme : {outcome:?}"
+    );
+}
+
 // ── Amendement 2026-12-06, case 5/5 : nom du contexte des rôles MCP ────────────────────────
 
 /// Hôte factice de la case 5/5 : consigne le `context` de chaque [`McpRequest`] reçu en
@@ -4824,5 +4999,196 @@ async fn les_images_dun_outil_sont_dites_non_visibles_dans_un_pas() {
     assert!(
         requetes[1].images().iter().all(Vec::is_empty),
         "aucun octet d'image ne part vers le fournisseur dans un pas"
+    );
+}
+
+// ── Amendement du 2026-12-31 (f) : un tour encaisse plus de huit appels d'outils ────────────
+
+/// `Scenario` « un sous-agent enchaîne plus de huit appels d'outils » (`./subagent_step.sdd`,
+/// amendement du 2026-12-31 (f)) : le budget d'itérations d'un tour vaut 200 — le défaut d'une
+/// session `lymaille` — et non `DEFAULT_BATCH_MAX_TURNS` (8) : à 8, un sous-agent qui lit,
+/// exécute puis rend compte échouait en plein travail (constaté sur vanyline : deux runs de
+/// validation arrêtés à la huitième réponse). Un fournisseur scripté appelle `rhai_pad` douze
+/// fois avant de soumettre son résultat : le run conclut `Valid` après treize requêtes.
+#[tokio::test(flavor = "multi_thread")]
+async fn un_sous_agent_enchaine_plus_de_huit_appels_d_outils() {
+    let db = test_db().await;
+    user(&db, "alice", false).await;
+    user(&db, "root", true).await;
+    wire_catalog(&db).await;
+    put_catalog_agent(&db, &sub_agent("G_sub", "tu rends un verdict")).await;
+    // Douze appels `rhai_pad` sans soumission, puis la soumission : treize requêtes d'un même tour.
+    let mut script: Vec<Result<InferenceResponse, InferenceError>> = Vec::with_capacity(13);
+    for rang in 1..=12 {
+        script.push(Ok(pad_call_id(&format!("c{rang}"), "1 + 1")));
+    }
+    script.push(Ok(pad_call_id("c13", SUBMIT_OK)));
+    let provider = Arc::new(ScriptedProvider::new(script));
+    let step = step_with(db, Arc::new(ScriptFactory(Arc::clone(&provider))));
+    let run = run_info("t-tour-long", "s1", Some("alice"));
+
+    let output = step
+        .run(&run, config("G_sub", "rends ton verdict"), HashMap::new())
+        .await
+        .expect("le tour encaisse douze appels d'outils puis la soumission");
+
+    assert_eq!(output, json!({ "verdict": "ok" }));
+    assert_eq!(
+        provider.requests().len(),
+        13,
+        "le run conclut `Valid` après treize requêtes"
+    );
+}
+
+// ── Amendement du 2026-12-31 (g) : un run délégué est borné à 3600 secondes ─────────────────
+
+/// Inférence qui ne revient jamais mais compte ses appels (amendement du 2026-12-31 (g)) : le
+/// premier appel prouve que le run a atteint `run_batch` — la tâche du plafond (`max_secs`) est
+/// spawnée avant, elle est donc en place sous horloge simulée.
+struct HangComptant {
+    appels: Arc<AtomicUsize>,
+}
+
+impl DynInference for HangComptant {
+    fn complete_dyn(
+        &self,
+        _request: InferenceRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<InferenceResponse, InferenceError>> + Send + '_>> {
+        self.appels.fetch_add(1, Ordering::SeqCst);
+        Box::pin(std::future::pending::<Result<InferenceResponse, InferenceError>>())
+    }
+
+    fn stream_dyn<'a>(
+        &'a self,
+        request: InferenceRequest,
+        _fragments: &'a mut (dyn FnMut(&str) + Send + 'a),
+    ) -> Pin<Box<dyn Future<Output = Result<InferenceResponse, InferenceError>> + Send + 'a>> {
+        self.complete_dyn(request)
+    }
+
+    fn stream_events_dyn<'a>(
+        &'a self,
+        request: InferenceRequest,
+        _fragments: &'a mut (dyn FnMut(InferenceFragment) + Send + 'a),
+    ) -> Pin<Box<dyn Future<Output = Result<InferenceResponse, InferenceError>> + Send + 'a>> {
+        self.complete_dyn(request)
+    }
+}
+
+/// Fabrique du hang comptant : le même compteur pour chaque run du step.
+struct HangComptantFactory(Arc<AtomicUsize>);
+
+impl InferenceFactory for HangComptantFactory {
+    fn make(&self, _address: String, _api_key: Option<String>) -> Arc<dyn DynInference> {
+        Arc::new(HangComptant {
+            appels: Arc::clone(&self.0),
+        })
+    }
+}
+
+/// Sous horloge simulée (`start_paused`, runtime `current_thread`), `advance` réveille les tâches
+/// dont l'échéance est passée, mais elles ne repartent que quand le test rend la main : quelques
+/// relancements laissent la relance se produire (la tâche du plafond annule le jeton directement).
+async fn relancer_les_taches() {
+    for _ in 0..1_000 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Sous horloge simulée, attendre que le run délégué ait atteint son premier appel d'inférence :
+/// la tâche du plafond est spawnée avant `run_batch`, elle est donc en place quand l'appel arrive.
+/// Sous `current_thread`, chaque attente du run (requête de base, verrou) a besoin d'une cession
+/// du test pour reprendre — la boucle borne le nombre de cessions.
+async fn attendre_premier_appel_inference(appels: &AtomicUsize) {
+    for _ in 0..1_000 {
+        if appels.load(Ordering::SeqCst) > 0 {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Amendement du 2026-12-31 (g) : un run DÉLÉGUÉ depuis une conversation (`run_delegated`) a
+/// `max_secs = 3600` — le plafond par défaut des sous-agents de workflow — au lieu de
+/// `DEFAULT_MAX_SECS` (480) : une validation complète d'un dépôt ne tient pas en 8 minutes. Sous
+/// horloge simulée, le run n'est pas coupé à 481 s ni à 3599 s, et l'est à 3600 s (+ 1 ms :
+/// l'échéance du `sleep` est arrondie au millième de seconde supérieur par tokio) ; le défaut
+/// d'un step de workflow reste [`DEFAULT_MAX_SECS`].
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn un_run_delegue_est_borne_a_trente_six_cents_secondes() {
+    // L'horloge est reprise le temps de monter la base : une horloge en pause auto-avance vers
+    // l'échéance du pool de connexion, qui expirerait (`PoolTimedOut`) — même motif que
+    // `la_tache_d_avance_s_arrete_avec_le_dernier_clone` de
+    // `../lymaille/interactive/manager/tests.rs`.
+    tokio::time::resume();
+    let db = test_db().await;
+    user(&db, "alice", false).await;
+    user(&db, "root", true).await;
+    wire_catalog(&db).await;
+    put_catalog_agent(&db, &sub_agent("G_sub", "tu rends un verdict")).await;
+    tokio::time::pause();
+    let appels = Arc::new(AtomicUsize::new(0));
+    let step = step_with(db, Arc::new(HangComptantFactory(Arc::clone(&appels))));
+    let collector = Arc::new(
+        ResultCollector::new("G_sub", &verdict_schema(), DEFAULT_CORRECTIONS)
+            .expect("le schéma de test se compile"),
+    );
+    let cancel = CancelHandle::new();
+    let req = DelegatedRun {
+        agent: "G_sub".to_owned(),
+        task: "valider le dépôt".to_owned(),
+        subject: "alice".to_owned(),
+        session_id: SessionId::new("delegue-plafond").expect("un identifiant non vide est valide"),
+        parent: SessionId::new("session-parente").expect("un identifiant non vide est valide"),
+        context: None,
+        token: None,
+        cancel: cancel.clone(),
+        collector,
+    };
+    let run = tokio::spawn(async move { step.run_delegated(req).await });
+
+    // Le run doit atteindre son premier appel d'inférence : la tâche du plafond est en place.
+    attendre_premier_appel_inference(&appels).await;
+    assert!(
+        appels.load(Ordering::SeqCst) > 0,
+        "le run délégué atteint son premier appel d'inférence"
+    );
+
+    // 481 s simulées : l'ancien défaut des steps de workflow (480 s, `DEFAULT_MAX_SECS`) ne
+    // coupe pas un run délégué.
+    tokio::time::advance(Duration::from_secs(481)).await;
+    relancer_les_taches().await;
+    assert!(
+        !cancel.is_cancelled(),
+        "un run délégué n'est pas coupé à 480 s (amendement du 2026-12-31 (g))"
+    );
+
+    // 3599 s simulées : toujours pas coupé — le plafond est de 3600 s.
+    tokio::time::advance(Duration::from_secs(3599 - 481)).await;
+    relancer_les_taches().await;
+    assert!(
+        !cancel.is_cancelled(),
+        "un run délégué n'est pas coupé avant 3600 s"
+    );
+
+    // 3600 s simulées (+ 1 ms) : plafond atteint, l'annulation coopérative tombe. Sous horloge
+    // simulée, l'échéance d'un `sleep` est arrondie au millième de seconde supérieur par tokio
+    // (`deadline_to_tick`) : le premier tick atteignant l'échéance est 3600 s + 1 ms, à 3600 s
+    // rondes le jeton n'est pas encore annulé.
+    tokio::time::advance(Duration::from_secs(1) + Duration::from_millis(1)).await;
+    relancer_les_taches().await;
+    assert!(
+        cancel.is_cancelled(),
+        "un run délégué est coupé à 3600 s (amendement du 2026-12-31 (g))"
+    );
+
+    // Le run se termine annulé — l'issue brute de `run_batch`, pas un échec d'assemblage.
+    let outcome = run
+        .await
+        .expect("le run délégué se termine après l'annulation")
+        .expect("l'annulation est une issue brute, pas un échec d'assemblage");
+    assert!(
+        matches!(outcome.status(), SubagentStatus::Cancelled),
+        "le run délégué conclut annulé : {outcome:?}"
     );
 }

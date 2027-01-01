@@ -1,0 +1,118 @@
+Spec: external — agent externe : `rhai_pad` hors tour et transcription
+
+Purpose:
+  Laisser un hôte conduire lui-même une conversation (agent externe, vanyline `app/acp#FR-6`, `FR-8`) en s'appuyant sur les
+    sessions de la librairie : le `rhai_pad` du contexte, avec les droits d'une session ordinaire, et une transcription rangée
+    dans le même magasin, donc listée, cherchée, supprimée et purgée comme les autres (décisions du 2026-12-31).
+
+Owns:
+  ./external.rs
+
+Can modify:
+  ./mod.rs — déclaration et ré-exports
+  ./manager.rs — méthodes du gestionnaire et refus d'un tour sur une session externe
+  ./assemble.rs — accès au runner assemblé et clé non résolue tolérée sur le chemin externe
+
+References:
+  ./manager.sdd
+  ./assemble.sdd
+
+Must:
+  `SessionManager::open_external(subject, context, agent_id)` crée et enregistre une session de travail de `subject` avec ce
+    contexte et cet agent, contexte résolu et contrôlé comme par `open`, marquée par `SessionState::mark_external` ; rend son
+    identifiant. « Externe » se lit par `SessionState::is_external`, jamais par une étiquette ni un titre.
+  `SessionManager::external_record(subject, id, entries)` ajoute des entrées (message utilisateur, réponse, appel d'outil avec
+    son résultat) à une session externe du sujet, masquées par le `redactor` de la session, puis la sauvegarde.
+  `SessionManager::external_pad(subject, id)` rend le nom, la description et le schéma de `rhai_pad` ;
+    `SessionManager::external_run_pad(subject, id, token, script, cancel)` l'exécute par `TurnRunner::run_pad` sur la session
+    assemblée exactement comme pour un tour (mêmes toolsets, mêmes droits, mêmes rôles MCP, `token` de l'appelant), sans
+    modèle. La clé du fournisseur du profil n'est pas requise : sur ce seul chemin, une référence de clé que le résolveur refuse
+    n'interrompt pas l'assemblage (`api_key` absente, masquage sur le jeton seul) ; `external_record` suit la même règle. Un tour
+    ordinaire continue d'échouer comme avant.
+  Toute fonction refuse, comme une session inconnue, la session d'un autre sujet, et refuse une session qui n'est pas externe.
+  Un tour ordinaire (`send`, `send_with_images`, reprise ; donc `POST /conversations/{id}/messages`) est refusé sur une session
+    externe par `InvalidDefinition("external session does not accept turns")` ; une session non externe est refusée aux fonctions
+    `external_*` comme une session inconnue.
+  0.14.0, exclusivité : `external_record` et `external_run_pad` d'une même session sont sérialisés par le gestionnaire (verrou par
+    session, chargement compris) : un enregistrement demandé pendant un pad attend sa fin, et aucune entrée n'est perdue. Chacun
+    tient le permis de session d'un tour ordinaire (porte et `turn_lock`) : la session est vue « en tour » (suppression refusée)
+    et ne peut pas réapparaître après suppression ; permis refusé : `Conflict("turn active")`.
+  0.14.0, `call_id` et nom d'outil d'une entrée sont masqués par le même `redactor` que les textes.
+  0.14.0, l'assemblage externe ne monte aucune surveillance (rien ne pourrait réveiller la session). Une session fermée est refusée
+    aux fonctions `external_*` comme à `send`. `external_record` ne reçoit pas de jeton : il masque la clé du fournisseur quand elle
+    se résout, et les motifs du `redactor`.
+  0.14.0, ordre des contrôles : propriété et marque externe sont vérifiées **avant** tout verrou ; puis verrou de session, permis,
+    et seulement alors l'état est (re)chargé et modifié. Un identifiant inconnu, non externe ou d'un autre sujet ne crée aucune
+    entrée et n'attend jamais. La table des verrous ne garde que les verrous tenus ou attendus (références faibles ou retrait).
+    Le signal de bail perdu du permis partagé est transmis à l'assemblage : bail perdu pendant un pad, rien n'est sauvegardé.
+
+Must not:
+  Exécuter un script sans le contrôle de propriété de la session ; journaliser un script, un résultat ou un jeton.
+
+Depends on:
+  ./manager.rs, ./assemble.rs, `lymaille::{TurnRunner, SessionState}`
+
+Exposes:
+  `SessionManager::{open_external, external_record, external_pad, external_run_pad}`, `interactive::external::ExternalEntry`
+    (sans ré-export à plat)
+
+Scenario: le pad d'un agent externe a les droits de l'utilisateur
+  Given une session externe d'Ana sur un agent dont un toolset du contexte offre une fonction
+  When `external_run_pad` l'appelle
+  Then la fonction répond comme dans une session ordinaire d'Ana ; pour Bob sur la même session, refus sans exécution
+
+Scenario: la transcription rejoint les conversations
+  Given une session externe où `external_record` a ajouté un message, un appel et une réponse
+  When la liste et l'historique des conversations d'Ana sont lus, puis la session supprimée
+  Then elle y figure avec ces trois entrées, secrets masqués, puis n'a plus aucune ligne
+
+Scenario: pas de tour ordinaire sur une session externe
+  Given une session externe
+  When un message est envoyé par la route ordinaire
+  Then le refus est à message fixe et aucune requête ne part au modèle
+
+Scenario: un enregistrement pendant un pad n'est pas perdu
+  Given un pad bloqué dans une fonction du contexte
+  When `external_record` est appelé, puis le pad libéré
+  Then l'état final porte les entrées enregistrées et les variables du pad
+
+Scenario: pas de suppression pendant un pad
+  Given un pad bloqué
+  When la suppression de la session est demandée
+  Then elle est refusée comme pour un tour actif, et réussit après la fin du pad
+
+Scenario: les refus des fonctions externes
+  Given une session ordinaire d'Ana, une session externe d'Ana et une session externe fermée
+  When `external_record`, `external_pad` et `external_run_pad` sont appelés sur la session ordinaire, par Bob sur la session
+    externe, puis sur la session fermée ; et `send_with_images` sur la session externe
+  Then chacun est refusé sans rien écrire
+
+Scenario: la clé non résolue et les secrets
+  Given un fournisseur dont la clé est refusée par le résolveur, et un jeton d'appelant
+  When `external_run_pad` rend un texte portant le jeton, puis un tour ordinaire est lancé sur une autre session
+  Then le pad réussit, ni le texte ni l'état ne portent le jeton, la session reste externe avec sa transcription, et le tour
+    ordinaire échoue comme avant
+
+Scenario: la table des verrous ne grossit pas
+  Given un pad d'Ana bloqué sur sa session externe
+  When Bob appelle `external_record` sur cet identifiant, Ana sur des identifiants inconnus, puis le pad se termine
+  Then Bob est refusé sans attendre, et la table des verrous est vide à la fin
+
+Scenario: bail partagé perdu pendant un pad
+  Given un gestionnaire avec un `turn_lock` dont le bail est perdu pendant le pad
+  When le pad se termine
+  Then l'état enregistré est celui d'avant le pad
+
+Scenario: le verrou partagé et la suppression
+  Given un gestionnaire avec un `turn_lock` et une session externe portant une transcription
+  When un pad est bloqué, la suppression demandée par la route, puis le pad libéré
+  Then le verrou partagé a été pris, la suppression est refusée pendant le pad, et la transcription est intacte après
+
+Tasks:
+  [x] 0.14.0 verrous des sessions externes (contrôles d'abord, table bornée, bail perdu, rechargement) ; tests d'abord.
+      Validé 2027-01-01 (validator Sonnet PASS).
+  [x] 0.14.0 corrections agent externe (exclusivité, suppression, masquage, surveillances, fermeture) et tests manquants ; le Scenario
+      « la transcription rejoint les conversations » vérifie les trois entrées une à une. Tests d'abord.
+      Validé 2027-01-01 (validator Sonnet PASS).
+  [x] 0.14.0 agent externe : pad hors tour et transcription ; tests d'abord.
+      Validé 2027-01-01 (validator Sonnet PASS).

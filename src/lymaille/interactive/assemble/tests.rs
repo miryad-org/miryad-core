@@ -7637,12 +7637,12 @@ async fn le_raisonnement_rejoue_entre_dans_le_resume() {
 
 // ── Modules amont `prometheus`, `loki` et `feeds` (`DEC-34`, 2026-11-23) ────
 
-/// Un `vynil_core::query_client::QueryClient` de style hôte : URL et jeton porteur, rien de
+/// Un `miryad_connectors::query_client::QueryClient` de style hôte : URL et jeton porteur, rien de
 /// lu du processus, aucune connexion (le client ne fait que valider sa configuration) — même
 /// construction que les tests de `../upstream.rs`.
 #[cfg(feature = "prometheus")]
-fn query_client(base_url: &str, token: &str) -> vynil_core::query_client::QueryClient {
-    use vynil_core::query_client::{QueryAuth, QueryClient, QueryClientConfig};
+fn query_client(base_url: &str, token: &str) -> miryad_connectors::query_client::QueryClient {
+    use miryad_connectors::query_client::{QueryAuth, QueryClient, QueryClientConfig};
     let config = QueryClientConfig {
         base_url: base_url.to_owned(),
         auth: QueryAuth::Bearer(token.to_owned()),
@@ -11074,5 +11074,327 @@ async fn un_serveur_forward_sans_jeton_reste_refuse() {
         spy.calls(),
         0,
         "sans aucune connexion : le refus porte avant tout connecteur"
+    );
+}
+
+// ── 0.14.0 : la session identifie ses requêtes MCP, l'hôte donne ses instructions ──
+
+/// Hôte fixture du `Scenario` « l'hôte sait quelle session demande un rôle » (0.14.0,
+/// `../host.sdd`) : il enregistre chaque requête MCP reçue (`session`, `context`, `role`) et
+/// refuse les `refus` premiers appels de `resolve_mcp`, puis pourvoit le rôle.
+struct HoteMemoire {
+    requetes: Mutex<Vec<(String, String, String)>>,
+    refus: Mutex<usize>,
+}
+
+impl HoteMemoire {
+    fn new(refus: usize) -> Arc<Self> {
+        Arc::new(Self {
+            requetes: Mutex::new(Vec::new()),
+            refus: Mutex::new(refus),
+        })
+    }
+
+    /// `(session, context, role)` de chaque requête reçue, dans l'ordre d'arrivée.
+    fn requetes(&self) -> Vec<(String, String, String)> {
+        self.requetes.lock().expect("verrou de l'hôte mémoire").clone()
+    }
+}
+
+#[::async_trait::async_trait]
+impl crate::lymaille::host::LymailleHost for HoteMemoire {
+    async fn resolve_mcp(
+        &self,
+        request: &crate::lymaille::host::McpRequest<'_>,
+        _caller: &CallerPrincipal,
+    ) -> Result<crate::lymaille::host::McpDecision, crate::lymaille::host::HostError> {
+        self.requetes.lock().expect("verrou de l'hôte mémoire").push((
+            request.session.to_owned(),
+            request.context.to_owned(),
+            request.role.to_owned(),
+        ));
+        let refuse = {
+            let mut restants = self.refus.lock().expect("verrou des refus de l'hôte");
+            if *restants > 0 {
+                *restants -= 1;
+                true
+            } else {
+                false
+            }
+        };
+        if refuse {
+            Ok(crate::lymaille::host::McpDecision::Denied)
+        } else {
+            Ok(crate::lymaille::host::McpDecision::Granted(
+                crate::lymaille::host::McpGrant {
+                    url: "http://hote.invalid/mcp".to_owned(),
+                    token: Zeroizing::new("jeton-hote".to_owned()),
+                    expires_at: None,
+                },
+            ))
+        }
+    }
+}
+
+/// `Scenario` « l'hôte sait quelle session demande un rôle » (0.14.0, `../host.sdd`) : un hôte
+/// qui enregistre les requêtes et refuse au premier tour puis pourvoit. La même session joue
+/// deux tours sans être rouverte — **chaque** requête porte l'identifiant de la session qui
+/// assemble, le rôle refusé au premier tour n'est qu'omis en avis, et au second il est monté.
+#[tokio::test(flavor = "multi_thread")]
+async fn l_hote_sait_quelle_session_demande_un_role() {
+    let db = db_test().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    put_type(&db, "T_session", &[("role_hote", false)]).await;
+    put_active_toolset(&db, &toolset("G_session", "1.0.0", Some("T_session")), None).await;
+    inserer_contexte(
+        &db,
+        alice.user_id,
+        "moncontexte",
+        &["G_session"],
+        &[("role_hote", "srv_hote")],
+    )
+    .await;
+    put_agent(&db, &alice, &agent_avec_prompt("dev", "Travaille.")).await;
+    let spy = SpyFactory::new();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        Ok(final_text("fin")),
+        Ok(final_text("fin")),
+    ]));
+    let mut deps = deps_with(
+        db.clone(),
+        Arc::clone(&provider),
+        Arc::clone(&spy) as Arc<dyn McpConnectorFactory>,
+    );
+    let hote = HoteMemoire::new(1);
+    deps.host = Some(Arc::clone(&hote) as SharedHost);
+    let session = SessionId::new("s-hote-session").expect("identifiant de session de test");
+    inserer_session(&deps, &alice, &session, "moncontexte", SessionKind::Work).await;
+
+    // Tour 1 : l'hôte refuse — rôle optionnel, donc omis en avis, aucun connecteur ouvert.
+    let mut premier = assemble_session(&deps, &alice, SessionKind::Work, "dev", &session, None, None)
+        .await
+        .expect("le premier tour s'assemble");
+    let _fin = premier
+        .run_turn("bonjour")
+        .await
+        .expect("le premier tour se joue");
+    assert!(
+        premier
+            .notices()
+            .contains(&"role role_hote omitted: mcp server unavailable".to_owned()),
+        "le rôle refusé au tour 1 est omis en avis : {:?}",
+        premier.notices()
+    );
+    assert_eq!(spy.calls(), 0, "aucun connecteur pour un rôle refusé par l'hôte");
+
+    // Tour 2 : la même session, jamais rouverte — l'hôte pourvoit, le rôle est monté.
+    let mut second = assemble_session(&deps, &alice, SessionKind::Work, "dev", &session, None, None)
+        .await
+        .expect("le second tour s'assemble");
+    let _fin = second.run_turn("encore").await.expect("le second tour se joue");
+    assert!(
+        !second.notices().iter().any(|notice| notice.contains("role_hote")),
+        "le rôle pourvu au tour 2 est monté, sans avis d'omission : {:?}",
+        second.notices()
+    );
+    assert_eq!(
+        spy.calls(),
+        1,
+        "le rôle pourvu au tour 2 ouvre son connecteur, sans rouvrir la session"
+    );
+
+    let requetes = hote.requetes();
+    assert!(!requetes.is_empty(), "l'hôte a bien été consulté");
+    for (demandeuse, context, role) in &requetes {
+        assert_eq!(
+            demandeuse,
+            session.as_str(),
+            "chaque requête porte l'identifiant de la session qui l'a émise : {requetes:?}"
+        );
+        assert_eq!(
+            context, "moncontexte",
+            "la requête porte le contexte : {requetes:?}"
+        );
+        assert_eq!(role, "role_hote", "la requête porte le rôle : {requetes:?}");
+    }
+}
+
+/// Hôte fixture du `Scenario` « les instructions de l'hôte entrent dans le prompt » (0.14.0,
+/// `./assemble.sdd`) : rend `texte` comme instructions de session, ou aucune.
+struct HoteInstructions {
+    texte: Option<String>,
+}
+
+#[::async_trait::async_trait]
+impl crate::lymaille::host::LymailleHost for HoteInstructions {
+    async fn session_instructions(
+        &self,
+        _subject: &str,
+        _context: &str,
+    ) -> Result<Option<String>, crate::lymaille::host::HostError> {
+        Ok(self.texte.clone())
+    }
+}
+
+/// Compteur des identifiants de session de [`prompt_avec_hote`] : la gate de tour de `lymaille`
+/// est **globale au processus** (`agent-sessions/session#FR-4` : au plus un tour actif par
+/// session, quel que soit le runner) — deux tests parallèles partageant un identifiant se
+/// heurteraient à `TurnActive`. La fixture reçoit un identifiant unique par appel.
+static COMPTEUR_INSTRUCTIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Prompt système de la session « dev » sur `moncontexte`, avec l'hôte `hote` — fixture des deux
+/// `Scenario` des instructions de l'hôte.
+async fn prompt_avec_hote(hote: HoteInstructions) -> String {
+    let db = db_test().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    put_agent(
+        &db,
+        &alice,
+        &agent_avec_prompt("dev", "Cluster {{context.params.cluster}}"),
+    )
+    .await;
+    inserer_contexte_de(
+        &db,
+        alice.user_id,
+        contexte_avec_parametres(&[("cluster", json!("prod-1"))]),
+    )
+    .await;
+    let provider = Arc::new(ScriptedProvider::new(vec![Ok(final_text("fin"))]));
+    let mut deps = deps_with(db.clone(), Arc::clone(&provider), SpyFactory::new());
+    deps.host = Some(Arc::new(hote) as SharedHost);
+    let numero = COMPTEUR_INSTRUCTIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let session = SessionId::new(format!("s-instructions-{numero}")).expect("identifiant de session de test");
+    inserer_session(&deps, &alice, &session, "moncontexte", SessionKind::Work).await;
+    let mut assembled = assemble_session(&deps, &alice, SessionKind::Work, "dev", &session, None, None)
+        .await
+        .expect("l'assemblage réussit");
+    let _tour = assembled.run_turn("bonjour").await.expect("le tour se joue");
+    provider.requests()[0].system_prompt().to_owned()
+}
+
+/// `Scenario` « les instructions de l'hôte entrent dans le prompt » (0.14.0, `./assemble.sdd`) :
+/// le texte rendu par l'hôte rejoint le prompt après le gabarit, sous le titre fixe, **non
+/// interprété comme gabarit** et avec le secret connu masqué par le même `redactor`.
+#[tokio::test(flavor = "multi_thread")]
+async fn les_instructions_de_l_hote_entrent_dans_le_prompt() {
+    let systeme = prompt_avec_hote(HoteInstructions {
+        texte: Some("Utilise {{tabs}} et la clé cle-fixe.".to_owned()),
+    })
+    .await;
+    assert!(
+        systeme.starts_with("Cluster prod-1"),
+        "le gabarit de la définition reste rendu en premier : {systeme}"
+    );
+    assert!(
+        systeme.contains("## Instructions du projet"),
+        "les instructions suivent un titre fixe : {systeme}"
+    );
+    assert!(
+        systeme.contains("Utilise {{tabs}} et la clé "),
+        "le texte de l'hôte n'est pas interprété comme gabarit : {systeme}"
+    );
+    assert!(
+        systeme.contains("*redacted secret*"),
+        "le secret connu des instructions est masqué : {systeme}"
+    );
+    assert!(
+        !systeme.contains("cle-fixe"),
+        "aucun secret connu n'atteint le prompt : {systeme}"
+    );
+}
+
+/// Seconde moitié du même `Scenario` : sans instructions (`None`), le prompt est **inchangé** —
+/// ni titre, ni section, rien d'ajouté au gabarit rendu.
+#[tokio::test(flavor = "multi_thread")]
+async fn sans_instructions_le_prompt_est_inchange() {
+    let systeme = prompt_avec_hote(HoteInstructions { texte: None }).await;
+    assert_eq!(
+        systeme, "Cluster prod-1",
+        "le prompt est exactement le gabarit rendu"
+    );
+}
+
+/// `Must` 0.14.0 de `./assemble.sdd`, sans `Scenario` propre : les instructions de l'hôte sont
+/// bornées à 32 Kio, la coupe tombant sur une frontière de caractère et étant marquée. Le texte
+/// long porte un octet de décalage devant des caractères de 4 octets — sans la marche arrière sur
+/// la frontière, la coupe du plafond tomberait au milieu d'un caractère.
+#[test]
+fn les_instructions_de_l_hote_sont_bornees() {
+    let court = "Utilise {{tabs}}.".to_owned();
+    assert_eq!(
+        borner_instructions(&court),
+        court,
+        "sous le plafond, le texte repart tel quel"
+    );
+
+    let long = format!("x{}", "\u{1F600}".repeat(20_000));
+    let borner = borner_instructions(&long);
+    assert!(
+        borner.len() <= INSTRUCTIONS_MAX_OCTETS,
+        "le plafond de 32 Kio est respecté : {}",
+        borner.len()
+    );
+    assert!(
+        borner.ends_with(INSTRUCTIONS_COUPES),
+        "la coupe est marquée : {borner}"
+    );
+    let tete = borner.strip_suffix(INSTRUCTIONS_COUPES).unwrap_or_default();
+    assert!(tete.starts_with('x'), "le début du texte est conservé");
+    assert!(
+        tete.chars().skip(1).all(|c| c == '\u{1F600}'),
+        "aucun caractère n'est coupé en deux"
+    );
+    // Plafond 32 768 moins la marque (16) = 32 752 octets ; moins l'octet de décalage, la dernière
+    // frontière de caractère usable est 1 + 8 187 × 4 = 32 749, soit 8 188 caractères.
+    assert_eq!(tete.len(), 32_749, "la coupe est sur une frontière de caractère");
+    assert_eq!(
+        tete.chars().count(),
+        8_188,
+        "la marche arrière s'arrête à la frontière précédente"
+    );
+}
+
+/// Hôte fixture du `Must` 0.14.0 de `./assemble.sdd` : sa panne sur `session_instructions` —
+/// le tour doit échouer, jamais un échec ouvert ni un silence.
+struct HoteInstructionsEnPanne;
+
+#[::async_trait::async_trait]
+impl crate::lymaille::host::LymailleHost for HoteInstructionsEnPanne {
+    async fn session_instructions(
+        &self,
+        _subject: &str,
+        _context: &str,
+    ) -> Result<Option<String>, crate::lymaille::host::HostError> {
+        Err(crate::lymaille::host::HostError)
+    }
+}
+
+/// `Must` 0.14.0 de `./assemble.sdd`, sans `Scenario` propre : une panne de l'hôte sur
+/// `session_instructions` fait échouer le tour, avec le message fixe [`HOST_INSTRUCTIONS_FAILED`]
+/// — comme pour `context_toolsets`, jamais le texte de l'hôte, jamais un échec ouvert ni un
+/// silence.
+#[tokio::test(flavor = "multi_thread")]
+async fn une_panne_de_lhote_sur_les_instructions_fait_echouer_le_tour() {
+    let db = db_test().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    put_agent(&db, &alice, &agent_avec_prompt("dev", "Travaille.")).await;
+    inserer_contexte(&db, alice.user_id, "moncontexte", &[], &[]).await;
+    let mut deps = deps_with(
+        db.clone(),
+        Arc::new(ScriptedProvider::new(Vec::new())),
+        SpyFactory::new(),
+    );
+    deps.host = Some(Arc::new(HoteInstructionsEnPanne) as SharedHost);
+    let session = SessionId::new("s-instructions-panne").expect("identifiant de session de test");
+    inserer_session(&deps, &alice, &session, "moncontexte", SessionKind::Work).await;
+    let err = assemble_session(&deps, &alice, SessionKind::Work, "dev", &session, None, None)
+        .await
+        .expect_err("une panne de l'hôte sur les instructions fait échouer le tour");
+    assert!(
+        matches!(&err, LymailleError::Store(message) if message == HOST_INSTRUCTIONS_FAILED),
+        "le tour échoue sur le message fixe, jamais sur un texte d'hôte : {err:?}"
     );
 }

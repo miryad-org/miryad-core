@@ -27,15 +27,15 @@ Must:
       accordés de l'appelant, fournis par lui (relevé fait dans `lymaille` 0.2.0 : `lymaille::assemble` et le moteur ne déclarent aucun module d'office ; interactif : les modules de base, soit `resources` ; batch : les modules accordés par la définition plus `result`) —
       → `LymailleError::Config("mcp role name collides with a module: <rôle>")` avant toute résolution, tout accès à l'hôte et tout connecteur. Erreur de configuration de l'administrateur, pas
       une indisponibilité : jamais un `Forbidden`, donc fatale chez tous les appelants (y compris pour un rôle optionnel interactif).
-    1. `resolve_role(deps.host, deps.db, caller, context, role, bound_server)` — son erreur remonte telle quelle (`Forbidden("mcp server unavailable")`) ;
-    2. `RoleBinding::Host(grant)` → connecteur vers `grant.url` avec `SeaHostMcpAuth::new(host, Identity, caller.subject, context, role)` : le jeton est
+    1. `resolve_role(deps.host, deps.db, caller, deps.session, context, role, bound_server)` — son erreur remonte telle quelle (`Forbidden("mcp server unavailable")`) ;
+    2. `RoleBinding::Host(grant)` → connecteur vers `grant.url` avec `SeaHostMcpAuth::new(host, Identity, caller.subject, deps.session, context, role)` : le jeton est
       redemandé à **chaque** appel d'outil, jamais gardé ; l'hôte est requis (une liaison `Host` sans hôte → `Config`, échec fermé) ;
     3. `RoleBinding::Table(model)` → `build_auth(&model, secrets, interactive_token)` puis connecteur vers `model.url` avec les timeouts du serveur :
-      `static` et `none` sont montés ; `forward` : le jeton est `forward_token(deps.host, caller, context, role, interactive_token)` (amendement du 2026-11-13, issue #82, ./mcp_access.sdd : jeton interactif prioritaire, sinon celui de l'hôte) ; `None` → `Forbidden("forward auth needs an interactive session")` ;
+      `static` et `none` sont montés ; `forward` : le jeton est `forward_token(deps.host, caller, deps.session, context, role, interactive_token)` (amendement du 2026-11-13, issue #82, ./mcp_access.sdd : jeton interactif prioritaire, sinon celui de l'hôte) ; `None` → `Forbidden("forward auth needs an interactive session")` ;
     4. `mcp_module(role, connecteur, env)` (rend le `rhai::Module` du rôle, `lymaille` 0.4.0 : plus de `GrantedModule`, amendement 2026-11-22, DEC-32) ; l'appelant l'enregistre par `Capabilities::with_module(role, Shared::new(module))` et un `None` (nom pris) est la même `LymailleError::Config("mcp role name collides with a module: <rôle>")` que la garde de collision ci-dessus ; un nom de rôle invalide fait échouer `mcp_module` en premier, l'erreur est celle du
       code actuel de ./interactive/assemble.rs (`Store`), conservée telle quelle (refactor sans changement de comportement ; le repli est `Config`, l'erreur de `with_module`).
     Le choix du connecteur selon la liaison est isolé dans un helper privé `connector_for(deps, caller, context, role, binding, token)` (hors `Exposes`), pour que la liaison `Host` sans hôte soit testable.
-  `pub(crate) struct MountDeps<'a>` : `db`, `secrets`, `host: Option<&SharedHost>`, `mcp: &dyn McpConnectorFactory`. Emprunts seulement : le
+  `pub(crate) struct MountDeps<'a>` : `db`, `secrets`, `host: Option<&SharedHost>`, `session: &str` (0.14.0), `mcp: &dyn McpConnectorFactory`. Emprunts seulement : le
     constructeur de l'appelant garde la propriété.
   Le `Grant` de l'hôte n'est ni persisté ni tracé : l'URL est consommée à la construction du connecteur, le jeton n'est jamais lu ici.
   Compiler sous `#[cfg(feature = "lymaille")]`.

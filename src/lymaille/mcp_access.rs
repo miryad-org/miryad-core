@@ -193,6 +193,9 @@ pub(crate) fn auth_mode(mode: &str) -> McpAuthMode {
 /// `Ok(Some(jeton))` rend ce jeton, `Ok(None)` et `Err(HostError)` rendent `None` (la panne est
 /// tracée par une phrase fixe, jamais un texte de l'hôte) ; sans hôte, `None`.
 ///
+/// `session` est l'identifiant de la session qui demande (0.14.0, `../host.sdd`) : il voyage dans
+/// [`McpRequest`], jamais dans une trace.
+///
 /// Le résultat n'est consulté que pour un serveur en mode `Forward` : un `None` donne le refus
 /// actuel de [`build_auth`] (`Forbidden("forward auth needs an interactive session")`, non
 /// retryable), donc un hôte sans fournisseur garde exactement le comportement d'avant. Le jeton
@@ -203,6 +206,7 @@ pub(crate) fn auth_mode(mode: &str) -> McpAuthMode {
 pub async fn forward_token(
     host: Option<&dyn LymailleHost>,
     caller: &CallerPrincipal,
+    session: &str,
     context: &str,
     role: &str,
     interactive: Option<&Zeroizing<String>>,
@@ -212,7 +216,11 @@ pub async fn forward_token(
         return Some(token.clone());
     }
     let host = host?;
-    let request = McpRequest { context, role };
+    let request = McpRequest {
+        session,
+        context,
+        role,
+    };
     match host.forward_token(&request, caller).await {
         Ok(token) => token,
         Err(_erreur_hote) => {
@@ -298,6 +306,10 @@ pub enum RoleBinding {
 /// → refus **fermé**, sans repli, la panne étant tracée par une phrase fixe) ; `Unprovided` ou
 /// absence d'hôte → liaison classique par `bound_server` (`server_for`) ou refus.
 ///
+/// `session` est l'identifiant de la session qui assemble (0.14.0, `../host.sdd`) : il voyage
+/// dans [`McpRequest`], jamais dans une trace. La décision est relue à **chaque** assemblage :
+/// un rôle pourvu en cours de session est utilisable au tour suivant, sans la rouvrir.
+///
 /// # Errors
 ///
 /// - `LymailleError::Forbidden` : refus de l'hôte, jeton expiré, panne d'hôte, `bound_server`
@@ -308,12 +320,17 @@ pub async fn resolve_role(
     host: Option<&dyn LymailleHost>,
     db: &DatabaseConnection,
     caller: &CallerPrincipal,
+    session: &str,
     context: &str,
     role: &str,
     bound_server: Option<&str>,
 ) -> Result<RoleBinding, LymailleError> {
     if let Some(host) = host {
-        let request = McpRequest { context, role };
+        let request = McpRequest {
+            session,
+            context,
+            role,
+        };
         match host.resolve_mcp(&request, caller).await {
             Ok(McpDecision::Granted(grant)) if !grant.is_expired(chrono::Utc::now()) => {
                 return Ok(RoleBinding::Host(grant));
@@ -345,20 +362,29 @@ pub struct SeaHostMcpAuth {
     host: SharedHost,
     identity: Identity,
     subject: String,
+    session: String,
     context: String,
     role: String,
 }
 
 impl SeaHostMcpAuth {
-    /// Attache l'authentification à l'hôte partagé, à la porte d'identité et au rôle
-    /// (`context`/`role` de `McpRequest`). L'URL du client vient de `Host(g).url`, lue à
-    /// l'assemblage, et ne transite jamais ici.
+    /// Attache l'authentification à l'hôte partagé, à la porte d'identité, à la session qui
+    /// assemble et au rôle (`session`/`context`/`role` de `McpRequest`, 0.14.0 `../host.sdd`).
+    /// L'URL du client vient de `Host(g).url`, lue à l'assemblage, et ne transite jamais ici.
     #[must_use]
-    pub fn new(host: SharedHost, identity: Identity, subject: String, context: String, role: String) -> Self {
+    pub fn new(
+        host: SharedHost,
+        identity: Identity,
+        subject: String,
+        session: String,
+        context: String,
+        role: String,
+    ) -> Self {
         Self {
             host,
             identity,
             subject,
+            session,
             context,
             role,
         }
@@ -381,6 +407,7 @@ impl McpAuth for SeaHostMcpAuth {
             return Err(McpError::Failed(HOST_DENIED.to_owned()));
         };
         let request = McpRequest {
+            session: &self.session,
             context: &self.context,
             role: &self.role,
         };
@@ -808,9 +835,17 @@ mod tests {
             Ok(McpDecision::Granted(grant("https://sbx/mcp", "jeton-hote"))),
             Ok(McpDecision::Granted(grant("https://sbx/mcp", "jeton-hote"))),
         ]);
-        let lien = resolve_role(Some(&*hote), &db, &alice, "G_prod", "sandbox", Some("sandbox"))
-            .await
-            .expect("l'hôte pourvoit le rôle");
+        let lien = resolve_role(
+            Some(&*hote),
+            &db,
+            &alice,
+            "s-session",
+            "G_prod",
+            "sandbox",
+            Some("sandbox"),
+        )
+        .await
+        .expect("l'hôte pourvoit le rôle");
         match lien {
             RoleBinding::Host(accord) => {
                 assert_eq!(accord.url, "https://sbx/mcp", "l'URL vient de l'hôte");
@@ -827,9 +862,17 @@ mod tests {
             .exec(&db)
             .await
             .expect("table vidée");
-        let sans_table = resolve_role(Some(&*hote), &db, &alice, "G_prod", "sandbox", Some("sandbox"))
-            .await
-            .expect("l'hôte pourvoit toujours, table vidée");
+        let sans_table = resolve_role(
+            Some(&*hote),
+            &db,
+            &alice,
+            "s-session",
+            "G_prod",
+            "sandbox",
+            Some("sandbox"),
+        )
+        .await
+        .expect("l'hôte pourvoit toujours, table vidée");
         assert!(
             matches!(sans_table, RoleBinding::Host(_)),
             "la table n'est pas consultée quand l'hôte pourvoit : {sans_table:?}"
@@ -846,9 +889,17 @@ mod tests {
 
         let hote = ScriptedHost::with(vec![Ok(McpDecision::Unprovided)]);
         {
-            let lien = resolve_role(Some(&*hote), &db, &alice, "G_prod", "srv", Some("srv"))
-                .await
-                .expect("Unprovided retombe sur la liaison classique");
+            let lien = resolve_role(
+                Some(&*hote),
+                &db,
+                &alice,
+                "s-session",
+                "G_prod",
+                "srv",
+                Some("srv"),
+            )
+            .await
+            .expect("Unprovided retombe sur la liaison classique");
             match lien {
                 RoleBinding::Table(ligne) => assert_eq!(ligne.name, "srv"),
                 RoleBinding::Host(accord) => {
@@ -858,9 +909,17 @@ mod tests {
         }
 
         let hote_sans_liaison = ScriptedHost::with(vec![Ok(McpDecision::Unprovided)]);
-        let refus = resolve_role(Some(&*hote_sans_liaison), &db, &alice, "G_prod", "srv", None)
-            .await
-            .expect_err("Unprovided sans bound_server refuse");
+        let refus = resolve_role(
+            Some(&*hote_sans_liaison),
+            &db,
+            &alice,
+            "s-session",
+            "G_prod",
+            "srv",
+            None,
+        )
+        .await
+        .expect_err("Unprovided sans bound_server refuse");
         assert!(
             matches!(&refus, LymailleError::Forbidden(message)
                 if message == SERVER_UNAVAILABLE),
@@ -877,9 +936,17 @@ mod tests {
         inserer_serveur(&db, "srv", json!(["all"])).await;
 
         let hote = ScriptedHost::with(vec![Ok(McpDecision::Denied)]);
-        let refus = resolve_role(Some(&*hote), &db, &alice, "G_prod", "srv", Some("srv"))
-            .await
-            .expect_err("`Denied` est un échec fermé, sans repli sur la table");
+        let refus = resolve_role(
+            Some(&*hote),
+            &db,
+            &alice,
+            "s-session",
+            "G_prod",
+            "srv",
+            Some("srv"),
+        )
+        .await
+        .expect_err("`Denied` est un échec fermé, sans repli sur la table");
         assert!(
             matches!(&refus, LymailleError::Forbidden(message)
                 if message == SERVER_UNAVAILABLE),
@@ -897,9 +964,17 @@ mod tests {
         inserer_serveur(&db, "srv", json!(["all"])).await;
 
         let hote = ScriptedHost::with(vec![Err(HostError)]);
-        let refus = resolve_role(Some(&*hote), &db, &alice, "G_prod", "srv", Some("srv"))
-            .await
-            .expect_err("la panne de l'hôte est un échec fermé");
+        let refus = resolve_role(
+            Some(&*hote),
+            &db,
+            &alice,
+            "s-session",
+            "G_prod",
+            "srv",
+            Some("srv"),
+        )
+        .await
+        .expect_err("la panne de l'hôte est un échec fermé");
         let absent = server_for(&db, &alice, "inexistant")
             .await
             .expect_err("serveur absent de référence");
@@ -927,9 +1002,17 @@ mod tests {
             Ok(McpDecision::Granted(expiré)),
         ]);
 
-        let refus = resolve_role(Some(&*hote), &db, &alice, "G_prod", "sandbox", Some("sandbox"))
-            .await
-            .expect_err("un grant expiré est refusé à l'assemblage");
+        let refus = resolve_role(
+            Some(&*hote),
+            &db,
+            &alice,
+            "s-session",
+            "G_prod",
+            "sandbox",
+            Some("sandbox"),
+        )
+        .await
+        .expect_err("un grant expiré est refusé à l'assemblage");
         assert!(
             matches!(&refus, LymailleError::Forbidden(message)
                 if message == SERVER_UNAVAILABLE),
@@ -940,6 +1023,7 @@ mod tests {
             hote.clone(),
             Identity::new(db.clone()),
             "alice".to_string(),
+            "s-session".to_string(),
             "G_prod".to_string(),
             "sandbox".to_string(),
         );
@@ -969,6 +1053,7 @@ mod tests {
             hote.clone(),
             Identity::new(db.clone()),
             "alice".to_string(),
+            "s-session".to_string(),
             "G_prod".to_string(),
             "sandbox".to_string(),
         );
@@ -1003,6 +1088,7 @@ mod tests {
             hote.clone(),
             Identity::new(db.clone()),
             "alice".to_string(),
+            "s-session".to_string(),
             "G_prod".to_string(),
             "sandbox".to_string(),
         );
@@ -1033,6 +1119,7 @@ mod tests {
             hote,
             Identity::new(db.clone()),
             "alice".to_string(),
+            "s-session".to_string(),
             "G_prod".to_string(),
             "sandbox".to_string(),
         );
@@ -1225,7 +1312,7 @@ mod tests {
             .with(CaptureTousTargets(std::sync::Arc::clone(&captured_tout)));
         let _guard = crate::test_trace::set_default(subscriber);
 
-        let jeton = forward_token(Some(&*hote), &alice, "G_prod", "fwd", None)
+        let jeton = forward_token(Some(&*hote), &alice, "s-session", "G_prod", "fwd", None)
             .await
             .expect("l'hôte fournit le jeton");
         assert_eq!(
@@ -1325,9 +1412,16 @@ mod tests {
         };
         let interactif = Zeroizing::new("JETON-INTERACTIF".to_owned());
 
-        let rendu = forward_token(Some(&*hote), &alice, "G_prod", "fwd", Some(&interactif))
-            .await
-            .expect("le jeton interactif est rendu");
+        let rendu = forward_token(
+            Some(&*hote),
+            &alice,
+            "s-session",
+            "G_prod",
+            "fwd",
+            Some(&interactif),
+        )
+        .await
+        .expect("le jeton interactif est rendu");
         assert_eq!(&*rendu, "JETON-INTERACTIF", "le priorité est l'interactif");
         assert_eq!(hote.appels(), 0, "l'hôte n'est jamais consulté");
     }
@@ -1345,17 +1439,17 @@ mod tests {
         let srv = modele("fwd_srv", "forward", None, json!(["all"]));
 
         // hôte absent
-        let sans_hote = forward_token(None, &alice, "G_prod", "fwd", None).await;
+        let sans_hote = forward_token(None, &alice, "s-session", "G_prod", "fwd", None).await;
         assert!(sans_hote.is_none(), "sans hôte, aucun jeton");
 
         // hôte qui rend Ok(None)
         let hote_none = HoteForward::new(Ok(None));
-        let rendu_none = forward_token(Some(&*hote_none), &alice, "G_prod", "fwd", None).await;
+        let rendu_none = forward_token(Some(&*hote_none), &alice, "s-session", "G_prod", "fwd", None).await;
         assert!(rendu_none.is_none(), "Ok(None) rend None");
 
         // hôte en panne
         let hote_panne = HoteForward::new(Err(HostError));
-        let rendu_panne = forward_token(Some(&*hote_panne), &alice, "G_prod", "fwd", None).await;
+        let rendu_panne = forward_token(Some(&*hote_panne), &alice, "s-session", "G_prod", "fwd", None).await;
         assert!(rendu_panne.is_none(), "la panne de l'hôte rend None");
 
         // build_auth refuse du texte actuel, jamais d'un texte d'hôte

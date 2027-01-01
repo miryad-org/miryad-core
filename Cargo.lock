@@ -1284,9 +1284,9 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "4.1.3"
+version = "4.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97fb8b7c4503de7d6ae7b42ab72a5a59857b4c937ec27a3d4539dba95b5ab2be"
+checksum = "00ec63202285a38b173f6a32e4d8accb41002d00329bffad4e59b9f2741dc8e2"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.2.17",
@@ -1756,7 +1756,7 @@ version = "2.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "70e796c081cee67dc755e1a36a0a172b897fab85fc3f6bc48307991f64e4eca9"
 dependencies = [
- "curve25519-dalek 4.1.3",
+ "curve25519-dalek 4.1.4",
  "ed25519 2.2.3",
  "serde",
  "sha2 0.10.9",
@@ -3707,9 +3707,9 @@ checksum = "112b39cec0b298b6c1999fee3e31427f74f676e4cb9879ed1a121b43661a4154"
 
 [[package]]
 name = "lymaille"
-version = "0.10.0"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "891d91ea4c3462a9550ff6f3891e598a4cde6584f616bbae1f49fddd4ec7529c"
+checksum = "e5c43f2a2397d57d182419b18fcdf9138fea4c4739c3c20eab8f98467043582c"
 dependencies = [
  "base64 0.23.1",
  "futures-core",
@@ -3717,6 +3717,7 @@ dependencies = [
  "http",
  "jsonschema 0.61.2",
  "kube",
+ "miryad-connectors",
  "rhai",
  "rig-core",
  "rmcp",
@@ -4301,8 +4302,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "miryad-connectors"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1cb7c0a11ef70474d68528ddb86581b75fd8f49ca63dd0b1aefcd11d83994f05"
+dependencies = [
+ "chrono",
+ "feed-rs",
+ "hex",
+ "reqwest 0.12.28",
+ "rhai",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
+ "vynil-core",
+]
+
+[[package]]
 name = "miryad-core"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "ammonia",
  "assert_matches",
@@ -4328,6 +4351,7 @@ dependencies = [
  "matrix-sdk-crypto",
  "matrix-sdk-store-encryption",
  "matrix-sdk-test",
+ "miryad-connectors",
  "openidconnect",
  "rand 0.10.5",
  "reqwest 0.12.28",
@@ -8135,14 +8159,13 @@ checksum = "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64"
 
 [[package]]
 name = "vynil-core"
-version = "0.10.3"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ab4849d412a8517e6cf817aacb56087ee8907472fdef60728f78977df594b5a5"
+checksum = "75b621c65a0e9eb10a28e52984eb037365664f312a3e173fc1b7b340219a14f1"
 dependencies = [
  "base64 0.23.1",
  "chrono",
  "crc32fast",
- "feed-rs",
  "handlebars",
  "handlebars_misc_helpers",
  "hex",

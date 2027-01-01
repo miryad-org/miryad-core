@@ -111,6 +111,10 @@ Must:
   Inspection (2026-12-24) : `InspectionHost` reçoit les rôles liés par le contexte de la CIBLE ouverte. Les liaisons, le nom de contexte passé à
     `resolve_role`/`forward_token` et la résolution de serveur sont ceux de cette cible (lue dans l'`InspectionSlot`), jamais ceux de la session `Config` ;
     les droits restent ceux du sujet. Un rôle non résolu fait rendre à l'appel une erreur fixe qui le nomme, sans la cause ; il n'est jamais omis en silence. Aucun tool appelé, aucun secret dans les erreurs.
+  0.14.0 : quand `session_instructions` rend un texte non vide, il est ajouté au prompt système rendu, après le gabarit de la
+    définition, sous un titre fixe `## Instructions du projet`, masqué par le même `redactor` et borné à 32 Kio (coupe sur une
+    frontière de caractère, marquée). Il n'est pas interprété comme gabarit. Une erreur de l'hôte fait échouer le tour comme
+    pour `context_toolsets`. Le champ `session` de `McpRequest` est l'identifiant de la session.
 
 Must not:
   Ne pas grouper les fragments ni ajouter de fragment de synthèse dans @DynProvider ; ne pas modifier @complete.
@@ -134,7 +138,15 @@ Scenario: une session de configuration persistée gagne l'outil
   When elle est reprise
   Then un segment `Restore` s'ouvre avec `rhai_prod_inspect`
 
+Scenario: les instructions de l'hôte entrent dans le prompt
+  Given un hôte qui rend `Utilise {{tabs}}.` et un secret connu dans ce texte
+  When la session est assemblée
+  Then le prompt système porte le titre et le texte non interprété, le secret masqué ; sans instructions, le prompt est
+    inchangé
+
 Tasks:
+  [x] 0.14.0 instructions de l'hôte dans le prompt ; test d'abord.
+      Validé 2027-01-01 (validator Sonnet PASS).
   [x] 0.13.0 images des outils : un `lymaille::TurnImageCollector` par session assemblée, donné à la `TurnConfig` et au
     `McpEnv` de CHAQUE rôle MCP monté ; après ../mcp_mount.sdd ; test d'abord (Scenario « une image d'outil arrive au modèle »).
   [x] 0.13.0 sous-agent non délégable : raison nommée et retrait de la liste annoncée ; refus d'inspection d'un serveur explicite ; tests d'abord.

@@ -3,6 +3,49 @@
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/). L'API reste
 instable avant `1.0` : un changement de version mineure peut être cassant.
 
+## [0.14.0] — 2027-01-01
+
+Connecteurs fournis par `miryad-connectors` 0.1 : System One, Prometheus, Loki et flux ne passent plus par `vynil-core`.
+
+### Ruptures
+
+- **`QueryClient`** et les connecteurs `prometheus`, `loki`, `feeds` viennent de `miryad-connectors` 0.1 et non plus de
+  `vynil-core`, qui passe en 0.11. Les noms de features `prometheus`, `loki`, `lymaille-feeds` ne changent pas ; en
+  revanche le type reçu par l'hôte change de crate : `RhaiStep::with_prometheus`, `RhaiStep::with_loki`,
+  `UpstreamModules::with_prometheus` et `UpstreamModules::with_loki` prennent un
+  `miryad_connectors::query_client::QueryClient` au lieu du `vynil_core::query_client::QueryClient`. L'identité client
+  globale se pose toujours avant toute requête réelle — `miryad_connectors::set_client_name` est la même fonction que
+  `vynil_core::set_client_name` (ré-export).
+- **`systemone`** : le module devient le ré-export de `miryad_connectors::systemone`. Les chemins
+  `miryad_core::systemone::{SystemOneClient, SystemOneConfig, SystemOneRequest, SystemOneResponse, SystemOneError}`
+  ne changent pas, mais les types sont ceux de `miryad-connectors` ; les modules `systemone::client` et
+  `systemone::error` sont supprimés.
+- **`lymaille`** 0.11.0 (tant qu'il n'est pas publiée, la dépendance porte aussi `path = "../lymaille"` et `path = "../miryad-connectors"`, retiré avant
+  toute publication).
+- **`McpRequest`** (hôte applicatif, `LymailleHost`) gagne le champ `session` — l'identifiant de la session qui assemble ;
+  toute construction littérale du type est à compléter. Les fonctions qui portaient le contexte et le rôle prennent la
+  session entre l'appelant et le contexte : `mcp_access::resolve_role`, `mcp_access::forward_token` et
+  `SeaHostMcpAuth::new` ont un paramètre `session` de plus ; `LymailleHost::resolve_mcp` et `forward_token` reçoivent un
+  `McpRequest` déjà porteur.
+
+### Ajouts
+
+- **Instructions de l'hôte** : `LymailleHost::session_instructions(sujet, contexte)` rend le texte que l'application hôte
+  donne à la session ; il rejoint le prompt système après le gabarit de la définition, sous le titre
+  `## Instructions du projet`, masqué par le redactor de la session et borné à 32 Kio (coupe sur une frontière de
+  caractère, marquée), jamais interprété comme gabarit. Défaut `None` : les hôtes existants compilent sans changement et
+  leur prompt est inchangé. Une panne de l'hôte fait échouer le tour, avec un message fixe.
+- **Session d'un rôle MCP** : chaque requête posée à l'hôte (`resolve_mcp`, `forward_token`) porte l'identifiant de la
+  session qui assemble. La décision est relue à chaque assemblage de tour : un rôle pourvu en cours de session est
+  utilisable au tour suivant, sans rouvrir la session.
+- **Conversations** : `GET /conversations?q=<requête>` restreint la liste aux sessions dont le titre ou un message d'utilisateur ou d'assistant contient la requête — casse ignorée, appliquée avec les autres filtres avant la limite ; 256 caractères au plus, `q` vide ne filtre pas.
+- **Conversations** : `POST /conversations/delete` supprime une sélection (`{ "ids": [..] }`, 500 identifiants au plus) ou par âge (`{ "older_than_days": n }`, `n ≥ 1`) — sous-sessions comprises ; la réponse rend le nombre supprimé et les identifiants des sessions dont un tour est actif, qui ne sont pas supprimées.
+- **Conversations** : `GET /conversations/{id}/history` rend en plus `subagents` — la carte (`{ session, agent }`) de chaque session de sous-agent de la conversation (identifiants `<id>-…` du même sujet), dans l'ordre de création ; liste vide sans sous-agent. L'historique d'une de ces sessions se relit par son propriétaire.
+- **Sous-agents délégués** : un run délégué depuis une conversation dispose de 200 inférences par tour (8 auparavant) et d'une heure — 3600 s (8 minutes auparavant) ; le défaut d'un step de workflow reste inchangé.
+- **Sous-agents délégués** : leur sous-conversation se lit dans le magasin pendant qu'ils travaillent — le runner sauvegarde à chaque étape (`lymaille` 0.11.0) ; le pas de workflow ne change pas.
+- **Agent externe** : un hôte conduit lui-même une conversation (`lymaille` 0.11.0) — `SessionManager::open_external(sujet, contexte, agent)` ouvre une session marquée externe (lue par `SessionState::is_external`, jamais par une étiquette ni un titre), `external_record` y range une transcription masquée par le redactor de la session, `external_pad` rend la définition `rhai_pad` et `external_run_pad` exécute un script Rhai hors tour (`TurnRunner::run_pad` : mêmes toolsets, mêmes droits, mêmes rôles MCP, sans appel au modèle ; une clé de fournisseur que le résolveur refuse n'interrompt pas l'assemblage sur ce seul chemin). Un tour ordinaire (`send`, `send_with_images`, reprise) est refusé sur une session externe à message fixe ; une session non externe est refusée aux fonctions `external_*` comme une session inconnue. `external_record` et `external_run_pad` d'une même session sont sérialisés par le gestionnaire (verrou par session, chargement compris) : un enregistrement demandé pendant un pad attend sa fin, aucune entrée n'est perdue ; chacune tient le permis de session d'un tour ordinaire (porte et `turn_lock`) — la session est vue « en tour » (suppression refusée) et ne peut pas réapparaître après suppression, un permis refusé répond `Conflict("turn active")`. Le `call_id` et le nom d'outil d'une entrée sont masqués par le même `redactor` que les textes. L'assemblage externe ne monte aucune surveillance — aucun pilote, donc ni pompe, ni inbox, ni modules : rien ne pourrait réveiller la session — et une session fermée est refusée aux fonctions `external_*` comme à `send`.
+- **Agent externe — verrous** : la propriété, la marque externe et la fermeture sont contrôlées avant tout verrou, puis l'état est rechargé après le verrou et les permis. La table des verrous ne conserve que des références faibles aux verrous tenus ou attendus. Le signal de perte du bail partagé est transmis à l'assemblage du pad ; un bail perdu pendant un pad n'entraîne aucune sauvegarde.
+
 ## [0.13.0] — 2026-12-30
 
 Session renouvelée sans rechargement, sous-agents visibles, images des outils, préfixes d'embedding.

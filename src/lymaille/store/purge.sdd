@@ -40,6 +40,12 @@ Must:
     requête. Les Memory `user` et `shared`, et celles d'une session conservée, restent. Portable SQLite et PostgreSQL.
   Limites assumées : une Memory de session sans ligne de session (tour interrompu avant la première sauvegarde) n'est pas purgée ; une session
     sauvegardée entre les deux suppressions garde sa ligne mais a perdu sa mémoire.
+  0.14.0, supprimer ses sessions (vanyline `app/sessions#FR-20`) :
+  `pub(crate) async fn delete_sessions(db, subject, ids: &[String]) -> Result<PurgeReport, LymailleError>` supprime, pour les seules sessions de
+  `subject` parmi `ids`, les mêmes lignes que @purge_sessions (état, événements, images, erreurs de script, journal d'écriture, mémoires de niveau
+  `session`), et aussi celles de leurs sessions de sous-agent (identifiants `<id>-…` du même `subject`). Un identifiant inconnu ou d'autrui est
+  ignoré sans erreur. Les agents, toolsets, contextes et mémoires d'un autre niveau ne sont jamais touchés. Les listes d'identifiants passées à la base
+  sont découpées par lots de 500 (limite de paramètres des moteurs).
 
 Must not:
   Démarrer une tâche ou une horloge ; supprimer une session plus récente que le seuil ; purger les agents, toolsets, contextes, les
@@ -49,9 +55,26 @@ Depends on:
   ./audit.rs, ./write_journal.rs, ./mod.rs, @sea_orm, @chrono, `lymaille::MemoryLevel`
 
 Exposes:
-  `purge_sessions`, `PurgeReport`, `DEFAULT_RETENTION`
+  `purge_sessions`, `delete_sessions`, `PurgeReport`, `DEFAULT_RETENTION`
+
+Scenario: supprimer ses sessions
+  Given deux sessions d'Ana dont une a une sous-session, et une session de Bob
+  When `delete_sessions` pour Ana avec la première et celle de Bob
+  Then la première et sa sous-session n'ont plus aucune ligne ; la seconde d'Ana et celle de Bob sont intactes
+
+Scenario: un identifiant voisin n'est pas une sous-session
+  Given les sessions `s-ana-1`, sa sous-session `s-ana-1-run-1` et la session `s-ana-10` d'Ana
+  When `delete_sessions` pour Ana avec `s-ana-1`
+  Then `s-ana-10` est intacte
+
+Scenario: supprimer beaucoup de sessions
+  Given 1200 sessions d'Ana
+  When `delete_sessions` pour Ana avec leurs 1200 identifiants
+  Then aucune ne reste
 
 Tasks:
+  [x] 0.14.0 @delete_sessions ; test d'abord (dont le voisin d'identifiant et le découpage en lots).
+    Validé 2026-12-31 (validator Sonnet PASS, batterie ciblée).
   [ ] 0.11.0 images : la purge efface les images des sessions purgées ; test d'abord.
   [x] Tests d'abord (SQLite mémoire), puis ./purge.rs.
   [x] Issue #81 lot 3 — la purge couvre le journal d'événements (./events.sdd, DSD `DEC-31`) : `PurgeReport` gagne `session_events: u64` ; `purge_sessions` appelle `SeaEventLog::purge_before(cutoff)` avec le **même** seuil que les autres traces (chaque suppression dans sa

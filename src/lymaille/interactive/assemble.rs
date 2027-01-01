@@ -408,6 +408,23 @@ impl AssembledSession {
             .map_err(from_session)
     }
 
+    /// Le script Rhai `script` du pad hors tour (`./external.sdd`) : exécuté par
+    /// `TurnRunner::run_pad` exactement comme dans un tour — mêmes toolsets, mêmes droits, mêmes
+    /// rôles MCP, annulation `cancel` de l'appelant fusionnée à la racine de la session — sans
+    /// aucun appel au modèle et sans ajouter de message à l'historique. Rend le texte que le
+    /// script a produit et dit s'il a échoué ; l'état est sauvegardé après le script.
+    ///
+    /// # Errors
+    ///
+    /// `LymailleError::Store` sur panne du store de session, `LymailleError::Run` sinon.
+    pub(crate) async fn run_pad(
+        &mut self,
+        script: &str,
+        cancel: &CancelHandle,
+    ) -> Result<(String, bool), LymailleError> {
+        self.runner.run_pad(script, cancel).await.map_err(from_session)
+    }
+
     /// L'anse d'annulation racine de la session.
     #[must_use]
     pub const fn cancel(&self) -> &CancelHandle {
@@ -643,13 +660,20 @@ pub async fn assemble_session(
 
 /// L'origine d'un tour (`./assemble.sdd`, amendement du 2026-12-07 (g), DSD `DEC-5` (e)) :
 /// privée à ce fichier — la seule différence de politique est le retrait d'un rôle `forward`
-/// sans jeton en tour automatique.
+/// sans jeton en tour automatique. L'origine externe (`./external.sdd`) n'a aucune politique de
+/// rôle propre (`is_automatic` faux comme `Human`) ; ses deux différences sont la clé non résolue
+/// tolérée à l'étape 3 ([`TurnOrigin::tolere_cle_absente`]) et l'absence de surveillance
+/// (`TurnOrigin::is_external`, Must 0.14.0).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TurnOrigin {
     /// `assemble_session` : l'appelant fournit (ou non) le jeton interactif.
     Human,
     /// `assemble_auto_session` : tour déclenché sans jeton interactif.
     Automatic,
+    /// `assemble_external` (`./external.sdd`) : pad hors tour d'un agent externe — même
+    /// politique de rôles que `Human`, mais une référence de clé refusée n'interrompt pas
+    /// l'assemblage.
+    External,
 }
 
 impl TurnOrigin {
@@ -657,6 +681,24 @@ impl TurnOrigin {
     #[must_use]
     const fn is_automatic(self) -> bool {
         matches!(self, Self::Automatic)
+    }
+
+    /// La clé du fournisseur est-elle non résolue tolérée (`./external.sdd`) ? Sur ce seul
+    /// chemin, une référence de clé que le résolveur refuse n'interrompt pas l'assemblage :
+    /// `api_key` absente, masquage sur le jeton seul.
+    #[must_use]
+    const fn tolere_cle_absente(self) -> bool {
+        matches!(self, Self::External)
+    }
+
+    /// L'assemblage est-il celui d'un agent externe (`./external.sdd`) ? Must 0.14.0 : sur ce
+    /// chemin aucune surveillance n'est montée — aucun pilote de délégation, donc ni pompe, ni
+    /// inbox, ni modules `delegate`/`todo`/`watch` : rien ne pourrait réveiller la session.
+    // La seule consommation est le saut de `session_delegation`, lui-même derrière `workflow`.
+    #[cfg(feature = "workflow")]
+    #[must_use]
+    const fn is_external(self) -> bool {
+        matches!(self, Self::External)
     }
 }
 
@@ -716,6 +758,38 @@ pub(crate) async fn assemble_turn(
     assemble_with(deps, caller, kind, agent_id, session, token, lease, &[], origin).await
 }
 
+/// Assemblage du chemin externe (`./external.sdd`, `SessionManager::external_run_pad`) : même
+/// configuration qu'un tour ordinaire (origine humaine, jeton fourni par l'appelant), avec le
+/// signal de perte du bail partagé transmis au runner. Une référence de clé que le résolveur
+/// refuse n'interrompt pas l'assemblage : `api_key` absente, masquage sur le jeton seul.
+///
+/// # Errors
+///
+/// Les mêmes que [`assemble_session`], moins le refus de clé non résolue (tolérée sur ce chemin).
+pub(crate) async fn assemble_external(
+    deps: &AssembleDeps,
+    caller: &CallerPrincipal,
+    kind: SessionKind,
+    agent_id: &str,
+    session: &SessionId,
+    token: Option<Zeroizing<String>>,
+    lease: Option<CancelHandle>,
+) -> Result<AssembledSession, LymailleError> {
+    assemble_with(
+        deps,
+        caller,
+        kind,
+        agent_id,
+        session,
+        token,
+        lease,
+        &[],
+        TurnOrigin::External,
+    )
+    .await
+    .map_err(|error| error.source)
+}
+
 /// Stratégie de compaction d'une session (`./assemble.sdd`, amendement du 2026-12-03 (b)) : le
 /// résumé passe par le fournisseur de la session, avec le profil de la session ; le rejeu du
 /// raisonnement suit ce même profil.
@@ -759,7 +833,9 @@ async fn assemble_with(
     // d'inférence — la référence d'auth n'est résolue qu'ici, à la construction du client
     // (`DEC-16`). Étape 3 (`DEC-32`) : la définition ne porte plus de modules, plus de
     // `check_grants` sur elle — le droit se lit sur les dépendances des toolsets (étape 4 bis).
-    let resolved = resolve_inference(deps, caller, agent_id).await?;
+    // Origine externe (`./external.sdd`) : une référence de clé refusée n'interrompt pas
+    // l'assemblage (`tolere_cle_absente`).
+    let resolved = resolve_inference_cle(deps, caller, agent_id, origin.tolere_cle_absente()).await?;
     // Étape 4 : toolsets actifs du contexte lié (immuable, porté par l'état persisté — `DEC-28`),
     // complétés par les ajouts de l'hôte pour l'appelant (issue #116, DSD `DEC-36`), restreints
     // pour un sous-agent par `select_toolsets` ; les noms ignorés de la restriction et les noms
@@ -774,9 +850,16 @@ async fn assemble_with(
     // la session — créé au premier tour, retrouvé ensuite (`delegation.get`). Sans table
     // (`deps.delegation` = `None`), session `Config` ou sous-agent : rien, le comportement reste
     // celui de l'avant-lot. Les avis du pilote rejoignent ceux de l'assemblage.
+    // Origine externe (`./external.sdd`, Must 0.14.0) : aucune surveillance n'est montée — aucun
+    // pilote, donc ni pompe, ni inbox, ni modules `delegate`/`todo`/`watch`
+    // (`modules_delegation` rend vide sans pilote) : rien ne pourrait réveiller la session.
     #[cfg(feature = "workflow")]
     let (delegation_entry, delegation_notices, delegation_cibles, delegation_candidats) =
-        session_delegation(deps, caller, kind, session, &resolved, &scope).await?;
+        if origin.is_external() {
+            (None, Vec::new(), BTreeMap::new(), Vec::new())
+        } else {
+            session_delegation(deps, caller, kind, session, &resolved, &scope).await?
+        };
     // Lot 9, run G-b (case G3, `Must` (c)) et run W (case W2, `Must` (c2)) : les modules
     // `delegate`, `todo` et `watch` entrent dans le registre brut avant `assemble(...)`, leurs
     // noms rejoignent la garde `taken` avant tout montage MCP. Sans pilote, aucun module — le
@@ -913,8 +996,18 @@ async fn assemble_with(
     // Garde : l'outil passe toujours par `skill_tool_de_session`, seul porteur du redactor de session
     // (clé du provider, jeton) ; le test `le_skill_masque_la_cle_du_provider` n'observe que ce chemin.
     // Amendement du 2026-12-03 (a) : prompt rendu puis masqué, avant que `skills` ne parte dans l'outil.
-    let prompt = prompt_de_session(&resolved, &scope, &skills, state.created_at(), token.as_ref())
-        .map_err(|error| au_pas(AssembleStep::AgentUnavailable, error))?;
+    // 0.14.0 (`./assemble.sdd`) : les instructions que l'hôte donne au projet rejoignent ce prompt ;
+    // une panne de l'hôte fait échouer le tour, comme `context_toolsets`.
+    let instructions = instructions_hote(deps, caller, &scope).await?;
+    let prompt = prompt_de_session(
+        &resolved,
+        &scope,
+        &skills,
+        state.created_at(),
+        token.as_ref(),
+        instructions.as_deref(),
+    )
+    .map_err(|error| au_pas(AssembleStep::AgentUnavailable, error))?;
     let skill_tool = skill_tool_de_session(deps, skills, &resolved, &state, &limits, token.as_ref())?;
     // Tâche du 2026-12-24 (`assemble.sdd`) : l'outil `rhai_prod_inspect` de la session `Config` est
     // construit ici — tant que `resolved` est intact (`resolved.client` et `resolved.profile` ne
@@ -930,6 +1023,7 @@ async fn assemble_with(
             token.as_ref(),
             capabilities,
             &inspection_slot,
+            session,
         )?)
     } else {
         None
@@ -1020,16 +1114,31 @@ struct Resolved {
     client: Arc<dyn DynInference>,
 }
 
+/// Enveloppe à trois arguments de [`resolve_inference_cle`] — **test seulement** : le chemin de
+/// production passe par [`resolve_inference_cle`] (l'origine porte la tolérance), les tests
+/// d'`./assemble.rs` appellent la forme sans tolérance.
+#[cfg(test)]
+async fn resolve_inference(
+    deps: &AssembleDeps,
+    caller: &CallerPrincipal,
+    agent_id: &str,
+) -> Result<Resolved, AssembleError> {
+    resolve_inference_cle(deps, caller, agent_id, false).await
+}
+
 /// Stores liés au sujet de l'appelant (routage `owner_id` de `../store/toolset.rs` — un contexte,
 /// un toolset ou une ligne d'autrui est introuvable par construction), définition relue, puis
 /// profil et provider ; la référence d'auth n'est résolue qu'ici, à la construction du client
 /// (`DEC-16`). Étape 3 (`DEC-32`) : la définition ne porte plus de modules — aucun `check_grants`
 /// ici, le droit se contrôle sur les dépendances des toolsets à l'étape 4 bis de
-/// `assemble_with`.
-async fn resolve_inference(
+/// `assemble_with`. `tolere_cle` vrai ⇒ une référence de clé que le résolveur refuse rend
+/// `api_key` **absente** au lieu d'échouer l'assemblage (chemin externe, `./external.sdd`) ;
+/// faux ⇒ l'erreur remonte taguée `ProviderUnavailable`, comme avant.
+async fn resolve_inference_cle(
     deps: &AssembleDeps,
     caller: &CallerPrincipal,
     agent_id: &str,
+    tolere_cle: bool,
 ) -> Result<Resolved, AssembleError> {
     let stores = match &deps.host {
         Some(host) => {
@@ -1115,14 +1224,20 @@ async fn resolve_inference(
         })?;
     // La référence d'auth du provider est résolue **sous le sujet de l'appelant**
     // (`resolve_for`, tâche 2026-12-24, `../secret.sdd`) : une clé par utilisateur est rendue
-    // pour le propriétaire de la session, jamais pour un sujet absent.
+    // pour le propriétaire de la session, jamais pour un sujet absent. Origine externe
+    // (`./external.sdd`) : une référence refusée n'interrompt pas l'assemblage — `api_key`
+    // absente, masquage sur le jeton seul ; trace à message fixe, jamais le contenu.
     let api_key: Option<Zeroizing<String>> = match provider.auth() {
-        Some(reference) => Some(
-            deps.secrets
-                .resolve_for(reference, &caller.subject)
-                .await
-                .map_err(|error| au_pas(AssembleStep::ProviderUnavailable, error))?,
-        ),
+        Some(reference) => match deps.secrets.resolve_for(reference, &caller.subject).await {
+            Ok(key) => Some(key),
+            Err(_) if tolere_cle => {
+                tracing::warn!("lymaille assemble: provider key unresolved on the external path");
+                None
+            }
+            Err(error) => {
+                return Err(au_pas(AssembleStep::ProviderUnavailable, error));
+            }
+        },
         None => None,
     };
     let client = deps.inference.make(
@@ -1136,6 +1251,30 @@ async fn resolve_inference(
         api_key,
         client,
     })
+}
+
+/// Le `Redactor` de la session du chemin externe (`./external.sdd`, consommé par
+/// `SessionManager::external_record`) : la clé du provider du profil de l'agent `agent_id`,
+/// résolue sous le sujet de l'appelant par la chaîne definition → profil → provider →
+/// `resolve_for` de [`resolve_inference_cle`] (étapes 1 à 3), posée sur le `Redactor` — pas de
+/// jeton sur ce chemin. Une référence de clé refusée n'interrompt pas (`tolere_cle` vrai) :
+/// `api_key` absente, masquage sur rien. Le client d'inférence construit par
+/// [`resolve_inference_cle`] est jeté : seule la clé sert ici.
+///
+/// # Errors
+///
+/// Les erreurs de la chaîne definition → profil → provider ([`AssembleStep::AgentUnavailable`],
+/// [`AssembleStep::ProfileMissing`], [`AssembleStep::ProviderUnavailable`]) — jamais la clé
+/// refusée.
+pub(crate) async fn redactor_externe(
+    deps: &AssembleDeps,
+    caller: &CallerPrincipal,
+    agent_id: &str,
+) -> Result<::lymaille::Redactor, LymailleError> {
+    let resolved = resolve_inference_cle(deps, caller, agent_id, true)
+        .await
+        .map_err(|error| error.source)?;
+    Ok(configured_redactor(resolved.api_key.as_ref(), None))
 }
 
 /// Étape 4 : le périmètre de la session — toolsets actifs (sélection du contexte), contexte
@@ -1172,6 +1311,12 @@ fn empty_context() -> Result<ToolsetContext, LymailleError> {
 /// Message fixe d'une panne de l'hôte sur `context_toolsets` (issue #116) : [`HostError`] ne porte
 /// aucun contenu, la crate rend sa propre phrase — jamais le nom du contexte ni l'appelant.
 const HOST_TOOLSETS_FAILED: &str = "host context toolsets failed";
+
+/// Message fixe d'une panne de l'hôte sur `session_instructions` (0.14.0, `./assemble.sdd`) :
+/// [`HostError`](crate::lymaille::host::HostError) ne porte aucun contenu, la crate rend sa propre
+/// phrase — jamais le sujet, le contexte ni un texte venu de l'hôte. Comme
+/// [`HOST_TOOLSETS_FAILED`], elle fait échouer le tour.
+const HOST_INSTRUCTIONS_FAILED: &str = "host session instructions failed";
 
 /// Message fixe d'une panne de l'hôte sur la délégation (amendement 0.11.0, `./assemble.sdd`) :
 /// [`HostError`] ne porte aucun contenu, la crate rend sa propre phrase — jamais le nom du
@@ -1417,6 +1562,9 @@ async fn mount_mcp_roles(
         secrets: &deps.secrets,
         host: deps.host.as_ref(),
         mcp: deps.mcp.as_ref(),
+        // 0.14.0 (`../host.sdd`) : chaque `McpRequest` posée à l'hôte porte la session qui
+        // assemble — un rôle pourvu en cours de session est utilisable au tour suivant.
+        session: session.as_str(),
     };
     let mcp_redactor = Arc::new(configured_redactor(resolved.api_key.as_ref(), token));
     for role in scope.required.iter().chain(scope.optional.iter()) {
@@ -1804,6 +1952,9 @@ struct InspectionHostSession {
     mcp: Arc<dyn McpConnectorFactory>,
     slot: Arc<InspectionSlot>,
     contexts: SeaContextStore,
+    /// Identifiant de la session `Config` qui inspecte (0.14.0, `../host.sdd`) : il identifie
+    /// chaque `McpRequest` posée à l'hôte pour la cible, jamais une trace.
+    session: String,
 }
 
 impl InspectionHostSession {
@@ -1822,6 +1973,7 @@ impl InspectionHostSession {
             self.host.as_deref(),
             &self.db,
             &self.caller,
+            &self.session,
             context,
             role,
             Some(server),
@@ -1856,6 +2008,7 @@ impl InspectionHostSession {
                     Arc::clone(host),
                     Identity::new(self.db.clone()),
                     self.caller.subject.clone(),
+                    self.session.clone(),
                     context.to_owned(),
                     role.to_owned(),
                 ));
@@ -1871,7 +2024,15 @@ impl InspectionHostSession {
                 // Pas de jeton interactif pour l'inspection : un `forward` rely sur le jeton de
                 // l'hôte, les autres modes ne consultent aucun fournisseur.
                 let token = if forward {
-                    forward_token(self.host.as_deref(), &self.caller, context, role, None).await
+                    forward_token(
+                        self.host.as_deref(),
+                        &self.caller,
+                        &self.session,
+                        context,
+                        role,
+                        None,
+                    )
+                    .await
                 } else {
                     None
                 };
@@ -2044,6 +2205,7 @@ fn outil_inspection_de_session(
     token: Option<&Zeroizing<String>>,
     capabilities: Capabilities,
     inspection_slot: &Arc<InspectionSlot>,
+    session: &SessionId,
 ) -> Result<Arc<dyn NativeTool>, AssembleError> {
     let base = ScratchpadEngine::builder(ScratchpadLimits::new(), Presentation::new())
         .build()
@@ -2062,6 +2224,7 @@ fn outil_inspection_de_session(
         mcp: Arc::clone(&deps.mcp),
         slot: Arc::clone(inspection_slot),
         contexts: resolved.stores.contexts(),
+        session: session.as_str().to_owned(),
     };
     let inspection: Arc<dyn NativeTool> = Arc::new(InspectTool::new(
         ConfigStores::new(
@@ -2093,12 +2256,16 @@ fn resolve_context(scope: &Scope) -> Result<ResolvedContext, LymailleError> {
 
 /// Prompt système de la session (amendement du 2026-12-03, point (a)) : la métadonnée est celle de l'outil `skill`
 /// (`session_meta`, sur le début de session connu), le contexte celui de la portée, puis le rendu est masqué.
+/// `instructions` : les instructions de projet que l'hôte a rendues pour ce tour (0.14.0,
+/// [`LymailleHost::session_instructions`](crate::lymaille::host::LymailleHost::session_instructions),
+/// `../host.sdd`) — `None` laisse le prompt au gabarit seul.
 fn prompt_de_session(
     resolved: &Resolved,
     scope: &Scope,
     skills: &SessionSkills,
     started_at: Timestamp,
     token: Option<&Zeroizing<String>>,
+    instructions: Option<&str>,
 ) -> Result<String, LymailleError> {
     let context = resolve_context(scope)?;
     let meta = skills.session_meta(resolved.definition.id(), started_at)?;
@@ -2108,22 +2275,93 @@ fn prompt_de_session(
         &context,
         &meta,
         &configured_redactor(resolved.api_key.as_ref(), token),
+        instructions,
     )
+}
+
+/// Titre fixe sous lequel les instructions de l'hôte rejoignent le prompt système (0.14.0,
+/// `./assemble.sdd`) : jamais interprété comme gabarit, jamais traduit.
+const TITRE_INSTRUCTIONS_HOTE: &str = "## Instructions du projet";
+
+/// Plafond, en **octets**, des instructions de l'hôte (`Must` 0.14.0) : au-delà, le texte est coupé
+/// sur une frontière de caractère et la coupe est marquée ([`INSTRUCTIONS_COUPES`]).
+const INSTRUCTIONS_MAX_OCTETS: usize = 32 * 1024;
+
+/// Marque posée après des instructions de l'hôte tronquées — jamais sur un texte complet.
+const INSTRUCTIONS_COUPES: &str = " [... truncated]";
+
+/// Borne les instructions de l'hôte à [`INSTRUCTIONS_MAX_OCTETS`] octets : coupe sur une frontière
+/// de caractère (jamais au milieu d'un caractère multioctet), marque de coupe ajoutée. Un texte
+/// déjà dans le plafond repart tel quel.
+fn borner_instructions(texte: &str) -> String {
+    if texte.len() <= INSTRUCTIONS_MAX_OCTETS {
+        return texte.to_owned();
+    }
+    // Le marqueur tient dans le plafond : la soustraction ne sature jamais (32 Kio ≫ la marque).
+    let budget = INSTRUCTIONS_MAX_OCTETS.saturating_sub(INSTRUCTIONS_COUPES.len());
+    // Marche arrière jusqu'à une frontière de caractère : `budget` peut tomber au milieu d'un
+    // caractère multioctet. L'index 0 est toujours une frontière, la boucle termine.
+    let mut fin = budget;
+    while !texte.is_char_boundary(fin) {
+        fin = fin.saturating_sub(1);
+    }
+    format!("{}{INSTRUCTIONS_COUPES}", texte.get(..fin).unwrap_or_default())
+}
+
+/// Instructions de projet que l'hôte donne à la session (0.14.0, `./assemble.sdd`) : `deps.host`
+/// présent → [`LymailleHost::session_instructions`](crate::lymaille::host::LymailleHost::session_instructions)
+/// pour le sujet de l'appelant et le nom du contexte lié ; hôte absent → `None`. Un texte vide ou
+/// blanc vaut aucune instruction — le prompt reste celui du gabarit.
+///
+/// # Errors
+///
+/// [`LymailleError::Store`] (message fixe [`HOST_INSTRUCTIONS_FAILED`]) sur une panne de l'hôte —
+/// comme [`HOST_TOOLSETS_FAILED`], le tour échoue : jamais un échec ouvert ni un silence, et jamais
+/// le texte de l'hôte.
+async fn instructions_hote(
+    deps: &AssembleDeps,
+    caller: &CallerPrincipal,
+    scope: &Scope,
+) -> Result<Option<String>, LymailleError> {
+    let Some(host) = deps.host.as_ref() else {
+        return Ok(None);
+    };
+    match host
+        .session_instructions(&caller.subject, &scope.context_name)
+        .await
+    {
+        Ok(Some(texte)) if !texte.trim().is_empty() => Ok(Some(texte)),
+        Ok(_) => Ok(None),
+        Err(_panne) => Err(LymailleError::Store(HOST_INSTRUCTIONS_FAILED.to_owned())),
+    }
 }
 
 /// Prompt système d'une session (amendement du 2026-12-03, point (a)) : le gabarit de la définition rendu avec le
 /// contexte résolu et la métadonnée de session, puis masqué par le redactor de la session. Un échec du rendu donne le
 /// texte fixe `system prompt template invalid` ; le message de `lymaille` (qui peut citer des lignes du gabarit) ne part
 /// qu'en trace serveur, avec l'identifiant de l'agent.
+///
+/// `instructions` (0.14.0, `./assemble.sdd`) : le texte que l'hôte donne au projet, ajouté **après**
+/// le gabarit sous [`TITRE_INSTRUCTIONS_HOTE`], masqué par le même `redactor` et borné à
+/// [`INSTRUCTIONS_MAX_OCTETS`]. Il n'est jamais passé au rendu de gabarit : `{{…}}` qu'il contient
+/// partent tels quels.
 fn prompt_systeme(
     agent_id: &str,
     gabarit: &str,
     context: &ResolvedContext,
     meta: &::lymaille::SessionMeta,
     redactor: &::lymaille::Redactor,
+    instructions: Option<&str>,
 ) -> Result<String, LymailleError> {
     match ::lymaille::render_prompt(gabarit, context, meta) {
-        Ok(rendu) => Ok(redactor.redact(&rendu)),
+        Ok(rendu) => Ok(match instructions {
+            Some(texte) => format!(
+                "{}\n\n{TITRE_INSTRUCTIONS_HOTE}\n{}",
+                redactor.redact(&rendu),
+                borner_instructions(&redactor.redact(texte))
+            ),
+            None => redactor.redact(&rendu),
+        }),
         Err(error) => {
             tracing::warn!(agent = agent_id, error = %error, "system prompt template invalid");
             Err(LymailleError::InvalidDefinition(

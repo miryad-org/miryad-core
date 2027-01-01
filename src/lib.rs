@@ -108,10 +108,10 @@
 //! | `db` *(default)* | Entités `MiryadResource`, comptes locaux, RBAC, migrations internes, tokens API ; active `sea-orm` | `sea-orm`, `sea-orm-migration` |
 //! | `mcp` | Serveur MCP JSON-RPC sur `/mcp` (implique `db`) | `vynil-core` (Handlebars) |
 //! | `workflow` | Moteur de workflow DAG sur Restate (implique `db`) — **aucune** route sur le `axum::Router` de l'app (services liés par l'app elle-même, `Endpoint::builder()` ; voir `dsd/miryad-core/workflow.md`) | `restate-sdk`, `uuid`, `tokio`, `vynil-core` (`rhai`) |
-//! | `prometheus` | Lecture Prometheus : avec `workflow`, `RhaiStep::with_prometheus` ; avec `lymaille`, `UpstreamModules::with_prometheus` et scripts de `ScriptRunner` | `vynil-core` |
-//! | `loki` | Lecture Loki, mêmes branchements (`with_loki`) | `vynil-core` |
+//! | `prometheus` | Lecture Prometheus : avec `workflow`, `RhaiStep::with_prometheus` ; avec `lymaille`, `UpstreamModules::with_prometheus` et scripts de `ScriptRunner` | `miryad-connectors` |
+//! | `loki` | Lecture Loki, mêmes branchements (`with_loki`) | `miryad-connectors` |
 //! | `diag` | Lecture de l'API de diagnostic des instances vynil, mêmes branchements (`with_diag`) ; le client porte une identité unique pour l'application | `vynil-core`, `kube`, `k8s-openapi` |
-//! | `systemone` | Client HTTP vers l'API System One (`POST /v1/systemone`) — **aucune** route, aucun état | aucune (`reqwest` déjà présent) |
+//! | `systemone` | Client HTTP vers l'API System One (`POST /v1/systemone`), ré-export de `miryad_connectors::systemone` — **aucune** route, aucun état | `miryad-connectors` |
 //! | `matrix` | Client Matrix de bot sur `matrix-sdk` 0.18 (E2EE, store `SeaORM`), hors défaut ; implique `db` | `matrix-sdk`, `matrix-sdk-crypto`, `matrix-sdk-store-encryption`, `zeroize`, `tokio` |
 //! | `lymaille` | Hôte de la bibliothèque `lymaille` : stores `SeaORM` de ses objets, module des ressources, kind `subagent` avec `workflow` ; implique `db` | `lymaille`, `rhai`, `rustls`, `zeroize`, `tokio`, `vynil-core` |
 //! | `dashboards` | Backend de tableaux de bord : registre de widgets, définitions déclaratives, résolution et export TypeScript — **aucun** rendu, aucune route (à l'hôte) ; service de widget scripté avec `lymaille` ; hors défaut, implique `db` | `jsonschema`, `ts-rs` |
@@ -157,8 +157,11 @@
     )
 )]
 
-// `prometheus`, `loki` et `diag` demandées seules ne font que relayer `vynil-core` à l'hôte (DSD `lymaille` `DEC-38`).
-#[cfg(any(feature = "prometheus", feature = "loki", feature = "diag"))]
+// `prometheus` et `loki` demandées seules ne font que relayer `miryad-connectors` à l'hôte ;
+// `diag` seule relaye `vynil-core` (DSD `lymaille` `DEC-38`, connecteurs depuis 0.14.0).
+#[cfg(any(feature = "prometheus", feature = "loki"))]
+use miryad_connectors as _;
+#[cfg(feature = "diag")]
 use vynil_core as _;
 
 /// Authentification OIDC, cookies de session, tokens API et extracteurs axum.
@@ -211,7 +214,8 @@ pub mod resource;
 pub mod rest;
 
 /// Client HTTP vers l'API System One (feature `systemone`, désactivée par défaut) : `POST
-/// /v1/systemone`, aucune route montée, aucun état hors le pool `reqwest`.
+/// /v1/systemone`, aucune route montée, aucun état hors le pool `reqwest` ; ré-export de
+/// `miryad_connectors::systemone` depuis 0.14.0.
 #[cfg(feature = "systemone")]
 pub mod systemone;
 

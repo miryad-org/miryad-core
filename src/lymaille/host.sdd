@@ -34,7 +34,7 @@ Must:
       sont l'affaire exclusive de l'hôte ; `McpGrant::expires_at` ne s'y applique pas.
   `pub struct ScriptGrants { pub toolsets: Vec<String>, pub modules: Vec<String> }` (amendement du 2026-11-13) : les noms de toolsets (version active) et de modules d'hôte accordés à un script ; `Clone`, `Debug`,
     `Default`, `PartialEq`, `Eq`. Même forme que la colonne `script_grants` (objet à exactement les deux clés `toolsets` et `modules`).
-  `pub struct McpRequest<'a> { pub context: &'a str, pub role: &'a str }` — l'identifiant du contexte de la session et le rôle MCP demandé par un
+  `pub struct McpRequest<'a> { pub context: &'a str, pub role: &'a str, pub session: &'a str }` (0.14.0 : `session`) — l'identifiant du contexte de la session et le rôle MCP demandé par un
     toolset accordé. `Clone`, `Copy`, `Debug`.
   `pub enum McpDecision { Unprovided, Denied, Granted(McpGrant) }` — `Unprovided` : l'hôte ne pourvoit pas ce rôle (repli sur la liaison classique de
     `mcp_servers`) ; `Denied` : refus d'autorité, **sans repli** ; `Granted` : serveur et jeton à employer.
@@ -49,6 +49,12 @@ Must:
       est le nom d'un contexte **stocké** (`G_…` ou privé, jamais `H_…`) ; les noms rendus sont ajoutés à sa liste de toolsets pour cet appelant.
   **Amendement #146 (2026-12-21, arbitré)** : une sixième méthode, `async fn shared_memory_reference(&self, context: &str, caller: &CallerPrincipal) -> Result<Option<String>, HostError>` — défaut `Ok(None)`. `context` est le nom du contexte lié à la session (vide sans contexte) ;
     la valeur rendue est la **référence** du niveau partagé des `Memory` pour cet appelant (chez l'application hôte : l'identifiant du projet du contexte). Le niveau reste **par utilisateur** : la portée du store est (`subject`, `shared`, référence) (../store/memory.sdd), jamais partagée entre deux sujets — `lymaille` n'a aucune notion de projet partagé, la référence n'est qu'une clé de portée. `None` ou une chaîne vide/blanche = aucun niveau partagé monté pour cette session.
+  0.14.0, instructions de l'hôte (vanyline `app/sessions#FR-16`) : `LymailleHost::session_instructions(subject, context)` rend
+    un `Option<String>` ; défaut `None` (les hôtes existants compilent sans changement).
+  0.14.0, session d'un rôle MCP (vanyline `app/sessions#FR-22`) : `McpRequest` porte en plus `session: &str`, l'identifiant de
+    la session qui assemble (pour un sous-agent, celui de sa sous-session, préfixé `<conversation>-` ; les scripts envoient
+    `lymaille-script`, commun à tous les sujets : un hôte ne l'indexe jamais sans le sujet). Rupture de structure publique assumée (version mineure, CHANGELOG). `resolve_mcp` est rappelé à
+    chaque assemblage de tour : un rôle pourvu en cours de session est utilisable au tour suivant, sans la rouvrir.
 
 Must not:
   Mettre en cache, persister ou tracer le jeton ou l'URL d'un `McpGrant`, ni le jeton rendu par `forward_token` ; faire porter à `HostError` un texte venu de l'hôte ; passer une connexion
@@ -65,7 +71,14 @@ Depends on:
 Exposes:
   `LymailleHost`, `McpRequest`, `McpDecision`, `McpGrant`, `ScriptGrants`, `HostError`, `SharedHost`
 
+Scenario: l'hôte sait quelle session demande un rôle
+  Given un hôte qui enregistre les requêtes et refuse au premier tour puis pourvoit
+  When la session joue deux tours
+  Then les requêtes portent l'identifiant de la session et le rôle est utilisable au second tour sans rouvrir la session
+
 Tasks:
+  [x] 0.14.0 `session_instructions` et `McpRequest.session` ; tests d'abord.
+      Validé 2027-01-01 (validator Sonnet PASS).
   [ ] 0.11.0 : `delegation_subagents` et `delegation_targets` ; tests des défauts d'abord.
   [x] Amendement 2026-12-26 : test d'abord (défaut `false`, hôte qui accorde), puis la méthode.
       Validé 2026-12-27 : validator Sonnet (deux passes, dernier écart `refresh` corrigé), CI et E2E réel verts sur feat/0.10.0.

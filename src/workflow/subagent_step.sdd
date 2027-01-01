@@ -114,12 +114,20 @@ Must:
       sous-agent ne pouvait faire qu'un appel d'outil, la soumission ; `run_batch` de `lymaille` 0.5.2 termine le tour dès que le collecteur est
       conclu, sans requête de clôture : le `Scenario` « un rejeu reprend la session sauvegardée » (une seule requête) reste vrai. La documentation de
       la constante est réécrite en conséquence ; `/Cargo.toml` passe à `lymaille = "0.5.2"` (version minimale, `Cargo.lock` mis à jour).
+    (f) **amendement du 2026-12-31** : le budget d'itérations d'un tour passe à 200, le défaut d'une session `lymaille` — à 8, un sous-agent
+      qui lit, exécute puis rend compte échouait en plein travail (constaté sur vanyline : deux runs de validation arrêtés à la huitième
+      réponse). `max_turns` reste `DEFAULT_BATCH_MAX_TURNS` ; la durée d'un run reste bornée par `max_secs`.
+    (g) **amendement du 2026-12-31** : un run DÉLÉGUÉ depuis une conversation (@run_delegated) a `max_secs = 3600`, le plafond par défaut des
+      sous-agents de workflow, au lieu de `DEFAULT_MAX_SECS` (480) : une validation complète d'un dépôt ne tient pas en 8 minutes. Le défaut
+      d'un step de workflow reste 480.
   **Amendement 2026-12-13 (issue #116, DSD `lymaille#DEC-36`)** : la liste d'un contexte stocké (contexte `SUBAGENT_CONTEXT_TYPE` du step, ou
     contexte stocké d'un run délégué) est complétée par `LymailleHost::context_toolsets` pour le **sujet du run**, par la fonction de
     ../lymaille/interactive/assemble.sdd et avec les mêmes règles (nom ajouté introuvable ignoré avec avis, droits inchangés). Un run délégué reçoit
     `ContextSource::Given(Option<ToolsetContext>)` : `None` (session parente sans contexte lié) ne consulte jamais l'hôte.
 
   **Issue #147** : @DynInference expose @stream_dyn, qui délègue à @InferenceProvider::stream du provider sous-jacent ; @DynProvider implémente @InferenceProvider::stream par cet adaptateur. Les fragments sont transmis séparément, dans l'ordre d'émission, et la réponse ou l'erreur du provider est retournée sans transformation. @complete reste inchangé.
+  0.14.0 : le runner d'un sous-agent **délégué** depuis une conversation est configuré avec `TurnConfig::with_step_save`
+    (`lymaille` 0.11.0), pour que sa sous-conversation soit lisible pendant qu'il travaille. Le step de workflow ne change pas.
 
 Must not:
   Ne pas grouper les fragments ni ajouter de fragment de synthèse dans @DynProvider ; ne pas modifier @complete.
@@ -156,7 +164,22 @@ Scenario: un sous-agent délégué omet le toolset qu'il ne peut pas monter
   And le pas de workflow (`run`) sur le même contexte reste un échec non retryable « unknown module »
   And un module réservé aux administrateurs demandé par un non-admin reste un refus, jamais une omission
 
+Scenario: un sous-agent enchaîne plus de huit appels d'outils
+  Given un fournisseur scripté qui appelle `rhai_pad` douze fois avant de soumettre son résultat
+  When le step s'exécute
+  Then le run conclut `Valid` après treize requêtes
+
+Scenario: la sous-conversation se lit pendant le tour
+  Given un sous-agent délégué qui a exécuté un premier appel d'outil et travaille encore
+  When l'historique de sa session est relu dans le magasin
+  Then il porte la tâche et cet appel avec son résultat
+
 Tasks:
+  [x] 0.14.0 sauvegarde à chaque étape des sous-agents délégués ; test d'abord.
+      Validé 2027-01-01 (validator Sonnet PASS).
+  [x] Amendements (f) et (g) : budget d'itérations d'un tour à 200, durée d'un run délégué à 3600 s ; test d'abord. Publication avec la prochaine version (décision du 2026-12-31 :
+    pas de cycle de publication pour ce seul changement).
+    Validé 2026-12-31 (validator Sonnet PASS, batterie ciblée).
   [x] 0.13.0 images des outils dans un pas d'agent : un `TurnImageCollector` donné au `McpEnv` et à la `TurnConfig` du pas,
     sans port d'images ; le résultat dit alors que les images ne sont pas visibles ; test d'abord.
   [x] 0.11.1 omission des toolsets à dépendance absente sous `run_delegated` seulement (amende `DEC-32` pour le run délégué : un humain lit l'avis, comme en interactif ; le batch des workflows ne change pas) ; test d'abord. Validé 2026-12-28 : validator Sonnet.

@@ -355,6 +355,9 @@ impl ScriptRunner {
             secrets: &self.deps.secrets,
             host: self.deps.host.as_ref(),
             mcp: self.deps.mcp.as_ref(),
+            // 0.14.0 (`../host.sdd`) : un script porte la même étiquette de session que ses
+            // `McpEnv` — l'hôte y rattache sa décision.
+            session: session.as_str(),
         };
         for role in required.iter().chain(optional.iter()) {
             let is_required = required.contains(role);

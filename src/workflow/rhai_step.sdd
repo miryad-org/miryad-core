@@ -216,8 +216,8 @@ Must:
     feature `workflow` ; cargo unifie avec la version et les features de `vynil-core`.
 
   **Amendement 2026-12-16 (`prometheus`, `loki`, DSD `miryad-core/lymaille#DEC-38`)** — même règle que `diag` ci-dessous, sous `#[cfg(feature = "prometheus")]` et `#[cfg(feature = "loki")]` :
-    `#[must_use] pub fn with_prometheus(mut self, client: vynil_core::query_client::QueryClient) -> Self` et `with_loki` (même signature) montent à chaque `run` le module statique `prometheus` / `loki`
-    (`vynil_core::prometheus::prometheus_module`, `vynil_core::loki::loki_module`), avant les closures de `with_setup` ; second appel : remplace ; sans appel : module absent ; aucune politique d'accès ;
+    `#[must_use] pub fn with_prometheus(mut self, client: miryad_connectors::query_client::QueryClient) -> Self` et `with_loki` (même signature) montent à chaque `run` le module statique `prometheus` / `loki`
+    (`miryad_connectors::prometheus::prometheus_module`, `miryad_connectors::loki::loki_module`), avant les closures de `with_setup` ; second appel : remplace ; sans appel : module absent ; aucune politique d'accès ;
     le client est toujours fourni par l'application ; ni URL ni jeton dans une trace ou une erreur de ce fichier.
 
   **Amendement 2026-12-16 (`diag`, DSD `miryad-core/lymaille#DEC-38`)** — sous `#[cfg(feature = "diag")]` (ce fichier ne compile que sous `workflow` : les deux features demandées ensemble) :

@@ -30,7 +30,7 @@ Must:
   Compiler sous `#[cfg(feature = "lymaille")]`.
   **Amendement 2026-12-12 (issue #123)** : `pub(crate) fn own_only(self) -> Self` rend un index dont `list` filtre sur le `subject` **même pour un
     admin**, avant la limite. Sans cet appel, rien ne change (inspection par la session de configuration, `FR-9`).
-  **Amendement 2026-12-13 (issue #114)** : `pub(crate) async fn list_entries(&self, filter, context: Option<&str>)` rend pour chaque session retenue
+  **Amendement 2026-12-13 (issue #114)** : `pub(crate) async fn list_entries(&self, filter, context: Option<&str>, q: Option<&str>)` rend pour chaque session retenue
     son identifiant, son contexte (lu dans l'état) et `updated_at` de la ligne ; le filtre `context` (égalité exacte) s'applique avec les filtres
     d'agent et de revue, **avant** la limite. `list` s'appuie sur elle sans filtre de contexte.
 

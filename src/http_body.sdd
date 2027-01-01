@@ -15,7 +15,7 @@ Can modify:
   ../Cargo.toml : la seule ligne `http = "1"` sous `[dependencies]` (arbitré 2026-12-21, déjà dans le graphe en 1.x, motif de `semver`) pour `buffer_capped`.
 
 References:
-  ./feeds/fetch.sdd — précédent de lecture bornée par morceaux ; ./auth/oidc.sdd, ./systemone/client.sdd, ./matrix/device_code.sdd, ./workflow/client.sdd — appelants (amendés audit-5)
+  ./feeds/fetch.sdd — précédent de lecture bornée par morceaux ; ./auth/oidc.sdd, ./matrix/device_code.sdd, ./workflow/client.sdd — appelants (amendés audit-5)
 
 Exposes:
   `pub(crate) enum BodyError { TooLarge, Transport(reqwest::Error), Invalid }` (`Debug`, `Display` à messages fixes sans contenu du corps).
