@@ -483,7 +483,9 @@ fn warn_todo_illisible() {
 /// l'état était illisible à **ce** tour (`todo_illisible`), la todo n'est écrite que si la liste du
 /// tour n'est pas vide — la todo d'origine demeure tant qu'aucune tâche neuve n'y est ajoutée, qui
 /// la remplace alors. `Clone` de [`TodoList`] : un handle partagé, les clones voient les mêmes
-/// tâches.
+/// tâches. Amendement 0.15.0 (`Must` « todo masquée au stockage ») : le texte des tâches est
+/// masqué par le redactor de la session (clé du fournisseur, jeton du tour — même masqueur que
+/// l'événement) **avant** d'être posé dans l'état persisté.
 #[cfg(feature = "workflow")]
 struct TurnExtras {
     driver: Arc<DelegationDriver<SessionSubagentLauncher>>,
@@ -495,6 +497,10 @@ struct TurnExtras {
     /// écrite que si la liste du tour porte une tâche — une liste vide laisse la todo d'origine
     /// intacte.
     todo_illisible: bool,
+    /// Le redactor de la session (amendement 0.15.0) : masque le texte des tâches avant
+    /// l'écriture dans l'état persisté — la relecture de l'historique ne rend jamais un secret
+    /// que le direct masquait.
+    redactor: ::lymaille::Redactor,
 }
 
 #[cfg(feature = "workflow")]
@@ -510,6 +516,13 @@ impl StateExtras for TurnExtras {
                 // vide, la todo d'origine demeure ; la première tâche neuve la remplace. Une todo
                 // saine reste écrite à chaque sauvegarde, même vide (une liste vidée par l'agent
                 // serait persistée vide — `lymaille` 0.6.0 n'offre pourtant aucune suppression).
+                // Amendement 0.15.0 (`Must` « todo masquée au stockage ») : le texte des tâches
+                // est masqué par le redactor de la session — même masqueur que l'événement —
+                // AVANT d'être posé dans l'état persisté.
+                let values: Vec<serde_json::Value> = values
+                    .iter()
+                    .map(|value| self.redactor.redact_json(value))
+                    .collect();
                 if !self.todo_illisible || !values.is_empty() {
                     state.set_todo(values);
                 }
@@ -1048,6 +1061,10 @@ async fn assemble_with(
                 // réécrit ; une todo illisible à ce tour n'est pas écrasée.
                 preserve_state: entry.preserve_state,
                 todo_illisible,
+                // Amendement 0.15.0 (`Must` « todo masquée au stockage ») : le même masqueur que
+                // l'événement (clé du fournisseur, jeton du tour) masque le texte des tâches
+                // avant leur écriture dans l'état persisté.
+                redactor: configured_redactor(resolved.api_key.as_ref(), token.as_ref()),
             })),
             _ => SharedExtras::none(),
         };

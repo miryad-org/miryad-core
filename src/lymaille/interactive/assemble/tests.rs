@@ -11,6 +11,12 @@ use crate::lymaille::interactive::event::SessionEventKind;
 use crate::lymaille::interactive::event::SessionOutcome;
 #[cfg(feature = "workflow")]
 use crate::lymaille::interactive::hub::Subscription;
+#[cfg(feature = "workflow")]
+use crate::lymaille::interactive::manager::Limits;
+#[cfg(feature = "workflow")]
+use crate::lymaille::interactive::manager::ManagerDeps;
+#[cfg(feature = "workflow")]
+use crate::lymaille::interactive::manager::SessionManager;
 use crate::lymaille::mcp_mount::{DynMcpAuth, DynMcpConnector, McpConnectorFactory};
 use crate::lymaille::store::test_support::test_db;
 use crate::users::group;
@@ -8229,6 +8235,120 @@ async fn la_todo_survit_d_un_tour_a_l_autre() {
         .run_turn("liste la todo")
         .await
         .expect("le second tour se joue");
+}
+
+/// Scenario « un secret dans une tâche ne ressort pas » (0.15.0, `./assemble.sdd`) : un **vrai
+/// tour** ajoute une tâche contenant le jeton du tour — l'état persisté porte le texte masqué
+/// (même masqueur que l'événement : clé du fournisseur et jeton du tour) et la route
+/// d'historique le rend masqué aussi. La relecture ne rend jamais un secret que le direct
+/// masquait.
+#[cfg(feature = "workflow")]
+#[tokio::test(flavor = "multi_thread")]
+async fn un_secret_dans_une_tache_ne_ressort_pas() {
+    use tower::ServiceExt as _;
+    let db = db_test().await;
+    wire_catalog(&db).await;
+    let alice = compte(&db, "alice", false).await;
+    put_active_toolset(&db, &toolset("G_ping", "1.0.0", None), None).await;
+    put_active_toolset(&db, &toolset_todo(), None).await;
+    inserer_contexte(&db, alice.user_id, "moncontexte", &["G_ping", "G_todo"], &[]).await;
+    put_agent(&db, &alice, &agent("dev", AgentKind::Work)).await;
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        Ok(pad_call("G_todo::ajouter(\"tâche avec s3cr3t-token\")")),
+        Ok(final_text("fait")),
+    ]));
+    let mut deps = deps_with(db.clone(), Arc::clone(&provider), SpyFactory::new());
+    deps.delegation = Some(table_pilotes().await);
+    let session = SessionId::new("s-0150-todo-masquee").expect("identifiant de session de test");
+    inserer_session(&deps, &alice, &session, "moncontexte", SessionKind::Work).await;
+
+    // Un vrai tour : le provider scripte l'appel `rhai_pad` qui ajoute la tâche portant le
+    // jeton du tour ; c'est le store décoré qui écrit la todo à chaque `save`.
+    let mut assembled = assemble_session(
+        &deps,
+        &alice,
+        SessionKind::Work,
+        "dev",
+        &session,
+        Some(Zeroizing::new(JETON_TEST.to_owned())),
+        None,
+    )
+    .await
+    .expect("la session Work s'assemble avec le jeton");
+    assembled
+        .run_turn("ajoute une tâche")
+        .await
+        .expect("le tour se joue");
+    drop(assembled);
+
+    // L'état persisté porte la tâche masquée — jamais le jeton.
+    let etat = LymailleStores::new(db.clone(), alice.subject.clone())
+        .sessions()
+        .load(&session)
+        .await
+        .expect("l'état se relit")
+        .expect("l'état est persisté");
+    let todo = etat.todo();
+    assert_eq!(todo.len(), 1, "l'état relu porte la tâche ajoutée : {todo:?}");
+    assert!(
+        !todo[0]["text"]
+            .as_str()
+            .is_some_and(|texte| texte.contains(JETON_TEST)),
+        "l'état persisté ne porte jamais le jeton : {todo:?}"
+    );
+    assert_eq!(
+        todo[0]["text"],
+        json!("tâche avec *redacted secret*"),
+        "le texte de la tâche est masqué au stockage : {todo:?}"
+    );
+
+    // La route d'historique rend la même todo masquée : elle relit l'état persisté (son
+    // redactor de chemin est vide — le masquage vient du stockage, pas de la route).
+    let gestionnaire = SessionManager::new(ManagerDeps {
+        assemble: deps_with(
+            db.clone(),
+            Arc::new(ScriptedProvider::new(Vec::new())),
+            SpyFactory::new(),
+        ),
+        gate: ::lymaille::TurnGate::new(),
+        turn_lock: None,
+        limits: Limits::default(),
+    });
+    let app = crate::lymaille::http::conversations_router(gestionnaire)
+        .with_state(crate::lymaille::http::routes::fix::test_state(db.clone()));
+    let jeton_http = crate::lymaille::http::routes::fix::token_for(&db, "alice").await;
+    let requete = axum::http::Request::builder()
+        .method(axum::http::Method::GET)
+        .uri(format!(
+            "/api/v1/lymaille/conversations/{}/history",
+            session.as_str()
+        ))
+        .header(axum::http::header::AUTHORIZATION, format!("Bearer {jeton_http}"))
+        .body(axum::body::Body::empty())
+        .expect("la requête d'historique est valide");
+    let reponse = app.oneshot(requete).await.expect("la route d'historique répond");
+    assert_eq!(
+        reponse.status(),
+        axum::http::StatusCode::OK,
+        "la route d'historique répond 200"
+    );
+    let octets = axum::body::to_bytes(reponse.into_body(), usize::MAX)
+        .await
+        .expect("le corps de l'historique se lit");
+    let corps: serde_json::Value = serde_json::from_slice(&octets).expect("l'historique est du JSON");
+    let todo_http = corps["todo"].as_array().expect("la réponse porte la todo");
+    assert_eq!(todo_http.len(), 1, "la route rend la tâche persistée : {corps}");
+    assert!(
+        !todo_http[0]["text"]
+            .as_str()
+            .is_some_and(|texte| texte.contains(JETON_TEST)),
+        "la route d'historique ne rend jamais le jeton : {corps}"
+    );
+    assert_eq!(
+        todo_http[0]["text"],
+        json!("tâche avec *redacted secret*"),
+        "la route d'historique rend le texte masqué : {corps}"
+    );
 }
 // ── Lot 9, run G-c, case G6 (`Must` (g)) : tour automatique ──────────────────────────────
 

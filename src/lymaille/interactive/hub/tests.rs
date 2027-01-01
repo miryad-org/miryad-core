@@ -17,6 +17,9 @@ use crate::lymaille::LymailleError;
 use crate::lymaille::interactive::event::SessionEvent;
 use crate::lymaille::interactive::event::SessionEventKind;
 use crate::lymaille::interactive::event::SessionOutcome;
+// Amendement 0.15.0 (`../interactive/assemble.sdd`, `Must` « todo masquée au stockage ») :
+// `publish_todo` et son test ne compilent que sous `workflow`.
+#[cfg(feature = "workflow")]
 use crate::lymaille::interactive::event::TodoEntry;
 use crate::lymaille::store::audit::AuditWriter;
 use ::lymaille::Event;
@@ -415,7 +418,10 @@ async fn publish_assembly_failure_diffuse_sans_journal() {
 
 /// Amendement 0.15.0 (../interactive/event.sdd) : `publish_todo` diffuse le `TodoChanged` avec
 /// sa liste complète — l'abonné le reçoit tel que publié, `session` = `s1`, `at` en RFC 3339 de
-/// l'instant fourni (celui de l'événement amont, pas l'heure du hub).
+/// l'instant fourni (celui de l'événement amont, pas l'heure du hub). Sous `workflow` : la
+/// méthode elle-même n'est compilée que sous cette feature
+/// (`../interactive/assemble.sdd`, `Must` « todo masquée au stockage »).
+#[cfg(feature = "workflow")]
 #[tokio::test(start_paused = true)]
 async fn publish_todo_diffuse_sa_liste_complete() {
     let hub = EventHub::new(None, 16);
