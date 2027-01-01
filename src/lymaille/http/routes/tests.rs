@@ -1822,6 +1822,85 @@ async fn l_historique_rend_le_raisonnement_avant_la_reponse() {
     );
 }
 
+/// Scenario « la durée revient avec l'historique » (tâche « 0.15.0 durée du raisonnement dans
+/// l'historique », `./routes.sdd`, `lymaille` 0.12.0) : le `reasoning_delta` relu porte la durée
+/// persistée du raisonnement (`duration_ms`) ; un raisonnement sans durée portée ne rend pas la
+/// clé. Au niveau HTTP, la même session persistée sert les mêmes événements.
+#[tokio::test(flavor = "multi_thread")]
+async fn la_duree_du_raisonnement_revient_avec_l_historique() {
+    let state = state_history_fixture(
+        "s-duree-raisonnement",
+        json!([
+            { "role": "user", "content": "bonjour" },
+            {
+                "role": "assistant",
+                "content": "un",
+                "reasoning": { "emitter": "m1", "text": "longtemps", "duration_ms": 1500 },
+                "tool_calls": []
+            },
+            {
+                "role": "assistant",
+                "content": "deux",
+                "reasoning": { "emitter": "m1", "text": "encore" },
+                "tool_calls": []
+            }
+        ]),
+    );
+    let json = serde_json::to_value(history_events(&state)).expect("le rendu sérialise");
+    let deltas: Vec<&serde_json::Value> = json
+        .as_array()
+        .expect("le rendu est un tableau")
+        .iter()
+        .filter(|event| event["kind"]["type"] == json!("reasoning_delta"))
+        .collect();
+    assert_eq!(deltas.len(), 2, "les deux raisonnements sont rendus : {json}");
+    assert_eq!(
+        deltas[0]["kind"]["duration_ms"],
+        json!(1500),
+        "le premier reasoning_delta porte la durée persistée : {}",
+        deltas[0]
+    );
+    assert!(
+        deltas[1]["kind"].get("duration_ms").is_none(),
+        "le second, dont le raisonnement ne porte pas de durée, n'a pas la clé : {}",
+        deltas[1]
+    );
+
+    let (db, _hub, manager) = setup().await;
+    persister_chez_alice(&db, &state).await;
+    let alice = token_for(&db, "alice").await;
+    let (status, body) = serve_json(
+        app(manager, db),
+        get_json(
+            "/api/v1/lymaille/conversations/s-duree-raisonnement/history",
+            &alice,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "l'historique se relit : {body}");
+    let events = body["events"].as_array().expect("evenements en tableau");
+    let rendus: Vec<&serde_json::Value> = events
+        .iter()
+        .filter(|event| event["kind"]["type"] == json!("reasoning_delta"))
+        .collect();
+    assert_eq!(
+        rendus.len(),
+        2,
+        "la route sert les deux raisonnements : {events:?}"
+    );
+    assert_eq!(
+        rendus[0]["kind"]["duration_ms"],
+        json!(1500),
+        "la route sert la durée persistée du premier raisonnement : {}",
+        rendus[0]
+    );
+    assert!(
+        rendus[1]["kind"].get("duration_ms").is_none(),
+        "la route ne sert pas la clé du second : {}",
+        rendus[1]
+    );
+}
+
 /// Fixture du Scenario « le `turn_ended` ferme le tour, après ses appels » (tâche « Fin de
 /// tour », 2026-12-23) : un tour dont le dernier texte non vide est porté par un message qui a
 /// aussi un appel d'outil, suivi de son résultat et d'une réponse vide.

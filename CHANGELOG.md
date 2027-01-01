@@ -3,6 +3,41 @@
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/). L'API reste
 instable avant `1.0` : un changement de version mineure peut être cassant.
 
+## [0.15.0] — 2027-01-01
+
+Liste des tâches dans l'événement `todo_changed` et dans l'historique, todo masquée au stockage,
+durée du raisonnement à la relecture.
+
+### Ruptures
+
+- **`SessionEventKind::TodoChanged`** porte la liste COMPLÈTE des tâches après le changement
+  (`items: Vec<TodoEntry>`, dans l'ordre de la liste) — la variante sans champ est remplacée : un
+  `match` exhaustif ou une construction littérale est à compléter. `TodoEntry`
+  (`{ id, text, status }`) est exporté en TypeScript ; le texte des tâches est masqué comme le
+  reste des événements. L'événement amont `EventKind::TodoChanged` n'a pas de champ : la conversion
+  `From<&Event>` ne rend qu'une liste vide, la liste étant injectée à l'assemblage.
+- **`SessionEventKind::ReasoningDelta`** gagne le champ optionnel `duration_ms` (omis du JSON quand
+  il est absent ; un `match` exhaustif ou une construction littérale est à compléter). Seule la
+  relecture de l'historique le porte, repris du raisonnement persisté par `lymaille` 0.12.0 ; le
+  flux direct ne l'a jamais.
+- **`lymaille`** 0.12.0 (tant qu'il n'est pas publiée, la dépendance porte aussi
+  `path = "../lymaille"`, retiré avant toute publication).
+
+### Ajouts
+
+- **Conversations** : le corps d'historique porte `todo` — la liste persistée des tâches de la
+  session (`TodoEntry`, masquées comme le reste de l'historique), vide quand il n'y en a pas ou
+  qu'elle est illisible.
+- **Conversations** : le `reasoning_delta` rendu par l'historique porte `duration_ms` quand le
+  raisonnement persisté porte une durée (`lymaille` 0.12.0) ; la clé est absente quand la durée est
+  inconnue (états antérieurs au format qui la porte).
+
+### Corrections
+
+- **Todo** : le texte des tâches est masqué par le redactor de la session **avant** d'être écrit
+  dans l'état persisté — la relecture de l'historique ne rend jamais un secret que le direct
+  masquait.
+
 ## [0.14.0] — 2027-01-01
 
 Connecteurs fournis par `miryad-connectors` 0.1 : System One, Prometheus, Loki et flux ne passent plus par `vynil-core`.

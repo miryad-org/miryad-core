@@ -271,6 +271,13 @@ pub enum SessionEventKind {
         turn: u64,
         /// Texte du fragment de raisonnement, déjà masqué et plafonné par l'amont.
         text: String,
+        /// Durée du raisonnement en millisecondes, quand elle est connue (tâche 0.15.0
+        /// « durée du raisonnement dans l'historique », `./http/routes.sdd`, `lymaille` 0.12.0) :
+        /// seule la relecture de l'historique la porte, reprise du raisonnement persisté ; le
+        /// flux direct ne l'a pas (`None`). Omise du JSON quand absente.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(type = "number")]
+        duration_ms: Option<u64>,
     },
     /// Statistiques d'un tour terminé (`EventKind::TurnStats`, `lymaille` 0.7.3,
     /// `agent-sessions/session#FR-22`) : une par tour ayant émis `TurnStarted`, avant
@@ -566,9 +573,14 @@ fn kind_of(kind: &EventKind) -> SessionEventKind {
         },
         // Amendement lymaille 0.7.3 (issues lymaille#48, #49) : le fragment de raisonnement est
         // recopié tel quel — déjà masqué et plafonné par l'amont, sans nouveau masquage.
+        // Tâche 0.15.0 « durée du raisonnement dans l'historique » (`./http/routes.sdd`) :
+        // **absent en direct** — la durée mesurée par la boucle amont ne voyage pas dans
+        // l'événement streamé ; seule la relecture de l'historique la reprend du raisonnement
+        // persisté (`./http/routes.rs`, `reasoning_event`).
         EventKind::ReasoningDelta { turn, text } => SessionEventKind::ReasoningDelta {
             turn: turn.get(),
             text: text.clone(),
+            duration_ms: None,
         },
         EventKind::TurnEnded {
             turn,
@@ -2231,6 +2243,43 @@ pub(crate) mod tests {
         );
     }
 
+    /// Tâche 0.15.0 « durée du raisonnement dans l'historique » (`./http/routes.sdd`,
+    /// `lymaille` 0.12.0) : le champ optionnel `duration_ms` de `ReasoningDelta` se sérialise
+    /// quand il est présent et est omis du JSON quand il est absent ; un JSON antérieur, sans la
+    /// clé, se relit (identité direct / relecture, comme les événements journalisés avant
+    /// l'amendement).
+    #[test]
+    fn le_reasoning_delta_porte_sa_duree_quand_elle_est_connue() {
+        let avec = serde_json::from_value::<SessionEventKind>(json!({
+            "type": "reasoning_delta",
+            "turn": 2,
+            "text": "pense",
+            "duration_ms": 1500,
+        }))
+        .expect("un reasoning_delta avec durée se relit");
+        let value = serde_json::to_value(&avec).expect("un reasoning_delta sérialise");
+        assert_eq!(
+            value["duration_ms"],
+            json!(1500),
+            "la durée connue est sérialisée : {value}"
+        );
+        assert!(
+            value["duration_ms"].is_number(),
+            "`duration_ms` est un nombre JSON : {value}"
+        );
+        let sans = serde_json::from_value::<SessionEventKind>(json!({
+            "type": "reasoning_delta",
+            "turn": 2,
+            "text": "pense",
+        }))
+        .expect("un reasoning_delta sans durée se relit");
+        let value_sans = serde_json::to_value(&sans).expect("un reasoning_delta sérialise");
+        assert!(
+            value_sans.get("duration_ms").is_none(),
+            "la durée inconnue n'écrit pas la clé : {value_sans}"
+        );
+    }
+
     /// Scenario « `turn_stats` omet les optionnels absents et garde les tentatives sans texte »
     /// (lymaille 0.7.3, issue lymaille#49) : les trois `Option` absents sont omis du JSON,
     /// `ttft_ms` rend `null` pour une tentative sans texte ; présents, les trois apparaissent.
@@ -2457,6 +2506,30 @@ pub(crate) mod tests {
             kinds.contains("TodoEntry"),
             "`todo_changed` référence l'entrée de todo : {kinds}"
         );
+        std::fs::remove_dir_all(&dir).expect("le répertoire de test se nettoie");
+    }
+
+    /// Tâche 0.15.0 « durée du raisonnement dans l'historique » (`./http/routes.sdd`) :
+    /// `SessionEventKind.ts` porte la durée optionnelle du `reasoning_delta`
+    /// (`duration_ms?: number`, jamais `bigint`) ; la liste rendue d'`export_typescript` ne
+    /// compte aucun fichier de plus (`EXPECTED_EXPORTS` inchangée : le champ vit dans la variante
+    /// déjà exportée, seule sa déclaration suit).
+    #[test]
+    fn lexport_type_couvre_la_duree_du_raisonnement() {
+        let dir = scratch_dir("export-duree-raisonnement");
+        let written = export_typescript(&dir).expect("l'export réussit dans un répertoire créé");
+        let expected: Vec<std::path::PathBuf> = EXPECTED_EXPORTS.iter().map(|name| dir.join(name)).collect();
+        assert_eq!(
+            written, expected,
+            "la liste rendue n'a aucun fichier de plus que la liste attendue"
+        );
+        let kinds =
+            std::fs::read_to_string(dir.join("SessionEventKind.ts")).expect("SessionEventKind.ts est écrit");
+        assert!(
+            kinds.contains("duration_ms?: number"),
+            "la durée optionnelle du reasoning_delta est typée number : {kinds}"
+        );
+        assert!(!kinds.contains("bigint"), "jamais de bigint : {kinds}");
         std::fs::remove_dir_all(&dir).expect("le répertoire de test se nettoie");
     }
 

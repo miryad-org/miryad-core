@@ -836,10 +836,12 @@ async fn load_state(
 /// 2026-11-05 ; amendement du 2026-12-13, issue #122 ; tâches « Raisonnement dans l'historique »
 /// et « Fin de tour » du 2026-12-23) : dans l'ordre de l'état, chaque `Message::User` rend
 /// `UserMessage { turn, text }` (il ouvre un tour) ; un raisonnement non vide d'un
-/// `Message::Assistant` rend `ReasoningDelta { turn, text }` **avant** le texte de son message et
-/// ses `ToolCallSummary`, expurgé, borné par tour au plafond **effectif** du processus
-/// (`reasoning::effective_default`, tâche « Plafond effectif » du 2026-12-23 ; `None` ou
-/// `Some(0)` ne rend aucun `reasoning_delta`) ; chaque `ToolCall` d'un message d'assistant rend
+/// `Message::Assistant` rend `ReasoningDelta { turn, text, duration_ms }` **avant** le texte de
+/// son message et ses `ToolCallSummary`, expurgé, borné par tour au plafond **effectif** du
+/// processus (`reasoning::effective_default`, tâche « Plafond effectif » du 2026-12-23 ; `None` ou
+/// `Some(0)` ne rend aucun `reasoning_delta` ; la durée reprise du raisonnement persisté,
+/// `duration_ms`, est omise du JSON quand le raisonnement ne la porte pas — tâche 0.15.0) ; chaque
+/// `ToolCall` d'un message d'assistant rend
 /// `ToolCallSummary`
 /// (`has_result` = un `Message::ToolResult` de même `call_id` suit) — le texte d'un message
 /// d'assistant est rendu **avant** les `ToolCallSummary` de ce même message (ordre du streaming
@@ -1004,6 +1006,9 @@ fn render_history(state: &SessionState, redactor: &Redactor, plafond: Option<u64
 /// frontière de caractère, le reste omis une fois le plafond épuisé (même sémantique que
 /// l'émission amont). `raisonne` porte le budget déjà consommé du tour (caractères après
 /// expurgation), mis à jour ici ; `None` quand le raisonnement est vide ou le plafond épuisé.
+/// Tâche 0.15.0 « durée du raisonnement dans l'historique » (`./routes.sdd`, `lymaille` 0.12.0) :
+/// l'événement porte la durée persistée du raisonnement (`Reasoning::duration_ms`) — `None`
+/// (état antérieur au format qui la porte, ou raisonnement sans durée mesurée) omis du JSON.
 fn reasoning_event(
     session: &str,
     at: &str,
@@ -1034,7 +1039,13 @@ fn reasoning_event(
     Some(SessionEvent {
         session: session.to_owned(),
         at: at.to_owned(),
-        kind: SessionEventKind::ReasoningDelta { turn, text: texte },
+        kind: SessionEventKind::ReasoningDelta {
+            turn,
+            text: texte,
+            // Tâche 0.15.0 « durée du raisonnement dans l'historique » (`./routes.sdd`) : la
+            // durée que `lymaille` 0.12.0 a persistée avec le raisonnement, quand elle la porte.
+            duration_ms: pensee.duration_ms(),
+        },
     })
 }
 
