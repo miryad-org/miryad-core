@@ -175,7 +175,8 @@ Scenario: la sous-conversation se lit pendant le tour
   Then il porte la tâche et cet appel avec son résultat
 
 Tasks:
-  [ ] 0.14.0 sauvegarde à chaque étape des sous-agents délégués ; test d'abord.
+  [x] 0.14.0 sauvegarde à chaque étape des sous-agents délégués ; test d'abord.
+      Validé 2027-01-01 (validator Sonnet PASS).
   [x] Amendements (f) et (g) : budget d'itérations d'un tour à 200, durée d'un run délégué à 3600 s ; test d'abord. Publication avec la prochaine version (décision du 2026-12-31 :
     pas de cycle de publication pour ce seul changement).
     Validé 2026-12-31 (validator Sonnet PASS, batterie ciblée).

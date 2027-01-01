@@ -77,7 +77,8 @@ Scenario: l'hôte sait quelle session demande un rôle
   Then les requêtes portent l'identifiant de la session et le rôle est utilisable au second tour sans rouvrir la session
 
 Tasks:
-  [ ] 0.14.0 `session_instructions` et `McpRequest.session` ; tests d'abord.
+  [x] 0.14.0 `session_instructions` et `McpRequest.session` ; tests d'abord.
+      Validé 2027-01-01 (validator Sonnet PASS).
   [ ] 0.11.0 : `delegation_subagents` et `delegation_targets` ; tests des défauts d'abord.
   [x] Amendement 2026-12-26 : test d'abord (défaut `false`, hôte qui accorde), puis la méthode.
       Validé 2026-12-27 : validator Sonnet (deux passes, dernier écart `refresh` corrigé), CI et E2E réel verts sur feat/0.10.0.

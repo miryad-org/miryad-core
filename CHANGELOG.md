@@ -3,7 +3,7 @@
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/). L'API reste
 instable avant `1.0` : un changement de version mineure peut être cassant.
 
-## [0.14.0] — 2026-12-31
+## [0.14.0] — 2027-01-01
 
 Connecteurs fournis par `miryad-connectors` 0.1 : System One, Prometheus, Loki et flux ne passent plus par `vynil-core`.
 

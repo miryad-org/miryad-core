@@ -97,15 +97,14 @@ zeroize = { version = "1.9.1", optional = true }
 # La feature amont `ts-rs` (montée 0.3.0, mod.sdd amendement 2026-11-13) dérive `TS` sur les types de
 # définition ; elle ne tire `ts-rs` dans le graphe que sous notre feature `lymaille`.
 # 0.14.0 : `lymaille` passe en 0.11 — ses connecteurs `feeds`, `prometheus`, `loki` viennent de
-# `miryad-connectors`. Tant que `lymaille` 0.11.0 et `miryad-connectors` 0.1.1 ne sont pas publiées, les dépendances portent aussi
-# `path = "../lymaille"`, retiré avant toute publication (miryad-core.sdd, tâche 0.14.0).
-lymaille = { version = "0.11.0", path = "../lymaille", optional = true, features = ["ts-rs"] }
+# `miryad-connectors`. Les deux viennent de crates.io.
+lymaille = { version = "0.11.0", optional = true, features = ["ts-rs"] }
 # Connecteurs System One, Prometheus, Loki et flux (0.14.0, décision 2026-12-31) : les features
 # `systemone`, `prometheus`, `loki` et `lymaille-feeds` passent par cette crate au lieu de
 # `vynil-core` ; les noms de features de miryad-core ne changent pas. `default-features = false` ;
 # `rhai` et `metadata` viennent avec la dépendance elle-même, comme pour `lymaille` (faces Rhai des
 # connecteurs sous `workflow` et `lymaille`, `miryad-connectors` `DEC-2`).
-miryad-connectors = { version = "0.1.1", path = "../miryad-connectors", default-features = false, features = ["rhai", "metadata"], optional = true }
+miryad-connectors = { version = "0.1.1", default-features = false, features = ["rhai", "metadata"], optional = true }
 # Provider `ring` du provider TLS de src/lymaille/tls.sdd (DSD `DEC-4`) ; `rustls` est déjà dans
 # le graphe via `reqwest`, aucune dépendance de fond nouvelle.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"], optional = true }

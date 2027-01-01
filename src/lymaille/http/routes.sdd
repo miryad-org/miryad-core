@@ -109,7 +109,8 @@ Scenario: les sous-agents restent visibles après rechargement
   Then `subagents` porte la session du sous-agent et le nom de son agent, et rien de la voisine ni d'un autre sujet
 
 Tasks:
-  [ ] 0.14.0 `subagents` dans l'historique ; test d'abord.
+  [x] 0.14.0 `subagents` dans l'historique ; test d'abord.
+      Validé 2027-01-01 (validator Sonnet PASS).
   [x] 0.14.0 `q` sur la liste et `POST /conversations/delete` ; tests d'abord, dont « la session supprimée est d'abord fermée ».
     Validé 2026-12-31 (validator Sonnet PASS, batterie ciblée).
   [ ] 0.11.0 images : après manager.sdd ; tests d'abord.

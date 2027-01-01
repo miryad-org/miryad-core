@@ -109,7 +109,10 @@ Scenario: le verrou partagé et la suppression
   Then le verrou partagé a été pris, la suppression est refusée pendant le pad, et la transcription est intacte après
 
 Tasks:
-  [ ] 0.14.0 verrous des sessions externes (contrôles d'abord, table bornée, bail perdu, rechargement) ; tests d'abord.
-  [ ] 0.14.0 corrections agent externe (exclusivité, suppression, masquage, surveillances, fermeture) et tests manquants ; le Scenario
+  [x] 0.14.0 verrous des sessions externes (contrôles d'abord, table bornée, bail perdu, rechargement) ; tests d'abord.
+      Validé 2027-01-01 (validator Sonnet PASS).
+  [x] 0.14.0 corrections agent externe (exclusivité, suppression, masquage, surveillances, fermeture) et tests manquants ; le Scenario
       « la transcription rejoint les conversations » vérifie les trois entrées une à une. Tests d'abord.
-  [ ] 0.14.0 agent externe : pad hors tour et transcription ; tests d'abord.
+      Validé 2027-01-01 (validator Sonnet PASS).
+  [x] 0.14.0 agent externe : pad hors tour et transcription ; tests d'abord.
+      Validé 2027-01-01 (validator Sonnet PASS).

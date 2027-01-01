@@ -145,7 +145,8 @@ Scenario: les instructions de l'hôte entrent dans le prompt
     inchangé
 
 Tasks:
-  [ ] 0.14.0 instructions de l'hôte dans le prompt ; test d'abord.
+  [x] 0.14.0 instructions de l'hôte dans le prompt ; test d'abord.
+      Validé 2027-01-01 (validator Sonnet PASS).
   [x] 0.13.0 images des outils : un `lymaille::TurnImageCollector` par session assemblée, donné à la `TurnConfig` et au
     `McpEnv` de CHAQUE rôle MCP monté ; après ../mcp_mount.sdd ; test d'abord (Scenario « une image d'outil arrive au modèle »).
   [x] 0.13.0 sous-agent non délégable : raison nommée et retrait de la liste annoncée ; refus d'inspection d'un serveur explicite ; tests d'abord.
